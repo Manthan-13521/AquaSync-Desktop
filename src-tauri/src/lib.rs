@@ -1,0 +1,918 @@
+//! Tauri IPC command layer — all `#[tauri::command]` handlers for AquaSync Business Desktop V1.
+
+pub mod auth;
+pub mod backup;
+pub mod db;
+pub mod error;
+pub mod models;
+pub mod services;
+pub mod state;
+pub mod storage;
+
+use crate::models::*;
+use crate::services::{analytics, business, customers, exports, inventory, labour, ledger};
+use crate::state::AppState;
+use std::path::PathBuf;
+use tauri::Manager;
+
+// ═══════════════════════════════════════════════════════════════════════════
+// HEALTH & AUTH
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_health_check() -> &'static str {
+    "ok"
+}
+
+#[tauri::command]
+fn cmd_login(
+    username: String,
+    password: String,
+    state: tauri::State<AppState>,
+) -> Result<AuthSessionInfo, String> {
+    state
+        .with_conn(|conn| auth::login(conn, &username, password))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_logout(token: String, state: tauri::State<AppState>) -> Result<(), String> {
+    state
+        .with_conn(|conn| auth::logout(conn, &token))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_auth_status(
+    token: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<AuthStatusResponse, String> {
+    let ok = *state.db_integrity_ok.lock().map_err(|_| "Lock poisoned")?;
+    let err_msg = state
+        .db_integrity_error
+        .lock()
+        .map_err(|_| "Lock poisoned")?
+        .clone();
+    let warnings = state
+        .startup_warnings
+        .lock()
+        .map_err(|_| "Lock poisoned")?
+        .clone();
+
+    if !ok {
+        return Ok(AuthStatusResponse {
+            authenticated: false,
+            username: None,
+            must_change_password: false,
+            db_integrity_ok: false,
+            db_integrity_error: err_msg,
+            startup_warnings: warnings,
+        });
+    }
+
+    state
+        .with_conn(|conn| auth::auth_status(conn, token.as_deref(), ok, err_msg, warnings))
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_change_password(
+    token: String,
+    current_password: String,
+    new_password: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| auth::change_password(conn, &token, current_password, new_password))
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BUSINESS PROFILE
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_get_business_profile(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<BusinessProfile, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            business::get_business_profile(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_business_profile(
+    token: String,
+    input: UpdateBusinessProfileInput,
+    state: tauri::State<AppState>,
+) -> Result<BusinessProfile, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let (profile, _) = business::update_business_profile(conn, input)?;
+            Ok(profile)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CUSTOMERS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_list_customers(
+    token: String,
+    filter: CustomerListFilter,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<CustomerRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::list_customers(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_customer(
+    token: String,
+    input: CreateCustomerInput,
+    state: tauri::State<AppState>,
+) -> Result<CustomerRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::create_customer(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_customer(
+    token: String,
+    input: UpdateCustomerInput,
+    state: tauri::State<AppState>,
+) -> Result<CustomerRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::update_customer(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_customer_detail(
+    token: String,
+    customer_id: String,
+    state: tauri::State<AppState>,
+) -> Result<CustomerDetailResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::get_customer_detail(conn, &customer_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LEDGER — SALES & PAYMENTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_create_sale(
+    token: String,
+    input: CreateSaleInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let (tx, _) = ledger::create_sale(conn, input)?;
+            Ok(tx)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_payment(
+    token: String,
+    input: CreatePaymentInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let (tx, _) = ledger::create_payment(conn, input)?;
+            Ok(tx)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_transactions(
+    token: String,
+    filter: TransactionFilter,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<TransactionRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            ledger::list_transactions(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_payments(
+    token: String,
+    customer_id: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<PaymentsPageResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            ledger::list_payments_with_summary(
+                conn,
+                customer_id.as_deref(),
+                page.unwrap_or(1),
+                limit.unwrap_or(25),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_attach_receipt(
+    token: String,
+    tx_id: String,
+    attachment_id: String,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            ledger::attach_receipt_to_transaction(conn, &tx_id, &attachment_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// INVENTORY
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_get_inventory(
+    token: String,
+    search: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<InventoryPageResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::get_inventory_page(conn, search.as_deref(), page, limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_inventory_item(
+    token: String,
+    input: CreateStockItemInput,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::create_inventory_item(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_inventory_item(
+    token: String,
+    input: UpdateStockItemInput,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::update_inventory_item(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_stock_in(
+    token: String,
+    input: StockMovementInput,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::stock_in(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_stock_out(
+    token: String,
+    input: StockMovementInput,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::stock_out(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_movement_history(
+    token: String,
+    item_id: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<InventoryMovementRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::get_movement_history(conn, item_id.as_deref(), page, limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_archive_inventory_item(
+    token: String,
+    item_id: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::archive_inventory_item(conn, &item_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LABOUR & VEHICLES
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_get_labour_list(
+    token: String,
+    search: Option<String>,
+    date: Option<String>,
+    month: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<LabourListResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::get_labour_list(
+                conn,
+                search.as_deref(),
+                date.as_deref(),
+                month.as_deref(),
+                page,
+                limit,
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_labour_summary(
+    token: String,
+    labour_id: String,
+    state: tauri::State<AppState>,
+) -> Result<LabourThreeMonthSummaryResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::get_labour_three_month_summary(conn, &labour_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_mark_attendance(
+    token: String,
+    input: MarkAttendanceInput,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::mark_attendance(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_labour_staff(
+    token: String,
+    input: CreateLabourInput,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::create_labour_staff(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_labour_staff(
+    token: String,
+    input: UpdateLabourInput,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::update_labour_staff(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_archive_labour_staff(
+    token: String,
+    labour_id: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::archive_labour_staff(conn, &labour_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_pay_labour(
+    token: String,
+    input: PayLabourInput,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::pay_labour(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_advance(
+    token: String,
+    input: UpdateAdvanceInput,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::update_advance(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_vehicles(token: String, state: tauri::State<AppState>) -> Result<Vec<VehicleRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::list_vehicles(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_vehicle(
+    token: String,
+    input: CreateVehicleInput,
+    state: tauri::State<AppState>,
+) -> Result<VehicleRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::create_vehicle(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_delete_vehicle(
+    token: String,
+    vehicle_id: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::delete_vehicle(conn, &vehicle_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ANALYTICS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_get_dashboard_stats(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<DashboardStatsResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            analytics::get_dashboard_stats(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_advanced_analytics(
+    token: String,
+    timeframe: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<AdvancedAnalyticsResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            analytics::get_advanced_analytics(conn, timeframe.as_deref().unwrap_or("30d"))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ATTACHMENTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_store_attachment_base64(
+    token: String,
+    filename: String,
+    base64_data: String,
+    state: tauri::State<AppState>,
+) -> Result<AttachmentInfo, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            storage::store_attachment_from_base64(conn, &state.paths, &filename, &base64_data)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_attachment_preview(
+    token: String,
+    attachment_id: String,
+    prefer_thumbnail: Option<bool>,
+    state: tauri::State<AppState>,
+) -> Result<AttachmentPreviewResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            storage::get_attachment_preview(
+                conn,
+                &state.paths,
+                &attachment_id,
+                prefer_thumbnail.unwrap_or(false),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_resolve_attachment_path(
+    token: String,
+    attachment_id: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let p = storage::resolve_attachment_path(conn, &state.paths, &attachment_id)?;
+            Ok(p.to_string_lossy().to_string())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BACKUP & DIAGNOSTICS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_create_backup(
+    token: String,
+    custom_dir: Option<String>,
+    label: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<BackupEntry, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let dir_path = custom_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            backup::create_backup(
+                conn,
+                &state.paths,
+                dir_path.as_deref(),
+                label.as_deref().unwrap_or("manual"),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_backups(
+    token: String,
+    custom_dir: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<BackupEntry>, String> {
+    state
+        .with_conn(|conn| auth::require_session(conn, &token))
+        .map_err(|e| e.to_ipc_string())?;
+    let dir_path = custom_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    backup::list_backups(&state.paths, dir_path.as_deref()).map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_validate_and_restore_backup(
+    token: Option<String>,
+    backup_path: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    // Allow restore if authenticated OR if DB is currently corrupted (emergency recovery flow)
+    let integrity_ok = *state.db_integrity_ok.lock().map_err(|_| "Lock poisoned")?;
+    if integrity_ok {
+        let tok = token.unwrap_or_default();
+        state
+            .with_conn(|conn| auth::require_session(conn, &tok))
+            .map_err(|e| e.to_ipc_string())?;
+    }
+    let folder = PathBuf::from(backup_path.trim());
+    let pre_dir = state
+        .restore_from_backup_folder(&folder)
+        .map_err(|e| e.to_ipc_string())?;
+    Ok(pre_dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn cmd_get_diagnostics(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<DiagnosticsResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let db_size_bytes = std::fs::metadata(&state.paths.db_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let wal_size_bytes = std::fs::metadata(state.paths.db_dir.join("aquasync.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            let (attachment_count, attachment_bytes): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM attachments WHERE status = 'COMMITTED'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+
+            let mut missing_attachments = Vec::new();
+            let mut stmt = conn.prepare(
+                "SELECT original_filename, relative_path FROM attachments WHERE status = 'COMMITTED'",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (orig, rel) in rows {
+                let p = state.paths.attachments_dir.join(&rel);
+                if !p.exists() {
+                    missing_attachments.push(orig);
+                }
+            }
+
+            let quarantined_files = std::fs::read_dir(&state.paths.quarantine_dir)
+                .map(|rd| rd.flatten().filter(|e| e.path().is_file()).count())
+                .unwrap_or(0);
+
+            let db_integrity_ok = db::verify_db_integrity(conn).is_ok();
+            let foreign_key_ok = db::verify_foreign_keys(conn).unwrap_or(false);
+            let customer_balance_mismatches = customers::count_balance_mismatches(conn)?;
+            let schema_version: i64 = conn
+                .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
+                .unwrap_or(0);
+
+            Ok(DiagnosticsResponse {
+                data_dir: state.paths.data_dir.to_string_lossy().to_string(),
+                db_path: state.paths.db_path.to_string_lossy().to_string(),
+                db_size_bytes,
+                wal_size_bytes,
+                attachment_count,
+                attachment_bytes: attachment_bytes.max(0) as u64,
+                missing_attachments,
+                quarantined_files,
+                db_integrity_ok,
+                foreign_key_ok,
+                customer_balance_mismatches,
+                schema_version,
+                app_version: env!("CARGO_PKG_VERSION").to_string(),
+            })
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EXPORTS & INVOICES
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_generate_invoice_pdf(
+    token: String,
+    input: GenerateInvoiceInput,
+    state: tauri::State<AppState>,
+) -> Result<(ExportResult, InvoiceRecord), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::generate_invoice_pdf(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_invoices(
+    token: String,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<InvoiceRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::list_invoices(conn, limit.unwrap_or(50))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_customers_xlsx(
+    token: String,
+    filter: CustomerListFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::export_customers_xlsx(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_transactions_xlsx(
+    token: String,
+    filter: TransactionFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::export_transactions_xlsx(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_transactions_pdf(
+    token: String,
+    filter: TransactionFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::export_transactions_pdf(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// APP ENTRY POINT
+// ═══════════════════════════════════════════════════════════════════════════
+
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = match std::env::var("AQUASYNC_DATA_DIR") {
+                Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
+                _ => app
+                    .path()
+                    .app_local_data_dir()
+                    .map_err(|e| format!("Failed to resolve local data dir: {e}"))?,
+            };
+            let state = AppState::initialize(data_dir)
+                .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
+            app.manage(state);
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            cmd_health_check,
+            // Auth
+            cmd_login,
+            cmd_logout,
+            cmd_auth_status,
+            cmd_change_password,
+            // Business
+            cmd_get_business_profile,
+            cmd_update_business_profile,
+            // Customers
+            cmd_list_customers,
+            cmd_create_customer,
+            cmd_update_customer,
+            cmd_get_customer_detail,
+            // Ledger
+            cmd_create_sale,
+            cmd_create_payment,
+            cmd_list_transactions,
+            cmd_list_payments,
+            cmd_attach_receipt,
+            // Inventory
+            cmd_get_inventory,
+            cmd_create_inventory_item,
+            cmd_update_inventory_item,
+            cmd_stock_in,
+            cmd_stock_out,
+            cmd_get_movement_history,
+            cmd_archive_inventory_item,
+            // Labour & Vehicles
+            cmd_get_labour_list,
+            cmd_get_labour_summary,
+            cmd_mark_attendance,
+            cmd_create_labour_staff,
+            cmd_update_labour_staff,
+            cmd_archive_labour_staff,
+            cmd_pay_labour,
+            cmd_update_advance,
+            cmd_list_vehicles,
+            cmd_create_vehicle,
+            cmd_delete_vehicle,
+            // Analytics
+            cmd_get_dashboard_stats,
+            cmd_get_advanced_analytics,
+            // Attachments
+            cmd_store_attachment_base64,
+            cmd_get_attachment_preview,
+            cmd_resolve_attachment_path,
+            // Backup & Diagnostics
+            cmd_create_backup,
+            cmd_list_backups,
+            cmd_validate_and_restore_backup,
+            cmd_get_diagnostics,
+            // Exports & Invoices
+            cmd_generate_invoice_pdf,
+            cmd_list_invoices,
+            cmd_export_customers_xlsx,
+            cmd_export_transactions_xlsx,
+            cmd_export_transactions_pdf,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AquaSync Business Desktop");
+}

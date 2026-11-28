@@ -1,0 +1,61 @@
+import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
+import { Loader2 } from "lucide-react";
+import { AuthProvider, useAuth } from "./lib/auth";
+import { AppShell } from "./components/AppShell";
+import { LoginPage } from "./pages/LoginPage";
+import { DashboardPage } from "./pages/DashboardPage";
+import { CustomersPage } from "./pages/CustomersPage";
+import { CustomerDetailPage } from "./pages/CustomerDetailPage";
+import { SalesPage } from "./pages/SalesPage";
+import { PaymentsPage } from "./pages/PaymentsPage";
+import { LabourPage } from "./pages/LabourPage";
+import { StockPage } from "./pages/StockPage";
+import { AnalyticsPage } from "./pages/AnalyticsPage";
+import { InvoicePage } from "./pages/InvoicePage";
+import { SettingsPage } from "./pages/SettingsPage";
+
+function RootRouter() {
+  const { session, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background text-foreground gap-2">
+        <Loader2 className="w-5 h-5 animate-spin text-brand" />
+        <span className="text-sm text-muted">Starting AquaSync Business Desktop...</span>
+      </div>
+    );
+  }
+
+  if (!session) {
+    return <LoginPage />;
+  }
+
+  return (
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/dashboard" element={<DashboardPage />} />
+        <Route path="/customers" element={<CustomersPage />} />
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+        <Route path="/sales" element={<SalesPage />} />
+        <Route path="/payments" element={<PaymentsPage />} />
+        <Route path="/labour" element={<LabourPage />} />
+        <Route path="/stock" element={<StockPage />} />
+        <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/invoice" element={<InvoicePage />} />
+        <Route path="/settings" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+      </Routes>
+    </AppShell>
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <HashRouter>
+        <RootRouter />
+      </HashRouter>
+    </AuthProvider>
+  );
+}

@@ -1,0 +1,49 @@
+[package]
+name = "aquasync-business-desktop"
+version = "1.0.0"
+description = "AquaSync Business Desktop V1 — Offline Business Accounting, Inventory & Workforce Suite"
+authors = ["AquaSync"]
+edition = "2021"
+
+[lib]
+name = "aquasync_business_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "aquasync-business-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "aquasync_bench"
+path = "src/bin/bench.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.34", features = ["bundled", "backup"] }
+argon2 = "0.5"
+password-hash = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4"] }
+thiserror = "2"
+zeroize = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+rust_xlsxwriter = "0.82"
+printpdf = "0.7"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+base64 = "0.22"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

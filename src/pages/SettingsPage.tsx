@@ -1,0 +1,356 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle } from "lucide-react";
+import toast from "react-hot-toast";
+import { useAuth } from "../lib/auth";
+import { ipc, parseIpcError } from "../lib/ipc";
+
+export function SettingsPage() {
+  const { profile, theme, applyTheme, refreshProfile, refreshStatus } = useAuth();
+  const qc = useQueryClient();
+
+  const [name, setName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [address, setAddress] = useState("");
+  const [gstNumber, setGstNumber] = useState("");
+  const [invoiceDescription, setInvoiceDescription] = useState("");
+  const [cgstPct, setCgstPct] = useState("9");
+  const [sgstPct, setSgstPct] = useState("9");
+  const [igstPct, setIgstPct] = useState("0");
+  const [bankName, setBankName] = useState("");
+  const [bankBranch, setBankBranch] = useState("");
+  const [bankAccount, setBankAccount] = useState("");
+  const [bankIfsc, setBankIfsc] = useState("");
+  const [autoBackup, setAutoBackup] = useState(true);
+  const [backupDir, setBackupDir] = useState("");
+  const [retentionDays, setRetentionDays] = useState("30");
+
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+
+  useEffect(() => {
+    if (!profile) return;
+    setName(profile.name);
+    setPhone(profile.phone);
+    setAddress(profile.address);
+    setGstNumber(profile.gstNumber);
+    setInvoiceDescription(profile.invoiceDescription);
+    setCgstPct((profile.cgstBps / 100).toString());
+    setSgstPct((profile.sgstBps / 100).toString());
+    setIgstPct((profile.igstBps / 100).toString());
+    setBankName(profile.bankName);
+    setBankBranch(profile.bankBranch);
+    setBankAccount(profile.bankAccount);
+    setBankIfsc(profile.bankIfsc);
+    setAutoBackup(profile.autoBackupEnabled);
+    setBackupDir(profile.backupDir);
+    setRetentionDays(String(profile.backupRetentionDays));
+  }, [profile]);
+
+  const backupsQuery = useQuery({
+    queryKey: ["backups-list", backupDir],
+    queryFn: () => ipc.listBackups(backupDir || undefined),
+  });
+
+  const diagQuery = useQuery({
+    queryKey: ["diagnostics"],
+    queryFn: () => ipc.getDiagnostics(),
+  });
+
+  const saveProfileMut = useMutation({
+    mutationFn: () =>
+      ipc.updateBusinessProfile({
+        name,
+        phone,
+        address,
+        gstNumber,
+        invoiceDescription,
+        cgstBps: Math.round((parseFloat(cgstPct) || 0) * 100),
+        sgstBps: Math.round((parseFloat(sgstPct) || 0) * 100),
+        igstBps: Math.round((parseFloat(igstPct) || 0) * 100),
+        bankName,
+        bankBranch,
+        bankAccount,
+        bankIfsc,
+        autoBackupEnabled: autoBackup,
+        backupDir,
+        backupRetentionDays: parseInt(retentionDays, 10) || 30,
+      }),
+    onSuccess: async () => {
+      toast.success("Business settings saved");
+      await refreshProfile();
+      void qc.invalidateQueries({ queryKey: ["backups-list"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const changePwMut = useMutation({
+    mutationFn: () => {
+      if (newPw !== confirmPw) throw new Error("New passwords do not match");
+      return ipc.changePassword(curPw, newPw);
+    },
+    onSuccess: async () => {
+      toast.success("Password updated");
+      setCurPw("");
+      setNewPw("");
+      setConfirmPw("");
+      await refreshStatus();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const createBackupMut = useMutation({
+    mutationFn: () => ipc.createBackup(backupDir || undefined, "manual"),
+    onSuccess: (entry) => {
+      toast.success(`Backup created: ${entry.backupId}`);
+      void qc.invalidateQueries({ queryKey: ["backups-list"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const restoreMut = useMutation({
+    mutationFn: (path: string) => ipc.restoreBackup(path),
+    onSuccess: async () => {
+      toast.success("Backup verified & restored cleanly!");
+      await refreshProfile();
+      void qc.invalidateQueries();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const diag = diagQuery.data;
+
+  return (
+    <div className="space-y-6 max-w-6xl mx-auto">
+      <div>
+        <h1 className="text-2xl font-bold flex items-center gap-2">
+          <Settings className="w-6 h-6 text-brand" /> Enterprise Settings, Security & Backups
+        </h1>
+        <p className="text-sm text-muted">Configure business identity, GST defaults, password, backups & integrity diagnostics</p>
+      </div>
+
+      {/* Business Profile */}
+      <form
+        onSubmit={(e: FormEvent) => { e.preventDefault(); saveProfileMut.mutate(); }}
+        className="p-6 rounded-2xl bg-surface border border-border space-y-4"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold text-base">Enterprise Overview & Tax Defaults</h2>
+          <span className="text-xs text-muted font-mono">Slug: {profile?.slug}</span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs text-muted mb-1">Business Name *</label>
+            <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Phone</label>
+            <input value={phone} onChange={(e) => setPhone(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">GSTIN (15-char Indian format)</label>
+            <input value={gstNumber} onChange={(e) => setGstNumber(e.target.value)} placeholder="22AAAAA0000A1Z5" className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs text-muted mb-1">Business Address</label>
+            <input value={address} onChange={(e) => setAddress(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Default Invoice Subtitle</label>
+            <input value={invoiceDescription} onChange={(e) => setInvoiceDescription(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 sm:grid-cols-7 gap-3">
+          <div>
+            <label className="block text-xs text-muted mb-1">CGST %</label>
+            <input type="number" step="0.01" value={cgstPct} onChange={(e) => setCgstPct(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">SGST %</label>
+            <input type="number" step="0.01" value={sgstPct} onChange={(e) => setSgstPct(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">IGST %</label>
+            <input type="number" step="0.01" value={igstPct} onChange={(e) => setIgstPct(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Bank Name</label>
+            <input value={bankName} onChange={(e) => setBankName(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Branch</label>
+            <input value={bankBranch} onChange={(e) => setBankBranch(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Account No.</label>
+            <input value={bankAccount} onChange={(e) => setBankAccount(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div>
+            <label className="block text-xs text-muted mb-1">IFSC</label>
+            <input value={bankIfsc} onChange={(e) => setBankIfsc(e.target.value)} className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm uppercase" />
+          </div>
+        </div>
+
+        {/* Backup Config & Theme */}
+        <div className="pt-3 border-t border-border grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+          <div>
+            <label className="block text-xs text-muted mb-1">Display Theme</label>
+            <select
+              value={theme}
+              onChange={(e) => void applyTheme(e.target.value as "light" | "dark" | "system", true)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            >
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+              <option value="system">System</option>
+            </select>
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs text-muted mb-1">Custom / External Backup Directory (optional)</label>
+            <input value={backupDir} onChange={(e) => setBackupDir(e.target.value)} placeholder="Default: LocalAppData/backups" className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-xs cursor-pointer">
+              <input type="checkbox" checked={autoBackup} onChange={(e) => setAutoBackup(e.target.checked)} />
+              Auto Daily Backup
+            </label>
+            <input type="number" min="1" max="3650" value={retentionDays} onChange={(e) => setRetentionDays(e.target.value)} className="w-16 px-2 py-1.5 rounded-lg bg-input border border-input-border text-xs" title="Retention Days" />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button type="submit" disabled={saveProfileMut.isPending} className="px-5 py-2 rounded-xl bg-brand text-white text-sm font-medium">
+            {saveProfileMut.isPending ? "Saving..." : "Save Settings"}
+          </button>
+        </div>
+      </form>
+
+      {/* Password & Backups Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Change Password */}
+        <form
+          onSubmit={(e: FormEvent) => { e.preventDefault(); changePwMut.mutate(); }}
+          className="p-6 rounded-2xl bg-surface border border-border space-y-3.5"
+        >
+          <h2 className="font-semibold text-base flex items-center gap-2">
+            <Lock className="w-4 h-4 text-brand" /> Account Security (business)
+          </h2>
+          <div>
+            <label className="block text-xs text-muted mb-1">Current Password *</label>
+            <input required type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">New Password (min 6) *</label>
+              <input required type="password" minLength={6} value={newPw} onChange={(e) => setNewPw(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Confirm New Password *</label>
+              <input required type="password" minLength={6} value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            </div>
+          </div>
+          <button type="submit" disabled={changePwMut.isPending} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium">
+            {changePwMut.isPending ? "Updating..." : "Update Password"}
+          </button>
+        </form>
+
+        {/* Backup Management */}
+        <div className="p-6 rounded-2xl bg-surface border border-border space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-semibold text-base flex items-center gap-2">
+              <HardDrive className="w-4 h-4 text-brand" /> Data Backups & Restore
+            </h2>
+            <button
+              onClick={() => createBackupMut.mutate()}
+              disabled={createBackupMut.isPending}
+              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-500"
+            >
+              {createBackupMut.isPending ? "Backing up..." : "+ Backup Now"}
+            </button>
+          </div>
+          <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
+            {(backupsQuery.data ?? []).length === 0 ? (
+              <p className="text-xs text-muted">No backups found yet.</p>
+            ) : (
+              backupsQuery.data!.map((b) => (
+                <div key={b.backupId} className="p-3 rounded-xl bg-background/60 border border-border flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-semibold truncate">{b.backupId}</div>
+                    <div className="text-muted">
+                      {(b.dbSizeBytes / 1024).toFixed(1)} KB DB • {b.attachmentCount} attachments •{" "}
+                      <span className={b.manifestValid ? "text-emerald-400" : "text-rose-400"}>
+                        {b.manifestValid ? "SHA-256 Verified ✓" : "Checksum Invalid"}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    disabled={!b.manifestValid || restoreMut.isPending}
+                    onClick={() => {
+                      if (window.confirm(`Restore backup ${b.backupId}? Your current state will be preserved in a pre_restore backup.`)) {
+                        restoreMut.mutate(b.path);
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-brand/15 text-brand hover:bg-brand/25 font-medium shrink-0 disabled:opacity-40"
+                  >
+                    Restore
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Integrity Diagnostics */}
+      <div className="p-6 rounded-2xl bg-surface border border-border space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-semibold text-base flex items-center gap-2">
+            <Database className="w-4 h-4 text-brand" /> Database Integrity & Storage Diagnostics
+          </h2>
+          <button onClick={() => void diagQuery.refetch()} className="text-xs text-brand hover:underline">
+            Run Check Now
+          </button>
+        </div>
+        {diag && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-background/60 border border-border">
+              <div className="text-muted">SQLite Integrity</div>
+              <div className="font-semibold mt-1 flex items-center gap-1">
+                {diag.dbIntegrityOk ? <CheckCircle2 className="w-4 h-4 text-emerald-400" /> : <AlertTriangle className="w-4 h-4 text-rose-400" />}
+                {diag.dbIntegrityOk ? "OK (WAL FULL)" : "FAILED"}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-background/60 border border-border">
+              <div className="text-muted">Balance Reconciliation</div>
+              <div className="font-semibold mt-1 flex items-center gap-1">
+                <ShieldCheck className={`w-4 h-4 ${diag.customerBalanceMismatches === 0 ? "text-emerald-400" : "text-rose-400"}`} />
+                {diag.customerBalanceMismatches} mismatches
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-background/60 border border-border">
+              <div className="text-muted">DB + WAL Size</div>
+              <div className="font-mono font-semibold mt-1">
+                {((diag.dbSizeBytes + diag.walSizeBytes) / 1024).toFixed(1)} KB (v{diag.schemaVersion})
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-background/60 border border-border">
+              <div className="text-muted">Attachments / Quarantine</div>
+              <div className="font-mono font-semibold mt-1">
+                {diag.attachmentCount} files • {diag.quarantinedFiles} quarantined
+              </div>
+            </div>
+            <div className="col-span-2 sm:col-span-4 text-[11px] text-muted font-mono truncate">
+              Data Directory: {diag.dataDir}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

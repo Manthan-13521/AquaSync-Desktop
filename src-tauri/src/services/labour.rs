@@ -1,0 +1,646 @@
+//! Labour & Vehicles service — Staff CRUD, Attendance, Wages, Advances, 3-month Summary, Vehicles.
+//!
+//! Full historical payroll & attendance records are preserved indefinitely (no destructive 90-day purge).
+//! All monetary values in integer `i64` paise. IST calendar used for today/month boundaries.
+
+use crate::error::{AppError, AppResult};
+use crate::models::{
+    CreateLabourInput, CreateVehicleInput, LabourListResponse, LabourMonthSummary,
+    LabourPageSummary, LabourStaffView, LabourThreeMonthSummaryResponse, MarkAttendanceInput,
+    PayLabourInput, UpdateAdvanceInput, UpdateLabourInput, VehicleRecord,
+};
+use crate::services::parse_date_key;
+use chrono::{Datelike, NaiveDate, Utc};
+use chrono_tz::Asia::Kolkata;
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+
+fn ist_today_str() -> String {
+    Utc::now()
+        .with_timezone(&Kolkata)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn validate_month_key(month: &str) -> AppResult<(i32, u32, String)> {
+    let trimmed = month.trim();
+    if trimmed.len() != 7 || &trimmed[4..5] != "-" {
+        return Err(AppError::Validation(
+            "Month must be formatted as YYYY-MM".into(),
+        ));
+    }
+    let y: i32 = trimmed[0..4]
+        .parse()
+        .map_err(|_| AppError::Validation("Invalid year in month".into()))?;
+    let m: u32 = trimmed[5..7]
+        .parse()
+        .map_err(|_| AppError::Validation("Invalid month number".into()))?;
+    if !(1..=12).contains(&m) {
+        return Err(AppError::Validation("Month must be between 01 and 12".into()));
+    }
+    Ok((y, m, format!("{:04}-{:02}", y, m)))
+}
+
+fn calc_earned_paise(present_days: i64, half_days: i64, daily_rate_paise: i64) -> i64 {
+    ((present_days * 2 + half_days) * daily_rate_paise) / 2
+}
+
+pub fn get_labour_list(
+    conn: &Connection,
+    search: Option<&str>,
+    date_override: Option<&str>,
+    month_override: Option<&str>,
+    page: Option<i64>,
+    limit: Option<i64>,
+) -> AppResult<LabourListResponse> {
+    let today_str = match date_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            parse_date_key(d)?;
+            d.to_string()
+        }
+        None => ist_today_str(),
+    };
+    let month_key = match month_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => validate_month_key(m)?.2,
+        None => today_str[..7].to_string(),
+    };
+    let month_like = format!("{month_key}-%");
+
+    let page = page.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let offset = (page - 1) * limit;
+
+    let mut clauses = vec!["is_active = 1".to_string()];
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
+    if let Some(s) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let pat = format!("%{}%", s.to_lowercase());
+        let p1 = bind_vals.len() + 1;
+        let p2 = bind_vals.len() + 2;
+        let p3 = bind_vals.len() + 3;
+        clauses.push(format!(
+            "(name_lower LIKE ?{p1} OR LOWER(role) LIKE ?{p2} OR phone LIKE ?{p3})"
+        ));
+        bind_vals.push(SqlValue::Text(pat.clone()));
+        bind_vals.push(SqlValue::Text(pat.clone()));
+        bind_vals.push(SqlValue::Text(format!("%{}%", s)));
+    }
+    let where_sql = format!("WHERE {}", clauses.join(" AND "));
+
+    let total: i64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM labour_staff {where_sql}"),
+        rusqlite::params_from_iter(bind_vals.iter()),
+        |r| r.get(0),
+    )?;
+
+    // Compute page summary across ALL active staff
+    let mut all_stmt = conn.prepare(
+        "SELECT id, salary_paise FROM labour_staff WHERE is_active = 1",
+    )?;
+    let all_staff = all_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut sum_present_today = 0i64;
+    let mut sum_total_paid = 0i64;
+    let mut sum_total_advance = 0i64;
+    let mut sum_total_due = 0i64;
+
+    let compute_staff_metrics =
+        |labour_id: &str, salary_paise: i64| -> AppResult<(Option<String>, i64, i64, i64, i64, i64, i64, i64, i64)> {
+            let today_status: Option<String> = conn
+                .query_row(
+                    "SELECT status FROM labour_attendance WHERE labour_id = ?1 AND att_date = ?2",
+                    params![labour_id, today_str],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let (month_p, month_h): (i64, i64) = conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+                 FROM labour_attendance WHERE labour_id = ?1 AND att_date LIKE ?2",
+                params![labour_id, month_like],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let month_earned = calc_earned_paise(month_p, month_h, salary_paise);
+
+            let (life_p, life_h): (i64, i64) = conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+                 FROM labour_attendance WHERE labour_id = ?1",
+                [labour_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let lifetime_earned = calc_earned_paise(life_p, life_h, salary_paise);
+
+            let total_paid: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_payments WHERE labour_id = ?1",
+                [labour_id],
+                |r| r.get(0),
+            )?;
+            let total_advance: i64 = conn.query_row(
+                "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advances WHERE labour_id = ?1",
+                [labour_id],
+                |r| r.get(0),
+            )?;
+            let month_advance: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(amount_paise, 0) FROM labour_advances WHERE labour_id = ?1 AND month = ?2",
+                    params![labour_id, month_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            let due = lifetime_earned - total_paid - total_advance;
+            Ok((
+                today_status,
+                month_p,
+                month_h,
+                month_earned,
+                lifetime_earned,
+                total_paid,
+                due,
+                total_advance,
+                month_advance,
+            ))
+        };
+
+    for (id, sal) in &all_staff {
+        let (ts, _, _, _, _, paid, due, adv, _) = compute_staff_metrics(id, *sal)?;
+        if ts.as_deref() == Some("present") {
+            sum_present_today += 1;
+        }
+        sum_total_paid += paid;
+        sum_total_advance += adv;
+        if due > 0 {
+            sum_total_due += due;
+        }
+    }
+
+    let mut page_params = bind_vals;
+    let lim_idx = page_params.len() + 1;
+    let off_idx = page_params.len() + 2;
+    page_params.push(SqlValue::Integer(limit));
+    page_params.push(SqlValue::Integer(offset));
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, name, role, salary_paise, phone
+         FROM labour_staff
+         {where_sql}
+         ORDER BY name_lower ASC, id ASC
+         LIMIT ?{lim_idx} OFFSET ?{off_idx}"
+    ))?;
+
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut staff = Vec::with_capacity(rows.len());
+    for (id, name, role, salary_paise, phone) in rows {
+        let (
+            today_status,
+            month_present_days,
+            month_half_days,
+            month_earned_paise,
+            lifetime_earned_paise,
+            total_paid_paise,
+            due_paise,
+            advance_paise,
+            month_advance_paise,
+        ) = compute_staff_metrics(&id, salary_paise)?;
+
+        let status_label = if due_paise > 0 {
+            "Due".to_string()
+        } else if due_paise < 0 {
+            "Overpaid / Advance".to_string()
+        } else {
+            "Settled".to_string()
+        };
+
+        staff.push(LabourStaffView {
+            id,
+            name,
+            role,
+            salary_paise,
+            phone,
+            today_status,
+            month_present_days,
+            month_half_days,
+            month_earned_paise,
+            lifetime_earned_paise,
+            total_paid_paise,
+            due_paise,
+            advance_paise,
+            month_advance_paise,
+            status_label,
+        });
+    }
+
+    let total_pages = if total == 0 {
+        1
+    } else {
+        (total + limit - 1) / limit
+    };
+
+    Ok(LabourListResponse {
+        staff,
+        summary: LabourPageSummary {
+            total_staff: all_staff.len() as i64,
+            present_today: sum_present_today,
+            total_paid_paise: sum_total_paid,
+            total_advance_paise: sum_total_advance,
+            total_due_paise: sum_total_due,
+        },
+        total,
+        page,
+        limit,
+        total_pages,
+    })
+}
+
+pub fn get_labour_three_month_summary(
+    conn: &Connection,
+    labour_id: &str,
+) -> AppResult<LabourThreeMonthSummaryResponse> {
+    let row: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT name, salary_paise FROM labour_staff WHERE id = ?1",
+            [labour_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((name, salary_per_day_paise)) = row else {
+        return Err(AppError::NotFound("Labour staff not found".into()));
+    };
+
+    let now_ist = Utc::now().with_timezone(&Kolkata);
+    let mut year = now_ist.year();
+    let mut month = now_ist.month() as i32;
+    let mut month_pairs = Vec::with_capacity(3);
+    for _ in 0..3 {
+        month_pairs.push((year, month as u32));
+        month -= 1;
+        if month == 0 {
+            month = 12;
+            year -= 1;
+        }
+    }
+
+    let mut months = Vec::with_capacity(3);
+    for (y, m) in month_pairs {
+        let m_key = format!("{:04}-{:02}", y, m);
+        let m_like = format!("{m_key}-%");
+        let (present_days, half_days): (i64, i64) = conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+             FROM labour_attendance WHERE labour_id = ?1 AND att_date LIKE ?2",
+            params![labour_id, m_like],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let earned_paise = calc_earned_paise(present_days, half_days, salary_per_day_paise);
+        let paid_paise: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_payments
+             WHERE labour_id = ?1 AND paid_at LIKE ?2",
+            params![labour_id, m_like],
+            |r| r.get(0),
+        )?;
+        let advance_amount_paise: i64 = conn
+            .query_row(
+                "SELECT COALESCE(amount_paise, 0) FROM labour_advances WHERE labour_id = ?1 AND month = ?2",
+                params![labour_id, m_key],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+
+        let due_amount_paise = earned_paise - paid_paise - advance_amount_paise;
+        let status = if due_amount_paise > 0 {
+            "Due".to_string()
+        } else if due_amount_paise < 0 {
+            "Advance".to_string()
+        } else {
+            "Settled".to_string()
+        };
+        let label = NaiveDate::from_ymd_opt(y, m, 1)
+            .map(|d| d.format("%B").to_string())
+            .unwrap_or(m_key);
+
+        months.push(LabourMonthSummary {
+            month: label,
+            year: y,
+            present_days,
+            half_days,
+            earned_paise,
+            paid_paise,
+            status,
+            due_amount_paise,
+            advance_amount_paise,
+        });
+    }
+
+    Ok(LabourThreeMonthSummaryResponse {
+        labour_id: labour_id.to_string(),
+        name,
+        salary_per_day_paise,
+        months,
+    })
+}
+
+pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> AppResult<()> {
+    parse_date_key(&input.date)?;
+    if input.records.is_empty() {
+        return Err(AppError::Validation(
+            "At least one attendance record is required".into(),
+        ));
+    }
+
+    let now_str = Utc::now().to_rfc3339();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    for rec in &input.records {
+        let status = match rec.status.trim().to_lowercase().as_str() {
+            "present" => "present",
+            "half_day" | "half" => "half_day",
+            "absent" => "absent",
+            other => {
+                return Err(AppError::Validation(format!(
+                    "Invalid attendance status '{}'. Expected present, half_day, or absent",
+                    other
+                )))
+            }
+        };
+        let exists: bool = tx.query_row(
+            "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
+            [&rec.labour_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(AppError::NotFound(format!(
+                "Active labour staff {} not found",
+                rec.labour_id
+            )));
+        }
+
+        let att_id = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO labour_attendance (id, labour_id, att_date, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(labour_id, att_date) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+            params![att_id, rec.labour_id, input.date, status, now_str],
+        )?;
+    }
+
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn create_labour_staff(conn: &mut Connection, input: CreateLabourInput) -> AppResult<String> {
+    let name = input.name.trim().to_string();
+    let role = input.role.trim().to_string();
+    if name.is_empty() || name.len() > 100 {
+        return Err(AppError::Validation("Staff name must be 1-100 chars".into()));
+    }
+    if role.is_empty() || role.len() > 80 {
+        return Err(AppError::Validation("Role must be 1-80 chars".into()));
+    }
+    if input.salary_paise <= 0 {
+        return Err(AppError::Validation(
+            "Daily salary must be positive".into(),
+        ));
+    }
+    let phone = input
+        .phone
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(20)
+        .collect::<String>();
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_str = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO labour_staff (id, name, name_lower, role, salary_paise, phone, is_active, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7)",
+        params![id, name, name.to_lowercase(), role, input.salary_paise, phone, now_str],
+    )?;
+    conn.execute(
+        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
+         VALUES ('LABOUR_CREATED', 'labour_staff', ?1, ?2, ?3)",
+        params![id, serde_json::json!({ "name": name, "role": role }).to_string(), now_str],
+    )?;
+
+    Ok(id)
+}
+
+pub fn update_labour_staff(conn: &mut Connection, input: UpdateLabourInput) -> AppResult<()> {
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row(
+            "SELECT name, role, salary_paise, phone FROM labour_staff WHERE id = ?1 AND is_active = 1",
+            [&input.id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((cur_name, cur_role, cur_sal, cur_phone)) = row else {
+        return Err(AppError::NotFound("Labour staff not found".into()));
+    };
+
+    let name = input
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cur_name);
+    let role = input
+        .role
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cur_role);
+    let salary = input.salary_paise.unwrap_or(cur_sal);
+    if salary <= 0 {
+        return Err(AppError::Validation("Daily salary must be positive".into()));
+    }
+    let phone = input
+        .phone
+        .map(|s| s.trim().chars().take(20).collect())
+        .unwrap_or(cur_phone);
+
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute(
+        "UPDATE labour_staff SET name = ?1, name_lower = ?2, role = ?3, salary_paise = ?4, phone = ?5, updated_at = ?6
+         WHERE id = ?7",
+        params![name, name.to_lowercase(), role, salary, phone, now_str, input.id],
+    )?;
+    Ok(())
+}
+
+pub fn archive_labour_staff(conn: &mut Connection, labour_id: &str) -> AppResult<()> {
+    let now_str = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "UPDATE labour_staff SET is_active = 0, updated_at = ?1 WHERE id = ?2 AND is_active = 1",
+        params![now_str, labour_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::NotFound(
+            "Labour staff not found or already inactive".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn pay_labour(conn: &mut Connection, input: PayLabourInput) -> AppResult<()> {
+    if input.amount_paise <= 0 {
+        return Err(AppError::Validation(
+            "Payment amount must be positive".into(),
+        ));
+    }
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1",
+        [&input.labour_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound("Labour staff not found".into()));
+    }
+
+    let paid_at = match input.paid_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => {
+            parse_date_key(d)?;
+            d.to_string()
+        }
+        None => ist_today_str(),
+    };
+    let notes = input
+        .notes
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(300)
+        .collect::<String>();
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_str = Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO labour_payments (id, labour_id, amount_paise, notes, paid_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![id, input.labour_id, input.amount_paise, notes, paid_at, now_str],
+    )?;
+    conn.execute(
+        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
+         VALUES ('LABOUR_PAID', 'labour_payments', ?1, ?2, ?3)",
+        params![
+            id,
+            serde_json::json!({ "labourId": input.labour_id, "amountPaise": input.amount_paise }).to_string(),
+            now_str
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn update_advance(conn: &mut Connection, input: UpdateAdvanceInput) -> AppResult<()> {
+    if input.amount_paise < 0 {
+        return Err(AppError::Validation(
+            "Advance amount cannot be negative".into(),
+        ));
+    }
+    let (_, _, month_key) = validate_month_key(&input.month)?;
+    let exists: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1",
+        [&input.labour_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::NotFound("Labour staff not found".into()));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO labour_advances (id, labour_id, month, amount_paise, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(labour_id, month) DO UPDATE SET amount_paise = excluded.amount_paise, updated_at = excluded.updated_at",
+        params![id, input.labour_id, month_key, input.amount_paise, now_str],
+    )?;
+    Ok(())
+}
+
+// ─── Vehicles ──────────────────────────────────────────────────────────────
+
+pub fn list_vehicles(conn: &Connection) -> AppResult<Vec<VehicleRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, owner_name, vehicle_number, created_at FROM vehicles ORDER BY created_at DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(VehicleRecord {
+                id: r.get(0)?,
+                owner_name: r.get(1)?,
+                vehicle_number: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn create_vehicle(conn: &mut Connection, input: CreateVehicleInput) -> AppResult<VehicleRecord> {
+    let owner = input.owner_name.trim().to_string();
+    let plate: String = input
+        .vehicle_number
+        .trim()
+        .to_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if owner.is_empty() || owner.len() > 100 {
+        return Err(AppError::Validation("Owner name must be 1-100 chars".into()));
+    }
+    if plate.is_empty() || plate.len() > 20 {
+        return Err(AppError::Validation(
+            "Valid vehicle number is required".into(),
+        ));
+    }
+
+    let dup: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM vehicles WHERE vehicle_number = ?1",
+        [&plate],
+        |r| r.get(0),
+    )?;
+    if dup {
+        return Err(AppError::Conflict(format!(
+            "Vehicle {} already registered",
+            plate
+        )));
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_str = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO vehicles (id, owner_name, vehicle_number, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![id, owner, plate, now_str],
+    )?;
+    Ok(VehicleRecord {
+        id,
+        owner_name: owner,
+        vehicle_number: plate,
+        created_at: now_str,
+    })
+}
+
+pub fn delete_vehicle(conn: &mut Connection, vehicle_id: &str) -> AppResult<()> {
+    let changed = conn.execute("DELETE FROM vehicles WHERE id = ?1", [vehicle_id])?;
+    if changed == 0 {
+        return Err(AppError::NotFound("Vehicle not found".into()));
+    }
+    Ok(())
+}

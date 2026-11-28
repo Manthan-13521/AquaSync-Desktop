@@ -1,0 +1,261 @@
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { BarChart3, Loader2 } from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import { formatMilli, formatRupees, ipc } from "../lib/ipc";
+
+const PIE_COLORS = ["#8b5cf6", "#22c55e", "#0ea5e9", "#f59e0b", "#ef4444", "#ec4899"];
+
+export function AnalyticsPage() {
+  const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly">("30d");
+
+  const { data, isLoading } = useQuery({
+    queryKey: ["advanced-analytics", timeframe],
+    queryFn: () => ipc.getAdvancedAnalytics(timeframe),
+  });
+
+  if (isLoading || !data) {
+    return (
+      <div className="py-16 flex items-center justify-center gap-2 text-muted">
+        <Loader2 className="w-5 h-5 animate-spin" /> Crunching Business Intelligence...
+      </div>
+    );
+  }
+
+  const trendChart = data.trendData.map((p) => ({
+    date: p.date,
+    Revenue: p.revenuePaise / 100,
+    Expenses: p.expensesPaise / 100,
+    Profit: p.profitPaise / 100,
+  }));
+
+  const yearlyChart = data.yearlyReport.map((p) => ({
+    month: p.month,
+    Revenue: p.revenuePaise / 100,
+    Profit: p.profitPaise / 100,
+  }));
+
+  const pieData = data.topProducts.map((p) => ({
+    name: p.name,
+    value: p.totalRevenuePaise / 100,
+  }));
+
+  return (
+    <div className="space-y-6 max-w-7xl mx-auto">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold flex items-center gap-2">
+            <BarChart3 className="w-6 h-6 text-brand" /> Business Intelligence
+          </h1>
+          <p className="text-sm text-muted">IST revenue trends, profitability, top products & cashflow health</p>
+        </div>
+
+        <div className="flex gap-1.5 bg-surface p-1 rounded-xl border border-border">
+          {(["7d", "30d", "yearly"] as const).map((tf) => (
+            <button
+              key={tf}
+              onClick={() => setTimeframe(tf)}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium uppercase ${
+                timeframe === tf ? "bg-brand text-white" : "text-muted hover:text-foreground"
+              }`}
+            >
+              {tf === "yearly" ? "This Year" : tf}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 6 Metric Cards */}
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3.5">
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Revenue</div>
+          <div className="text-lg font-bold font-mono text-emerald-400 mt-1">{formatRupees(data.totalRevenuePaise)}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Expenses</div>
+          <div className="text-lg font-bold font-mono text-rose-400 mt-1">{formatRupees(data.totalExpensesPaise)}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Net Profit</div>
+          <div className={`text-lg font-bold font-mono mt-1 ${data.netProfitPaise >= 0 ? "text-brand" : "text-rose-400"}`}>
+            {formatRupees(data.netProfitPaise)}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Receivables</div>
+          <div className="text-lg font-bold font-mono text-amber-400 mt-1">{formatRupees(data.totalReceivablesPaise)}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Payables</div>
+          <div className="text-lg font-bold font-mono mt-1">{formatRupees(data.totalPayablesPaise)}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Net Cash Flow</div>
+          <div className={`text-lg font-bold font-mono mt-1 ${data.currentCashFlowPaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+            {formatRupees(data.currentCashFlowPaise)}
+          </div>
+          <div className="text-[10px] text-muted mt-0.5">
+            In: {formatRupees(data.cashInPaise, false)} • Out: {formatRupees(data.cashOutPaise, false)}
+          </div>
+        </div>
+      </div>
+
+      {/* Charts */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
+          <h2 className="font-semibold text-sm">Revenue & Profit Trend</h2>
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={trendChart}>
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--muted)" }} />
+                <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
+                <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                <Area type="monotone" dataKey="Revenue" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.2} />
+                <Area type="monotone" dataKey="Profit" stroke="#22c55e" fill="#22c55e" fillOpacity={0.15} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
+          <h2 className="font-semibold text-sm">Yearly Performance (IST Calendar Months)</h2>
+          <div className="h-64">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={yearlyChart}>
+                <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                <XAxis dataKey="month" tick={{ fontSize: 11, fill: "var(--muted)" }} />
+                <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
+                <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                <Bar dataKey="Revenue" fill="#8b5cf6" radius={[6, 6, 0, 0]} />
+                <Bar dataKey="Profit" fill="#22c55e" radius={[6, 6, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </div>
+
+      {/* Insights & Breakdown */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        {/* Top Customers & Pending */}
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
+          <h2 className="font-semibold text-sm">Top Customers by Sales</h2>
+          <div className="space-y-2">
+            {data.topCustomers.length === 0 ? (
+              <p className="text-xs text-muted">No sales in selected timeframe.</p>
+            ) : (
+              data.topCustomers.map((c) => (
+                <div key={c.id} className="flex justify-between text-xs py-1.5 border-b border-border last:border-0">
+                  <span className="font-medium truncate">{c.name}</span>
+                  <span className="font-mono">{formatRupees(c.totalPurchasePaise)}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <h3 className="font-semibold text-xs text-muted uppercase pt-2">Highest Pending Dues</h3>
+          <div className="space-y-2">
+            {data.highestPending.map((c) => (
+              <div key={c.id} className="flex justify-between text-xs py-1 border-b border-border last:border-0">
+                <span className="truncate">{c.name}</span>
+                <span className="font-mono text-amber-400">{formatRupees(c.currentDuePaise)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Product Pie */}
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
+          <h2 className="font-semibold text-sm">Top Products by Revenue</h2>
+          {pieData.length === 0 ? (
+            <div className="py-12 text-center text-xs text-muted">No product data in timeframe.</div>
+          ) : (
+            <>
+              <div className="h-44">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie data={pieData} dataKey="value" nameKey="name" outerRadius={68} innerRadius={35}>
+                      {pieData.map((_, idx) => (
+                        <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
+                      ))}
+                    </Pie>
+                    <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                  </PieChart>
+                </ResponsiveContainer>
+              </div>
+              <div className="space-y-1">
+                {data.topProducts.map((p, idx) => (
+                  <div key={p.name} className="flex justify-between text-xs">
+                    <span className="flex items-center gap-1.5 truncate">
+                      <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: PIE_COLORS[idx % PIE_COLORS.length] }} />
+                      {p.name} ({formatMilli(p.totalSoldMilli)})
+                    </span>
+                    <span className="font-mono">{formatRupees(p.totalRevenuePaise)}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Payment Methods & Health */}
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
+          <h2 className="font-semibold text-sm">Payment Methods & Health</h2>
+          <div className="space-y-2">
+            {data.methodsBreakdown.length === 0 ? (
+              <p className="text-xs text-muted">No receipts in timeframe.</p>
+            ) : (
+              data.methodsBreakdown.map((m) => (
+                <div key={m.method} className="flex justify-between text-xs py-1 border-b border-border last:border-0">
+                  <span className="uppercase font-medium">{m.method}</span>
+                  <span className="font-mono text-emerald-400">{formatRupees(m.totalPaise)}</span>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-3 pt-2 border-t border-border">
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>Profit Margin</span>
+                <span className="font-mono">{data.profitMarginPct.toFixed(1)}%</span>
+              </div>
+              <div className="h-2 rounded-full bg-surface-hover overflow-hidden">
+                <div className="h-full bg-emerald-500" style={{ width: `${Math.max(0, Math.min(100, data.profitMarginPct))}%` }} />
+              </div>
+            </div>
+            <div>
+              <div className="flex justify-between text-xs mb-1">
+                <span>Receivable Ratio</span>
+                <span className="font-mono">{data.receivableRatioPct.toFixed(1)}%</span>
+              </div>
+              <div className="h-2 rounded-full bg-surface-hover overflow-hidden">
+                <div className="h-full bg-amber-500" style={{ width: `${Math.max(0, Math.min(100, data.receivableRatioPct))}%` }} />
+              </div>
+            </div>
+            <div className="flex justify-between text-xs pt-1">
+              <span className="text-muted">Cash Flow Status</span>
+              <span className={`font-semibold ${
+                data.cashFlowStatus === "Positive" ? "text-emerald-400" : data.cashFlowStatus === "Negative" ? "text-rose-400" : "text-muted"
+              }`}>
+                {data.cashFlowStatus}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
