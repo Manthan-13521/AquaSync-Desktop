@@ -13,6 +13,7 @@ use crate::services::parse_date_key;
 use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use std::collections::HashMap;
 
 fn ist_today_str() -> String {
     Utc::now()
@@ -91,7 +92,7 @@ pub fn get_labour_list(
         |r| r.get(0),
     )?;
 
-    // Compute page summary across ALL active staff
+    // Batch aggregate queries across ALL active staff (eliminates N+1 queries on 250k+ rows)
     let mut all_stmt = conn.prepare(
         "SELECT id, salary_paise FROM labour_staff WHERE is_active = 1",
     )?;
@@ -99,79 +100,79 @@ pub fn get_labour_list(
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut today_map: HashMap<String, String> = HashMap::new();
+    {
+        let mut s = conn.prepare("SELECT labour_id, status FROM labour_attendance WHERE att_date = ?1")?;
+        for r in s.query_map([&today_str], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (lid, st) = r?;
+            today_map.insert(lid, st);
+        }
+    }
+
+    let mut month_att_map: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT labour_id,
+                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+             FROM labour_attendance WHERE att_date LIKE ?1 GROUP BY labour_id",
+        )?;
+        for r in s.query_map([&month_like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
+            let (lid, p, h) = r?;
+            month_att_map.insert(lid, (p, h));
+        }
+    }
+
+    let mut life_att_map: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let mut s = conn.prepare(
+            "SELECT labour_id,
+                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+             FROM labour_attendance GROUP BY labour_id",
+        )?;
+        for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
+            let (lid, p, h) = r?;
+            life_att_map.insert(lid, (p, h));
+        }
+    }
+
+    let mut paid_map: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare("SELECT labour_id, COALESCE(SUM(amount_paise), 0) FROM labour_payments GROUP BY labour_id")?;
+        for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (lid, amt) = r?;
+            paid_map.insert(lid, amt);
+        }
+    }
+
+    let mut total_adv_map: HashMap<String, i64> = HashMap::new();
+    let mut month_adv_map: HashMap<String, i64> = HashMap::new();
+    {
+        let mut s = conn.prepare("SELECT labour_id, month, amount_paise FROM labour_advances")?;
+        for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
+            let (lid, m, amt) = r?;
+            *total_adv_map.entry(lid.clone()).or_insert(0) += amt;
+            if m == month_key {
+                month_adv_map.insert(lid, amt);
+            }
+        }
+    }
+
     let mut sum_present_today = 0i64;
     let mut sum_total_paid = 0i64;
     let mut sum_total_advance = 0i64;
     let mut sum_total_due = 0i64;
 
-    let compute_staff_metrics =
-        |labour_id: &str, salary_paise: i64| -> AppResult<(Option<String>, i64, i64, i64, i64, i64, i64, i64, i64)> {
-            let today_status: Option<String> = conn
-                .query_row(
-                    "SELECT status FROM labour_attendance WHERE labour_id = ?1 AND att_date = ?2",
-                    params![labour_id, today_str],
-                    |r| r.get(0),
-                )
-                .optional()?;
-
-            let (month_p, month_h): (i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
-                 FROM labour_attendance WHERE labour_id = ?1 AND att_date LIKE ?2",
-                params![labour_id, month_like],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let month_earned = calc_earned_paise(month_p, month_h, salary_paise);
-
-            let (life_p, life_h): (i64, i64) = conn.query_row(
-                "SELECT
-                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
-                 FROM labour_attendance WHERE labour_id = ?1",
-                [labour_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let lifetime_earned = calc_earned_paise(life_p, life_h, salary_paise);
-
-            let total_paid: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_payments WHERE labour_id = ?1",
-                [labour_id],
-                |r| r.get(0),
-            )?;
-            let total_advance: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advances WHERE labour_id = ?1",
-                [labour_id],
-                |r| r.get(0),
-            )?;
-            let month_advance: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(amount_paise, 0) FROM labour_advances WHERE labour_id = ?1 AND month = ?2",
-                    params![labour_id, month_key],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .unwrap_or(0);
-
-            let due = lifetime_earned - total_paid - total_advance;
-            Ok((
-                today_status,
-                month_p,
-                month_h,
-                month_earned,
-                lifetime_earned,
-                total_paid,
-                due,
-                total_advance,
-                month_advance,
-            ))
-        };
-
     for (id, sal) in &all_staff {
-        let (ts, _, _, _, _, paid, due, adv, _) = compute_staff_metrics(id, *sal)?;
-        if ts.as_deref() == Some("present") {
+        if today_map.get(id).map(|s| s.as_str()) == Some("present") {
             sum_present_today += 1;
         }
+        let (lp, lh) = life_att_map.get(id).copied().unwrap_or((0, 0));
+        let earned = calc_earned_paise(lp, lh, *sal);
+        let paid = paid_map.get(id).copied().unwrap_or(0);
+        let adv = total_adv_map.get(id).copied().unwrap_or(0);
+        let due = earned - paid - adv;
         sum_total_paid += paid;
         sum_total_advance += adv;
         if due > 0 {
@@ -207,17 +208,15 @@ pub fn get_labour_list(
 
     let mut staff = Vec::with_capacity(rows.len());
     for (id, name, role, salary_paise, phone) in rows {
-        let (
-            today_status,
-            month_present_days,
-            month_half_days,
-            month_earned_paise,
-            lifetime_earned_paise,
-            total_paid_paise,
-            due_paise,
-            advance_paise,
-            month_advance_paise,
-        ) = compute_staff_metrics(&id, salary_paise)?;
+        let today_status = today_map.get(&id).cloned();
+        let (month_present_days, month_half_days) = month_att_map.get(&id).copied().unwrap_or((0, 0));
+        let month_earned_paise = calc_earned_paise(month_present_days, month_half_days, salary_paise);
+        let (lp, lh) = life_att_map.get(&id).copied().unwrap_or((0, 0));
+        let lifetime_earned_paise = calc_earned_paise(lp, lh, salary_paise);
+        let total_paid_paise = paid_map.get(&id).copied().unwrap_or(0);
+        let advance_paise = total_adv_map.get(&id).copied().unwrap_or(0);
+        let month_advance_paise = month_adv_map.get(&id).copied().unwrap_or(0);
+        let due_paise = lifetime_earned_paise - total_paid_paise - advance_paise;
 
         let status_label = if due_paise > 0 {
             "Due".to_string()

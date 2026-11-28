@@ -328,6 +328,9 @@ fn seed_dataset(conn: &mut Connection, cfg: &ScaleConfig) {
         t5.elapsed().as_secs_f64(),
         t0.elapsed().as_secs_f64()
     );
+    let ta = Instant::now();
+    conn.execute_batch("ANALYZE;").unwrap();
+    println!("  ANALYZE completed in {:.2}s", ta.elapsed().as_secs_f64());
 }
 
 fn main() {

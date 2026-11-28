@@ -1,18 +1,62 @@
 //! Analytics service — Dashboard KPIs and Advanced Business Intelligence.
 //!
 //! All currency values are integer `i64` paise; all IST boundaries use `chrono_tz::Asia::Kolkata`.
-//! Consistently matches `PAYMENT` with `transaction_type IN ('paid', 'sent')` for disbursements.
+//! Uses single-pass covering-index queries and partial indexes so 3.325M+ rows stay fast.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
     AdvancedAnalyticsResponse, CustomerInsightPoint, DashboardStatsResponse, MethodBreakdownPoint,
-    ProductStatPoint, TransactionFilter, TransactionRecord, TrendPoint, YearlyMonthPoint,
+    ProductStatPoint, TransactionItemDto, TransactionRecord, TrendPoint, YearlyMonthPoint,
 };
-use crate::services::ledger::list_transactions;
 use crate::services::{ist_month_range_ms, ist_today_range_ms, ist_year_range_ms};
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, Connection};
+use std::collections::HashMap;
+
+fn fetch_recent_limit(conn: &Connection, sql: &str, load_items: bool) -> AppResult<Vec<TransactionRecord>> {
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt
+        .query_map([], |r| {
+            Ok(TransactionRecord {
+                id: r.get(0)?,
+                customer_id: r.get(1)?,
+                customer_name: r.get(2)?,
+                tx_date: r.get(3)?,
+                category: r.get(4)?,
+                transaction_type: r.get(5)?,
+                amount_paise: r.get(6)?,
+                paid_amount_paise: r.get(7)?,
+                transportation_cost_paise: r.get(8)?,
+                payment_method: r.get(9)?,
+                notes: r.get(10)?,
+                receipt_attachment_id: r.get(11)?,
+                items: Vec::new(),
+                created_at: r.get(12)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if load_items {
+        let mut item_stmt = conn.prepare(
+            "SELECT name, qty_milli, price_paise FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC",
+        )?;
+        for rec in &mut rows {
+            if rec.category == "SALE" {
+                rec.items = item_stmt
+                    .query_map([&rec.id], |ir| {
+                        Ok(TransactionItemDto {
+                            name: ir.get(0)?,
+                            qty_milli: ir.get(1)?,
+                            price_paise: ir.get(2)?,
+                        })
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+            }
+        }
+    }
+    Ok(rows)
+}
 
 pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsResponse> {
     let now = Utc::now();
@@ -20,32 +64,19 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
     let (month_start, _) = ist_month_range_ms(now);
     let (year_start, _) = ist_year_range_ms(now);
 
-    let daily_sales_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0)
-         FROM transactions
-         WHERE category = 'SALE' AND transaction_type = 'sent'
-           AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![day_start, now_ms],
-        |r| r.get(0),
-    )?;
-
-    let monthly_sales_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0)
-         FROM transactions
-         WHERE category = 'SALE' AND transaction_type = 'sent'
-           AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![month_start, now_ms],
-        |r| r.get(0),
-    )?;
-
-    let yearly_sales_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0)
-         FROM transactions
-         WHERE category = 'SALE' AND transaction_type = 'sent'
-           AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![year_start, now_ms],
-        |r| r.get(0),
-    )?;
+    // Single pass over covering index idx_tx_analytics_cov for daily/monthly/yearly totals
+    let (daily_sales_paise, monthly_sales_paise, yearly_sales_paise): (i64, i64, i64) =
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms >= ?1 THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms >= ?2 THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(amount_paise), 0)
+             FROM transactions
+             WHERE category = 'SALE' AND transaction_type = 'sent'
+               AND tx_date_epoch_ms BETWEEN ?3 AND ?4",
+            params![day_start, month_start, year_start, now_ms],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
 
     let total_receivables_paise: i64 = conn.query_row(
         "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers WHERE current_due_paise > 0",
@@ -60,33 +91,33 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
         |r| r.get(0),
     )?;
 
-    let recent_sales: Vec<TransactionRecord> = list_transactions(
+    // Top 5 recent sales without full-table COUNT(*)
+    let recent_sales = fetch_recent_limit(
         conn,
-        &TransactionFilter {
-            customer_id: None,
-            start_date: None,
-            end_date: None,
-            only_payments: Some(false),
-            category: Some("SALE".to_string()),
-            page: Some(1),
-            limit: Some(5),
-        },
-    )?
-    .data;
+        "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
+                t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
+                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+         FROM transactions t
+         JOIN customers c ON c.id = t.customer_id
+         WHERE t.category = 'SALE'
+         ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC, t.id DESC
+         LIMIT 5",
+        true,
+    )?;
 
-    let recent_payments: Vec<TransactionRecord> = list_transactions(
+    // Top 5 recent payments using partial index idx_tx_cashflow_partial without COUNT(*)
+    let recent_payments = fetch_recent_limit(
         conn,
-        &TransactionFilter {
-            customer_id: None,
-            start_date: None,
-            end_date: None,
-            only_payments: Some(false),
-            category: Some("PAYMENT_OR_SPLIT".to_string()),
-            page: Some(1),
-            limit: Some(5),
-        },
-    )?
-    .data;
+        "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
+                t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
+                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+         FROM transactions t
+         JOIN customers c ON c.id = t.customer_id
+         WHERE t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0)
+         ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC, t.id DESC
+         LIMIT 5",
+        false,
+    )?;
 
     Ok(DashboardStatsResponse {
         daily_sales_paise,
@@ -116,84 +147,76 @@ fn ist_day_bounds_ms(date: NaiveDate) -> AppResult<(i64, i64)> {
     Ok((start, end))
 }
 
-fn ist_month_bounds_ms(year: i32, month: u32) -> AppResult<(i64, i64)> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1)
-        .ok_or_else(|| AppError::Internal("Invalid year/month".into()))?;
-    let next_first = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)
-    }
-    .ok_or_else(|| AppError::Internal("Invalid next month".into()))?;
-
+fn ist_year_bounds_ms(year: i32) -> AppResult<(i64, i64)> {
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+    let next_jan1 = NaiveDate::from_ymd_opt(year + 1, 1, 1).unwrap();
     let start = Kolkata
-        .from_local_datetime(&first.and_time(NaiveTime::MIN))
+        .from_local_datetime(&jan1.and_time(NaiveTime::MIN))
         .earliest()
-        .ok_or_else(|| AppError::Internal("Invalid IST month start".into()))?
+        .ok_or_else(|| AppError::Internal("Invalid year start".into()))?
         .with_timezone(&Utc)
         .timestamp_millis();
     let end = Kolkata
-        .from_local_datetime(&next_first.and_time(NaiveTime::MIN))
+        .from_local_datetime(&next_jan1.and_time(NaiveTime::MIN))
         .earliest()
-        .ok_or_else(|| AppError::Internal("Invalid IST month end".into()))?
+        .ok_or_else(|| AppError::Internal("Invalid year end".into()))?
         .with_timezone(&Utc)
         .timestamp_millis()
         - 1;
     Ok((start, end))
 }
 
-fn query_range_summary(
+/// Computes range totals for each bucket key in SQL (`tx_date` for daily or `substr(tx_date,1,7)` for monthly).
+fn query_bucketed_summary(
     conn: &Connection,
     start_ms: i64,
     end_ms: i64,
     start_date_str: &str,
     end_date_str: &str,
-) -> AppResult<(i64, i64, i64, i64)> {
-    // Returns (revenue_paise, expenses_paise, cash_in_paise, cash_out_paise)
-    let (revenue, purchase_in, sale_paid_in, sale_paid_out, pay_in, pay_out): (
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0)
+    monthly: bool,
+) -> AppResult<HashMap<String, (i64, i64)>> {
+    let bucket_expr = if monthly { "substr(tx_date, 1, 7)" } else { "tx_date" };
+    let lab_expr = if monthly { "substr(paid_at, 1, 7)" } else { "substr(paid_at, 1, 10)" };
+
+    let mut map: HashMap<String, (i64, i64)> = HashMap::new();
+
+    // Revenue and Purchase Expenses across covering index idx_tx_analytics_cov
+    let sql = format!(
+        "SELECT {bucket_expr} AS bk,
+                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0)
          FROM transactions
-         WHERE tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![start_ms, end_ms],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
-    )?;
+         WHERE category = 'SALE' AND tx_date_epoch_ms BETWEEN ?1 AND ?2
+         GROUP BY bk"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![start_ms, end_ms], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    for r in rows {
+        let (bk, rev, exp) = r?;
+        let entry = map.entry(bk).or_insert((0, 0));
+        entry.0 += rev;
+        entry.1 += exp;
+    }
 
-    // Labour payments within date range (paid_at stored as YYYY-MM-DD or RFC3339 prefix)
-    let labour_paid: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0)
+    let lab_sql = format!(
+        "SELECT {lab_expr} AS bk, COALESCE(SUM(amount_paise), 0)
          FROM labour_payments
-         WHERE substr(paid_at, 1, 10) BETWEEN ?1 AND ?2",
-        params![start_date_str, end_date_str],
-        |r| r.get(0),
-    )?;
+         WHERE substr(paid_at, 1, 10) BETWEEN ?1 AND ?2
+         GROUP BY bk"
+    );
+    let mut lab_stmt = conn.prepare(&lab_sql)?;
+    let lab_rows = lab_stmt.query_map(params![start_date_str, end_date_str], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    for r in lab_rows {
+        let (bk, exp) = r?;
+        let entry = map.entry(bk).or_insert((0, 0));
+        entry.1 += exp;
+    }
 
-    let expenses = purchase_in + labour_paid;
-    let cash_in = pay_in + sale_paid_in;
-    let cash_out = pay_out + sale_paid_out + labour_paid;
-
-    Ok((revenue, expenses, cash_in, cash_out))
+    Ok(map)
 }
 
 pub fn get_advanced_analytics(
@@ -224,80 +247,58 @@ pub fn get_advanced_analytics(
         }
     };
 
-    let (total_revenue_paise, total_expenses_paise, cash_in_paise, cash_out_paise) =
-        query_range_summary(conn, range_start_ms, now_end_ms, &start_date_str, &end_date_str)?;
+    // Single pass for range totals
+    let (total_revenue_paise, purchase_in, sale_paid_in, sale_paid_out, pay_in, pay_out): (
+        i64, i64, i64, i64, i64, i64,
+    ) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0)
+         FROM transactions
+         WHERE tx_date_epoch_ms BETWEEN ?1 AND ?2",
+        params![range_start_ms, now_end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+
+    let labour_paid: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(amount_paise), 0)
+         FROM labour_payments
+         WHERE substr(paid_at, 1, 10) BETWEEN ?1 AND ?2",
+        params![start_date_str, end_date_str],
+        |r| r.get(0),
+    )?;
+
+    let total_expenses_paise = purchase_in + labour_paid;
     let net_profit_paise = total_revenue_paise - total_expenses_paise;
+    let cash_in_paise = pay_in + sale_paid_in;
+    let cash_out_paise = pay_out + sale_paid_out + labour_paid;
     let current_cash_flow_paise = cash_in_paise - cash_out_paise;
 
-    let total_receivables_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers WHERE current_due_paise > 0",
+    let (total_receivables_paise, total_payables_paise): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0)
+         FROM customers",
         [],
-        |r| r.get(0),
-    )?;
-    let total_payables_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(-current_due_paise), 0) FROM customers WHERE current_due_paise < 0",
-        [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    // Trend points
-    let mut trend_data = Vec::new();
-    if use_monthly_trend {
-        for m in 1..=12u32 {
-            let (m_start, m_end) = ist_month_bounds_ms(today.year(), m)?;
-            let first = NaiveDate::from_ymd_opt(today.year(), m, 1).unwrap();
-            let last_day = if m == 12 {
-                NaiveDate::from_ymd_opt(today.year(), 12, 31).unwrap()
-            } else {
-                NaiveDate::from_ymd_opt(today.year(), m + 1, 1).unwrap() - Duration::days(1)
-            };
-            let (rev, exp, _, _) = query_range_summary(
-                conn,
-                m_start,
-                m_end,
-                &first.format("%Y-%m-%d").to_string(),
-                &last_day.format("%Y-%m-%d").to_string(),
-            )?;
-            trend_data.push(TrendPoint {
-                date: first.format("%b").to_string(),
-                revenue_paise: rev,
-                expenses_paise: exp,
-                profit_paise: rev - exp,
-            });
-        }
-    } else {
-        for i in (0..days_count).rev() {
-            let d = today - Duration::days(i);
-            let (d_start, d_end) = ist_day_bounds_ms(d)?;
-            let d_str = d.format("%Y-%m-%d").to_string();
-            let (rev, exp, _, _) = query_range_summary(conn, d_start, d_end, &d_str, &d_str)?;
-            trend_data.push(TrendPoint {
-                date: d.format("%d %b").to_string(),
-                revenue_paise: rev,
-                expenses_paise: exp,
-                profit_paise: rev - exp,
-            });
-        }
-    }
+    // Single-pass yearly bucketed summary (used both for yearly_report AND yearly trend)
+    let (yr_start_ms, yr_end_ms) = ist_year_bounds_ms(today.year())?;
+    let yr_start_str = format!("{:04}-01-01", today.year());
+    let yr_end_str = format!("{:04}-12-31", today.year());
+    let year_buckets = query_bucketed_summary(conn, yr_start_ms, yr_end_ms, &yr_start_str, &yr_end_str, true)?;
 
-    // Yearly report (12 calendar months of current IST year)
     let mut yearly_report = Vec::with_capacity(12);
     let mut prev_rev: Option<i64> = None;
     for m in 1..=12u32 {
-        let (m_start, m_end) = ist_month_bounds_ms(today.year(), m)?;
         let first = NaiveDate::from_ymd_opt(today.year(), m, 1).unwrap();
-        let last_day = if m == 12 {
-            NaiveDate::from_ymd_opt(today.year(), 12, 31).unwrap()
-        } else {
-            NaiveDate::from_ymd_opt(today.year(), m + 1, 1).unwrap() - Duration::days(1)
-        };
-        let (rev, exp, _, _) = query_range_summary(
-            conn,
-            m_start,
-            m_end,
-            &first.format("%Y-%m-%d").to_string(),
-            &last_day.format("%Y-%m-%d").to_string(),
-        )?;
+        let m_key = format!("{:04}-{:02}", today.year(), m);
+        let (rev, exp) = year_buckets.get(&m_key).copied().unwrap_or((0, 0));
         let growth_pct = match prev_rev {
             Some(pr) if pr > 0 => ((rev - pr) as f64 / pr as f64) * 100.0,
             _ => 0.0,
@@ -311,20 +312,51 @@ pub fn get_advanced_analytics(
         });
     }
 
-    // Top 5 customers by sales revenue in timeframe (fallback to lifetime purchase if needed)
+    let trend_data = if use_monthly_trend {
+        yearly_report
+            .iter()
+            .map(|r| TrendPoint {
+                date: r.month.clone(),
+                revenue_paise: r.revenue_paise,
+                expenses_paise: r.revenue_paise - r.profit_paise,
+                profit_paise: r.profit_paise,
+            })
+            .collect()
+    } else {
+        let day_buckets =
+            query_bucketed_summary(conn, range_start_ms, now_end_ms, &start_date_str, &end_date_str, false)?;
+        let mut pts = Vec::with_capacity(days_count as usize);
+        for i in (0..days_count).rev() {
+            let d = today - Duration::days(i);
+            let d_str = d.format("%Y-%m-%d").to_string();
+            let (rev, exp) = day_buckets.get(&d_str).copied().unwrap_or((0, 0));
+            pts.push(TrendPoint {
+                date: d.format("%d %b").to_string(),
+                revenue_paise: rev,
+                expenses_paise: exp,
+                profit_paise: rev - exp,
+            });
+        }
+        pts
+    };
+
+    // Transaction-first CTE for Top 5 customers in range (avoids 25k x 2M nested scan)
     let mut stmt_top_c = conn.prepare(
-        "SELECT c.id, c.name,
-                COALESCE(SUM(CASE WHEN t.category='SALE' AND t.transaction_type='sent'
-                                  AND t.tx_date_epoch_ms BETWEEN ?1 AND ?2
-                                  THEN t.amount_paise ELSE 0 END), 0) AS range_rev,
-                c.current_due_paise
-         FROM customers c
-         LEFT JOIN transactions t ON t.customer_id = c.id
-         GROUP BY c.id
-         ORDER BY range_rev DESC, c.total_purchase_paise DESC
-         LIMIT 5",
+        "WITH range_cust AS (
+            SELECT customer_id, SUM(amount_paise) AS range_rev
+            FROM transactions
+            WHERE category = 'SALE' AND transaction_type = 'sent'
+              AND tx_date_epoch_ms BETWEEN ?1 AND ?2
+            GROUP BY customer_id
+            ORDER BY range_rev DESC
+            LIMIT 5
+         )
+         SELECT c.id, c.name, rc.range_rev, c.current_due_paise
+         FROM range_cust rc
+         JOIN customers c ON c.id = rc.customer_id
+         ORDER BY rc.range_rev DESC",
     )?;
-    let top_customers = stmt_top_c
+    let mut top_customers = stmt_top_c
         .query_map(params![range_start_ms, now_end_ms], |r| {
             Ok(CustomerInsightPoint {
                 id: r.get(0)?,
@@ -335,7 +367,23 @@ pub fn get_advanced_analytics(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Highest pending dues
+    if top_customers.is_empty() {
+        let mut fb = conn.prepare(
+            "SELECT id, name, total_purchase_paise, current_due_paise
+             FROM customers ORDER BY total_purchase_paise DESC LIMIT 5",
+        )?;
+        top_customers = fb
+            .query_map([], |r| {
+                Ok(CustomerInsightPoint {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    total_purchase_paise: r.get(2)?,
+                    current_due_paise: r.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
     let mut stmt_pending = conn.prepare(
         "SELECT id, name, total_purchase_paise, current_due_paise
          FROM customers
@@ -354,13 +402,12 @@ pub fn get_advanced_analytics(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Product stats (Top 6 and Least performing 5)
     let mut stmt_prod = conn.prepare(
         "SELECT ti.name,
                 COALESCE(SUM((ti.qty_milli * ti.price_paise + 500) / 1000), 0) AS rev,
                 COALESCE(SUM(ti.qty_milli), 0) AS sold_milli
-         FROM transaction_items ti
-         JOIN transactions t ON t.id = ti.transaction_id
+         FROM transactions t
+         JOIN transaction_items ti ON ti.transaction_id = t.id
          WHERE t.category = 'SALE' AND t.transaction_type = 'sent'
            AND t.tx_date_epoch_ms BETWEEN ?1 AND ?2
          GROUP BY LOWER(ti.name)
@@ -383,20 +430,9 @@ pub fn get_advanced_analytics(
         all_products.iter().rev().cloned().collect()
     };
 
-    // Total payments received & given (matches cash_in / cash_out without double counting labour)
-    let (total_payments_received_paise, total_payments_given_paise): (i64, i64) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                              WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                              WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0)
-         FROM transactions
-         WHERE tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![range_start_ms, now_end_ms],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let total_payments_received_paise = cash_in_paise;
+    let total_payments_given_paise = pay_out + sale_paid_out;
 
-    // Methods breakdown
     let mut stmt_methods = conn.prepare(
         "SELECT COALESCE(payment_method, 'cash') AS method, COALESCE(SUM(amount_paise), 0) AS total
          FROM transactions
