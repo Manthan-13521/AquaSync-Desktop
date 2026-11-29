@@ -19,7 +19,7 @@ path = "src/bin/aquasync_agent.rs"
 
 [[example]]
 name = "aquasync_bench"
-path = "src/bin/bench.rs"
+path = "examples/aquasync_bench.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
