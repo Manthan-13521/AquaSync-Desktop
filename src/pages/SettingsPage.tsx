@@ -1,13 +1,16 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle, FileJson } from "lucide-react";
+import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle, FileJson, Keyboard, Bot } from "lucide-react";
 import toast from "react-hot-toast";
 import { useAuth } from "../lib/auth";
 import { downloadExportResult, ipc, parseIpcError } from "../lib/ipc";
+import { eventToChord, useShortcuts } from "../lib/shortcuts";
 
 export function SettingsPage() {
   const { profile, theme, applyTheme, refreshProfile, refreshStatus } = useAuth();
+  const { bindings, refreshBindings } = useShortcuts();
   const qc = useQueryClient();
+  const [capturingActionId, setCapturingActionId] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -56,6 +59,58 @@ export function SettingsPage() {
   const diagQuery = useQuery({
     queryKey: ["diagnostics"],
     queryFn: () => ipc.getDiagnostics(),
+  });
+
+  const dbInfoQuery = useQuery({
+    queryKey: ["db-instance-info"],
+    queryFn: async () => {
+      try {
+        return await ipc.getDbInstanceInfo();
+      } catch {
+        return null;
+      }
+    },
+  });
+
+  const agentSessionsQuery = useQuery({
+    queryKey: ["agent-sessions"],
+    queryFn: async () => {
+      try {
+        return await ipc.listAgentSessions();
+      } catch {
+        return [];
+      }
+    },
+  });
+
+  const revokeAgentsMut = useMutation({
+    mutationFn: () => ipc.revokeAllAgentSessions(),
+    onSuccess: (count) => {
+      toast.success(`Revoked ${count} active agent session(s)`);
+      void qc.invalidateQueries({ queryKey: ["agent-sessions"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const saveShortcutMut = useMutation({
+    mutationFn: ({ actionId, keys }: { actionId: string; keys: string }) =>
+      ipc.saveShortcuts([{ actionId, keys }]),
+    onSuccess: async () => {
+      toast.success("Shortcut updated");
+      setCapturingActionId(null);
+      await refreshBindings();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const resetShortcutsMut = useMutation({
+    mutationFn: () => ipc.resetShortcuts(),
+    onSuccess: async () => {
+      toast.success("Shortcuts reset to defaults");
+      setCapturingActionId(null);
+      await refreshBindings();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
   });
 
   const saveProfileMut = useMutation({
@@ -366,9 +421,101 @@ export function SettingsPage() {
             </div>
             <div className="col-span-2 sm:col-span-4 text-[11px] text-muted font-mono truncate">
               Data Directory: {diag.dataDir}
+              {dbInfoQuery.data?.dbInstanceId ? ` • Instance ID: ${dbInfoQuery.data.dbInstanceId}` : ""}
             </div>
           </div>
         )}
+      </div>
+
+      {/* V1.1 Active AI Agent Sessions */}
+      <div className="p-6 rounded-2xl bg-surface border border-border space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-semibold text-base flex items-center gap-2">
+            <Bot className="w-4 h-4 text-brand" /> Scoped AI / CLI Agent Sessions
+          </h2>
+          <button
+            type="button"
+            disabled={revokeAgentsMut.isPending}
+            onClick={() => {
+              if (window.confirm("Revoke all active AI/CLI sessions immediately?")) {
+                revokeAgentsMut.mutate();
+              }
+            }}
+            className="px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-medium hover:bg-rose-500/25"
+          >
+            Revoke All Sessions
+          </button>
+        </div>
+        {(agentSessionsQuery.data ?? []).length === 0 ? (
+          <p className="text-xs text-muted">No active external CLI/AI sessions.</p>
+        ) : (
+          <div className="space-y-2">
+            {agentSessionsQuery.data!.map((s, idx) => (
+              <div key={idx} className="p-3 rounded-xl bg-background/60 border border-border flex items-center justify-between text-xs">
+                <div>
+                  <span className="font-semibold">{s.agentSource}</span> • scope{" "}
+                  <span className="font-mono px-1.5 py-0.5 rounded bg-surface border border-border">{s.scope}</span>{" "}
+                  • token <span className="font-mono">{s.tokenPrefix}…</span>
+                </div>
+                <span className="text-muted">Expires {new Date(s.expiresAt).toLocaleTimeString()}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* V1.1 Keyboard Shortcuts Customization */}
+      <div className="p-6 rounded-2xl bg-surface border border-border space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-semibold text-base flex items-center gap-2">
+            <Keyboard className="w-4 h-4 text-brand" /> Keyboard Shortcuts
+          </h2>
+          <button
+            type="button"
+            disabled={resetShortcutsMut.isPending}
+            onClick={() => resetShortcutsMut.mutate()}
+            className="px-3 py-1.5 rounded-xl bg-surface-hover border border-border text-xs font-medium hover:text-foreground"
+          >
+            Reset to Defaults
+          </button>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+          {bindings.map((b) => {
+            const isCapturing = capturingActionId === b.actionId;
+            return (
+              <div key={b.actionId} className="p-2.5 rounded-xl bg-background/60 border border-border flex items-center justify-between gap-2">
+                <span>{b.label}</span>
+                {b.actionId === "cancel_modal" ? (
+                  <kbd className="px-2 py-1 rounded bg-surface border border-border font-mono">{b.keys}</kbd>
+                ) : (
+                  <button
+                    type="button"
+                    data-shortcut-capture={isCapturing ? "true" : undefined}
+                    onClick={() => setCapturingActionId(isCapturing ? null : b.actionId)}
+                    onKeyDown={(e) => {
+                      if (!isCapturing) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (e.key === "Escape") {
+                        setCapturingActionId(null);
+                        return;
+                      }
+                      const chord = eventToChord(e.nativeEvent);
+                      if (chord) saveShortcutMut.mutate({ actionId: b.actionId, keys: chord });
+                    }}
+                    className={`px-2.5 py-1 rounded border font-mono ${
+                      isCapturing
+                        ? "bg-brand text-white border-brand animate-pulse"
+                        : "bg-surface border-border hover:border-brand"
+                    }`}
+                  >
+                    {isCapturing ? "Press new key..." : b.keys}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );

@@ -10,6 +10,7 @@ import {
   ShoppingCart,
   CreditCard,
   Loader2,
+  ShieldCheck,
 } from "lucide-react";
 import { formatRupees, ipc } from "../lib/ipc";
 
@@ -18,6 +19,17 @@ export function DashboardPage() {
     queryKey: ["dashboard-stats"],
     queryFn: () => ipc.getDashboardStats(),
   });
+  const pendingQuery = useQuery({
+    queryKey: ["pending-proposals-count"],
+    queryFn: async () => {
+      try {
+        return (await ipc.listProposalBatches({ status: "PENDING_APPROVAL", page: 1, limit: 1 })).total;
+      } catch {
+        return 0;
+      }
+    },
+  });
+  const pendingCount = pendingQuery.data ?? 0;
 
   if (isLoading) {
     return (
@@ -71,19 +83,43 @@ export function DashboardPage() {
         </div>
         <div className="flex gap-2">
           <Link
-            to="/sales"
+            to="/sales?shortcut=new&type=sent"
+            title="New Sale (F4)"
             className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
           >
             + New Sale
           </Link>
           <Link
-            to="/payments"
+            to="/payments?shortcut=new"
+            title="Record Payment (F5)"
             className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
           >
             Record Payment
           </Link>
         </div>
       </div>
+
+      {pendingCount > 0 && (
+        <Link
+          to="/approvals"
+          className="p-4 rounded-2xl bg-brand/10 border border-brand/30 flex items-center justify-between hover:bg-brand/15 transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <ShieldCheck className="w-5 h-5 text-brand shrink-0" />
+            <div>
+              <div className="font-semibold text-sm text-foreground">
+                {pendingCount} AI Proposal Batch{pendingCount === 1 ? "" : "es"} Waiting for Owner Approval
+              </div>
+              <div className="text-xs text-muted">
+                Review interpreted handwritten/document entries and before/after balances before saving
+              </div>
+            </div>
+          </div>
+          <span className="text-xs font-medium text-brand flex items-center gap-1">
+            Review Now <ArrowRight className="w-3.5 h-3.5" />
+          </span>
+        </Link>
+      )}
 
       {/* 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

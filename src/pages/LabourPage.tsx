@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import {
   HardHat,
   Plus,
@@ -24,6 +25,7 @@ import {
   todayIST,
   type LabourStaffView,
 } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 const ROLE_PRESETS = ["Staff", "Operator", "Cleaner", "Driver", "Guard", "Other"];
 
@@ -287,12 +289,23 @@ function LabourRow({
 
 export function LabourPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [attDate, setAttDate] = useState(todayIST());
   const [month, setMonth] = useState(currentMonthIST());
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showHire, setShowHire] = useState(false);
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      setShowHire(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("labour_entry", () => setShowHire(true));
+  useShortcutListener("new_record", () => setShowHire(true));
   const [showVehicles, setShowVehicles] = useState(false);
 
   const [newName, setNewName] = useState("");

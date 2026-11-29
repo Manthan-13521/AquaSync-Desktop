@@ -13,9 +13,15 @@ import { StockPage } from "./pages/StockPage";
 import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { InvoicePage } from "./pages/InvoicePage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { ShortcutsProvider } from "./lib/shortcuts";
+import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
+import { QuickNavModal } from "./components/QuickNavModal";
+import { useState } from "react";
 
 function RootRouter() {
   const { session, loading } = useAuth();
+  const [calcOpen, setCalcOpen] = useState(false);
 
   if (loading) {
     return (
@@ -31,22 +37,27 @@ function RootRouter() {
   }
 
   return (
-    <AppShell>
-      <Routes>
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
-        <Route path="/dashboard" element={<DashboardPage />} />
-        <Route path="/customers" element={<CustomersPage />} />
-        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
-        <Route path="/sales" element={<SalesPage />} />
-        <Route path="/payments" element={<PaymentsPage />} />
-        <Route path="/labour" element={<LabourPage />} />
-        <Route path="/stock" element={<StockPage />} />
-        <Route path="/analytics" element={<AnalyticsPage />} />
-        <Route path="/invoice" element={<InvoicePage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
-      </Routes>
-    </AppShell>
+    <ShortcutsProvider authenticated={Boolean(session)} onToggleCalculator={() => setCalcOpen((s) => !s)}>
+      <AppShell calcOpen={calcOpen} onToggleCalc={() => setCalcOpen((s) => !s)}>
+        <Routes>
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/dashboard" element={<DashboardPage />} />
+          <Route path="/customers" element={<CustomersPage />} />
+          <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+          <Route path="/sales" element={<SalesPage />} />
+          <Route path="/payments" element={<PaymentsPage />} />
+          <Route path="/labour" element={<LabourPage />} />
+          <Route path="/stock" element={<StockPage />} />
+          <Route path="/analytics" element={<AnalyticsPage />} />
+          <Route path="/invoice" element={<InvoicePage />} />
+          <Route path="/approvals" element={<ApprovalsPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Routes>
+      </AppShell>
+      <ShortcutHelpModal />
+      <QuickNavModal />
+    </ShortcutsProvider>
   );
 }
 

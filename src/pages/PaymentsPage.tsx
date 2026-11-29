@@ -1,6 +1,6 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   CreditCard,
   Plus,
@@ -24,12 +24,24 @@ import {
   rupeesToPaise,
   todayIST,
 } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 export function PaymentsPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [filterCustomerId, setFilterCustomerId] = useState("");
   const [page, setPage] = useState(1);
   const [showModal, setShowModal] = useState(false);
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      setShowModal(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("new_payment", () => setShowModal(true));
+  useShortcutListener("new_record", () => setShowModal(true));
   const [viewAttId, setViewAttId] = useState<string | null>(null);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
 

@@ -635,7 +635,177 @@ export const ipc = {
   exportTransactionsPdf: (filter: TransactionFilter) =>
     authedInvoke<ExportResult>("cmd_export_transactions_pdf", { filter }),
   exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),
+
+  // V1.1 Proposals, Owner Approvals, Audit, Agent Sessions & Shortcuts
+  listProposalBatches: (params?: { status?: string; page?: number; limit?: number }) =>
+    authedInvoke<PaginatedResponse<ProposalBatchSummary>>("cmd_list_proposal_batches", params ?? {}),
+  getProposalBatch: (batchId: string) =>
+    authedInvoke<ProposalBatchDetail>("cmd_get_proposal_batch", { batchId }),
+  verifyOrEditProposalItem: (input: {
+    batchId: string;
+    itemId: string;
+    updatedOperation?: Record<string, unknown>;
+    markVerified: boolean;
+  }) => authedInvoke<ProposalBatchDetail>("cmd_verify_or_edit_proposal_item", input),
+  approveProposalBatch: (batchId: string, itemIds?: string[]) =>
+    authedInvoke<ProposalApprovalRecord>("cmd_approve_proposal_batch", { batchId, itemIds }),
+  applyProposalBatch: (batchId: string, approvalId?: string) =>
+    authedInvoke<ProposalReceipt>("cmd_apply_proposal_batch", { batchId, approvalId }),
+  approveAndApplyProposalBatch: (batchId: string, itemIds?: string[]) =>
+    authedInvoke<ProposalReceipt>("cmd_approve_and_apply_proposal_batch", { batchId, itemIds }),
+  rejectProposal: (batchId: string, itemId?: string, reason?: string) =>
+    authedInvoke<ProposalBatchDetail>("cmd_reject_proposal", { batchId, itemId, reason }),
+  listAiAuditEvents: (params?: { batchId?: string; page?: number; limit?: number }) =>
+    authedInvoke<PaginatedResponse<AiAuditEventRecord>>("cmd_list_ai_audit_events", params ?? {}),
+  listAgentSessions: () => authedInvoke<AgentSessionView[]>("cmd_list_agent_sessions"),
+  revokeAllAgentSessions: () => authedInvoke<number>("cmd_revoke_all_agent_sessions"),
+  getShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_get_shortcuts"),
+  saveShortcuts: (updates: { actionId: string; keys: string }[]) =>
+    authedInvoke<ShortcutBinding[]>("cmd_save_shortcuts", { updates }),
+  resetShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_reset_shortcuts"),
+  getDbInstanceInfo: () => authedInvoke<DbInstanceInfo>("cmd_get_db_instance_info"),
 } as const;
+
+// ─── V1.1 Types ────────────────────────────────────────────────────────────
+
+export interface UncertainField {
+  field: string;
+  extractedText: string;
+  alternatives: string[];
+  reason: string;
+}
+
+export interface SourceDocumentMeta {
+  sourcePath?: string;
+  documentType?: string;
+  extractedText?: string;
+  sha256?: string;
+  notes?: string;
+}
+
+export interface ProposalItemRecord {
+  id: string;
+  batchId: string;
+  itemIndex: number;
+  operationType: string;
+  targetEntityType?: string;
+  targetEntityId?: string;
+  payloadJson: Record<string, unknown>;
+  uncertainFields: UncertainField[];
+  verifiedByOwner: boolean;
+  rowStatus: "PENDING" | "BLOCKED_VERIFICATION" | "APPROVED" | "REJECTED" | "APPLIED" | "FAILED" | "SKIPPED";
+  warnings: string[];
+  preview: Record<string, unknown>;
+  rowSha256: string;
+  resultEntityId?: string;
+  resultJson?: Record<string, unknown>;
+  errorMessage?: string;
+  updatedAt: string;
+}
+
+export interface ProposalApprovalRecord {
+  id: string;
+  batchId: string;
+  approvedItemIds: string[];
+  boundContentSha256: string;
+  boundDbInstanceId: string;
+  approvedByAccountId: string;
+  approvedAt: string;
+  expiresAt: string;
+  consumedAt?: string;
+  revokedAt?: string;
+}
+
+export interface ProposalBatchDetail {
+  id: string;
+  dbInstanceId: string;
+  title: string;
+  agentSource: string;
+  status: string;
+  contentSha256: string;
+  preconditions: Record<string, unknown>;
+  summary: Record<string, unknown>;
+  sourceDocument?: SourceDocumentMeta;
+  idempotencyKey?: string;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+  items: ProposalItemRecord[];
+  approvals: ProposalApprovalRecord[];
+}
+
+export interface ProposalBatchSummary {
+  id: string;
+  dbInstanceId: string;
+  title: string;
+  agentSource: string;
+  status: string;
+  contentSha256: string;
+  itemCount: number;
+  pendingVerificationCount: number;
+  approvedCount: number;
+  appliedCount: number;
+  summary: Record<string, unknown>;
+  expiresAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProposalReceipt {
+  batchId: string;
+  approvalId: string;
+  dbInstanceId: string;
+  executedAt: string;
+  appliedItemIds: string[];
+  createdEntityIds: string[];
+  balanceMismatches: number;
+  status: string;
+  items: ProposalItemRecord[];
+}
+
+export interface AiAuditEventRecord {
+  id: number;
+  batchId?: string;
+  proposalItemId?: string;
+  approvalId?: string;
+  agentSource: string;
+  eventType: string;
+  operationType?: string;
+  affectedEntityType?: string;
+  affectedEntityId?: string;
+  beforeJson?: Record<string, unknown>;
+  afterJson?: Record<string, unknown>;
+  proposalSnapshotSha256?: string;
+  attachmentRefs: Record<string, unknown>[];
+  reversalOfId?: string;
+  status: string;
+  reason: string;
+  approvedAt?: string;
+  executedAt?: string;
+  createdAt: string;
+}
+
+export interface AgentSessionView {
+  tokenPrefix: string;
+  agentSource: string;
+  scope: string;
+  createdAt: string;
+  expiresAt: string;
+  lastSeenAt: string;
+}
+
+export interface ShortcutBinding {
+  actionId: string;
+  label: string;
+  category: string;
+  keys: string;
+  defaultKeys: string;
+}
+
+export interface DbInstanceInfo {
+  dbInstanceId: string;
+  appVersion: string;
+}
 
 // ─── Precision Formatting & Parsing Helpers ────────────────────────────────
 

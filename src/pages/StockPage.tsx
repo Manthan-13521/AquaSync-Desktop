@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import {
   Package,
   Plus,
@@ -21,6 +22,7 @@ import {
   parseQtyMilli,
   type InventoryItemRecord,
 } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 const STOCK_IN_REASONS = ["OPENING_STOCK", "PURCHASE", "RETURN", "ADJUSTMENT"] as const;
 const STOCK_OUT_REASONS = ["SALE", "CONSUMPTION", "DAMAGE", "WASTAGE", "ADJUSTMENT"] as const;
@@ -41,11 +43,22 @@ function computeStockStatus(currentMilli: number, minMilli: number) {
 
 export function StockPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [tab, setTab] = useState<"items" | "history">("items");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [histPage, setHistPage] = useState(1);
   const [showAdd, setShowAdd] = useState(false);
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      setShowAdd(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("stock_entry", () => setShowAdd(true));
+  useShortcutListener("new_record", () => setShowAdd(true));
 
   const [newName, setNewName] = useState("");
   const [newSku, setNewSku] = useState("");

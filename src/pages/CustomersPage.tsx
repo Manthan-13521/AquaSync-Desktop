@@ -1,14 +1,16 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { Search, Plus, FileSpreadsheet, FileText, ChevronLeft, ChevronRight, Users, ExternalLink } from "lucide-react";
 import toast from "react-hot-toast";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
 import { Modal } from "../components/Modal";
 import { downloadExportResult, formatRupees, ipc, parseIpcError } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 export function CustomersPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [hasDueOnly, setHasDueOnly] = useState(false);
@@ -17,6 +19,16 @@ export function CustomersPage() {
   const [page, setPage] = useState(1);
   const [showAdd, setShowAdd] = useState(false);
   const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      setShowAdd(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("new_record", () => setShowAdd(true));
+  useShortcutListener("new_customer", () => setShowAdd(true));
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedSearch(search), 250);
@@ -113,6 +125,7 @@ export function CustomersPage() {
           </button>
           <button
             onClick={() => setShowAdd(true)}
+            title="Add Customer (F7 / Ctrl+N)"
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
           >
             <Plus className="w-4 h-4" /> Add Customer

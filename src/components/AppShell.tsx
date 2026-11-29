@@ -18,26 +18,57 @@ import {
   ChevronLeft,
   ChevronRight,
   Droplets,
+  ShieldCheck,
+  Keyboard,
 } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../lib/auth";
+import { ipc } from "../lib/ipc";
+import { useShortcuts } from "../lib/shortcuts";
 import { CalculatorWidget } from "./CalculatorWidget";
 
 const NAV_ITEMS = [
-  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { to: "/customers", label: "Customers", icon: Users },
-  { to: "/sales", label: "Sales", icon: ShoppingCart },
-  { to: "/payments", label: "Payments", icon: CreditCard },
-  { to: "/labour", label: "Labour", icon: HardHat },
-  { to: "/stock", label: "Stock", icon: Package },
-  { to: "/analytics", label: "Analytics", icon: BarChart3 },
-  { to: "/invoice", label: "Invoice", icon: FileText },
-  { to: "/settings", label: "Settings", icon: Settings },
+  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" },
+  { to: "/customers", label: "Customers", icon: Users, shortcutId: "customer_search" },
+  { to: "/sales", label: "Sales", icon: ShoppingCart, shortcutId: "new_sale" },
+  { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },
+  { to: "/labour", label: "Labour", icon: HardHat, shortcutId: "labour_entry" },
+  { to: "/stock", label: "Stock", icon: Package, shortcutId: "stock_entry" },
+  { to: "/analytics", label: "Analytics", icon: BarChart3, shortcutId: "" },
+  { to: "/invoice", label: "Invoice", icon: FileText, shortcutId: "invoice" },
+  { to: "/approvals", label: "Approvals", icon: ShieldCheck, shortcutId: "" },
+  { to: "/settings", label: "Settings", icon: Settings, shortcutId: "" },
 ];
 
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({
+  children,
+  calcOpen,
+  onToggleCalc,
+}: {
+  children: ReactNode;
+  calcOpen?: boolean;
+  onToggleCalc?: () => void;
+}) {
   const { status, profile, theme, applyTheme, logout } = useAuth();
+  const { getKeyFor, setHelpOpen } = useShortcuts();
   const [collapsed, setCollapsed] = useState(false);
-  const [showCalc, setShowCalc] = useState(false);
+  const [localCalc, setLocalCalc] = useState(false);
+  const showCalc = calcOpen ?? localCalc;
+  const toggleCalc = onToggleCalc ?? (() => setLocalCalc((s) => !s));
+
+  const pendingQuery = useQuery({
+    queryKey: ["pending-proposals-count"],
+    queryFn: async () => {
+      try {
+        const res = await ipc.listProposalBatches({ status: "PENDING_APPROVAL", page: 1, limit: 1 });
+        return res.total;
+      } catch {
+        return 0;
+      }
+    },
+    refetchInterval: 15000,
+  });
+  const pendingCount = pendingQuery.data ?? 0;
 
   const toggleTheme = () => {
     const next = theme === "dark" ? "light" : "dark";
@@ -74,22 +105,33 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
 
         <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto custom-scrollbar">
-          {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              className={({ isActive }) =>
-                `flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                  isActive
-                    ? "bg-sidebar-accent text-brand"
-                    : "text-muted hover:text-foreground hover:bg-surface-hover"
-                }`
-              }
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              {!collapsed && <span className="truncate">{label}</span>}
-            </NavLink>
-          ))}
+          {NAV_ITEMS.map(({ to, label, icon: Icon, shortcutId }) => {
+            const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
+            return (
+              <NavLink
+                key={to}
+                to={to}
+                title={keyHint ? `${label} (${keyHint})` : label}
+                className={({ isActive }) =>
+                  `flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                    isActive
+                      ? "bg-sidebar-accent text-brand"
+                      : "text-muted hover:text-foreground hover:bg-surface-hover"
+                  }`
+                }
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {!collapsed && <span className="truncate">{label}</span>}
+                </span>
+                {!collapsed && to === "/approvals" && pendingCount > 0 && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500 text-black font-bold">
+                    {pendingCount}
+                  </span>
+                )}
+              </NavLink>
+            );
+          })}
         </nav>
 
         <div className="p-2.5 border-t border-sidebar-border space-y-1">
@@ -130,7 +172,18 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setShowCalc((s) => !s)}
+              type="button"
+              onClick={() => setHelpOpen(true)}
+              title={`Keyboard Shortcuts (${getKeyFor("help") || "F1"})`}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-xs text-muted hover:text-foreground border border-border"
+            >
+              <Keyboard className="w-3.5 h-3.5 text-brand" />
+              <span>Shortcuts ({getKeyFor("help") || "F1"})</span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleCalc}
+              title={`Calculator (${getKeyFor("calculator") || "F12"})`}
               className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-surface-hover hover:bg-brand/15 text-sm text-foreground border border-border"
             >
               <Calculator className="w-4 h-4 text-brand" />
@@ -150,7 +203,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <main className="flex-1 p-6 overflow-y-auto custom-scrollbar">{children}</main>
       </div>
 
-      {showCalc && <CalculatorWidget onClose={() => setShowCalc(false)} />}
+      {showCalc && <CalculatorWidget onClose={toggleCalc} />}
     </div>
   );
 }

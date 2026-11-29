@@ -1,6 +1,6 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   ShoppingCart,
   Plus,
@@ -29,6 +29,7 @@ import {
   todayIST,
   type TransactionRecord,
 } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 interface SaleDraftItem {
   name: string;
@@ -38,6 +39,7 @@ interface SaleDraftItem {
 
 export function SalesPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [filterCustomerId, setFilterCustomerId] = useState("");
@@ -48,6 +50,25 @@ export function SalesPage() {
 
   const [customerId, setCustomerId] = useState("");
   const [saleType, setSaleType] = useState<"sent" | "received">("sent");
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      const t = searchParams.get("type") === "received" ? "received" : "sent";
+      setSaleType(t);
+      setShowModal(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("new_sale", () => {
+    setSaleType("sent");
+    setShowModal(true);
+  });
+  useShortcutListener("new_purchase", () => {
+    setSaleType("received");
+    setShowModal(true);
+  });
+  useShortcutListener("new_record", () => setShowModal(true));
   const [saleDate, setSaleDate] = useState(todayIST());
   const [items, setItems] = useState<SaleDraftItem[]>([{ name: "", qty: "1", price: "" }]);
   const [transportCost, setTransportCost] = useState("0");
