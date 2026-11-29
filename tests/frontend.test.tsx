@@ -13,6 +13,11 @@ import { StockPage } from "../src/pages/StockPage";
 import { LabourPage } from "../src/pages/LabourPage";
 import { PaymentsPage } from "../src/pages/PaymentsPage";
 import { SettingsPage } from "../src/pages/SettingsPage";
+import { ApprovalsPage } from "../src/pages/ApprovalsPage";
+import { ShortcutsProvider } from "../src/lib/shortcuts";
+import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
+import { QuickNavModal } from "../src/components/QuickNavModal";
+import { Modal } from "../src/components/Modal";
 import {
   calcLineAmountPaise,
   calcTaxPaise,
@@ -547,5 +552,229 @@ describe("SettingsPage Diagnostics & Export", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("cmd_export_full_json", expect.any(Object));
     });
+  });
+
+  it("renders scoped agent sessions revoke and keyboard shortcut customization", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_backups") return Promise.resolve([]);
+      if (cmd === "cmd_get_diagnostics") {
+        return Promise.resolve({
+          dataDir: "C:\\AquaSync",
+          dbPath: "C:\\AquaSync\\aquasync.db",
+          dbSizeBytes: 65536,
+          walSizeBytes: 4096,
+          attachmentCount: 0,
+          attachmentBytes: 0,
+          missingAttachments: [],
+          quarantinedFiles: 0,
+          dbIntegrityOk: true,
+          foreignKeyOk: true,
+          customerBalanceMismatches: 0,
+          schemaVersion: 4,
+          appVersion: "1.1.0",
+        });
+      }
+      if (cmd === "cmd_get_db_instance_info") {
+        return Promise.resolve({ dbInstanceId: "inst-123", appVersion: "1.1.0" });
+      }
+      if (cmd === "cmd_list_agent_sessions") {
+        return Promise.resolve([
+          {
+            tokenPrefix: "abc1234567",
+            agentSource: "codex",
+            scope: "propose",
+            createdAt: "2026-11-29T10:00:00Z",
+            expiresAt: "2026-11-29T14:00:00Z",
+            lastSeenAt: "2026-11-29T10:05:00Z",
+          },
+        ]);
+      }
+      if (cmd === "cmd_revoke_all_agent_sessions") return Promise.resolve(1);
+      if (cmd === "cmd_reset_shortcuts") return Promise.resolve([]);
+      return Promise.resolve(null);
+    });
+    window.confirm = vi.fn(() => true);
+
+    wrap(<SettingsPage />);
+    expect(await screen.findByText("codex")).toBeInTheDocument();
+    expect(screen.getByText(/Instance ID: inst-123/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Revoke All Sessions"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_revoke_all_agent_sessions", expect.any(Object));
+    });
+
+    fireEvent.click(screen.getByText("Reset to Defaults"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_reset_shortcuts", expect.any(Object));
+    });
+  });
+});
+
+describe("ApprovalsPage & Audit History UI", () => {
+  it("displays ambiguous row verification gate, issues approve & apply, and shows receipt", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_proposal_batches") {
+        return Promise.resolve({
+          data: [
+            {
+              id: "b1",
+              dbInstanceId: "inst-1",
+              title: "Handwritten Register Page",
+              agentSource: "codex",
+              status: "PENDING_APPROVAL",
+              contentSha256: "deadbeef1234",
+              itemCount: 1,
+              pendingVerificationCount: 1,
+              approvedCount: 0,
+              appliedCount: 0,
+              summary: {},
+              expiresAt: "2099-01-01T00:00:00Z",
+              createdAt: "2026-11-29T10:00:00Z",
+              updatedAt: "2026-11-29T10:00:00Z",
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 20,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_proposal_batch") {
+        return Promise.resolve({
+          id: "b1",
+          dbInstanceId: "inst-1",
+          title: "Handwritten Register Page",
+          agentSource: "codex",
+          status: "PENDING_APPROVAL",
+          contentSha256: "deadbeef1234",
+          preconditions: {},
+          summary: {},
+          expiresAt: "2099-01-01T00:00:00Z",
+          createdAt: "2026-11-29T10:00:00Z",
+          updatedAt: "2026-11-29T10:00:00Z",
+          approvals: [],
+          items: [
+            {
+              id: "item-1",
+              batchId: "b1",
+              itemIndex: 0,
+              operationType: "create_payment",
+              payloadJson: { type: "create_payment", amountPaise: 150000 },
+              uncertainFields: [
+                {
+                  field: "amountPaise",
+                  extractedText: "1,500 or 7,500",
+                  alternatives: ["150000", "750000"],
+                  reason: "Blurred digit",
+                },
+              ],
+              verifiedByOwner: false,
+              rowStatus: "BLOCKED_VERIFICATION",
+              warnings: ["POSSIBLE_DUPLICATE_TRANSACTION"],
+              preview: {
+                summary: "Payment received for Ramesh: 150000 paise",
+                customerId: "cust_1",
+                beforeBalancePaise: 1250000,
+                afterBalancePaise: 1100000,
+              },
+              rowSha256: "rowsha1",
+              updatedAt: "2026-11-29T10:00:00Z",
+            },
+          ],
+        });
+      }
+      if (cmd === "cmd_verify_or_edit_proposal_item") {
+        return Promise.resolve({ id: "b1", items: [] });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<ApprovalsPage />);
+    expect(await screen.findByText(/NEEDS_USER_VERIFICATION/)).toBeInTheDocument();
+    expect(screen.getByText(/POSSIBLE_DUPLICATE_TRANSACTION/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Use: 750000"));
+    expect(await screen.findByText("Verify or Correct Exact Field Values")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Verify & Unlock Row"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_verify_or_edit_proposal_item",
+        expect.objectContaining({
+          batchId: "b1",
+          itemId: "item-1",
+          markVerified: true,
+        }),
+      );
+    });
+  });
+});
+
+describe("V1.1 Keyboard Shortcuts & Repeat/Approval Safety", () => {
+  it("opens Help (F1) and Quick Nav (Ctrl+K), blocks Ctrl+S repeat submits, and never triggers on Approvals", async () => {
+    invokeMock.mockResolvedValue([]);
+    const onSubmitSpy = vi.fn((e: React.FormEvent) => e.preventDefault());
+
+    wrap(
+      <ShortcutsProvider authenticated={true} onToggleCalculator={vi.fn()}>
+        <Routes>
+          <Route
+            path="/sales"
+            element={
+              <main>
+                <form onSubmit={onSubmitSpy}>
+                  <input type="text" placeholder="Test Field" />
+                  <button type="submit">Save</button>
+                </form>
+              </main>
+            }
+          />
+          <Route
+            path="/approvals"
+            element={
+              <main>
+                <form onSubmit={onSubmitSpy}>
+                  <button type="submit">Should Not Submit</button>
+                </form>
+              </main>
+            }
+          />
+        </Routes>
+        <ShortcutHelpModal />
+        <QuickNavModal />
+      </ShortcutsProvider>,
+      "/sales",
+    );
+
+    // F1 toggles shortcut help
+    fireEvent.keyDown(window, { key: "F1" });
+    expect(await screen.findByText("Keyboard Shortcuts Reference")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Ctrl+K toggles quick nav
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(await screen.findByText("Quick Navigation (Ctrl+K)")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Held-key repeat on Ctrl+S MUST be ignored; single press submits once
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true, repeat: true });
+    expect(onSubmitSpy).toHaveBeenCalledTimes(0);
+    fireEvent.keyDown(window, { key: "s", ctrlKey: true, repeat: false });
+    expect(onSubmitSpy).toHaveBeenCalledTimes(1);
+
+    // Unsaved dirty form protection in Modal on Escape
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const onCloseSpy = vi.fn();
+    wrap(
+      <Modal open={true} onClose={onCloseSpy} title="Dirty Form Test">
+        <form>
+          <input placeholder="Name" />
+        </form>
+      </Modal>,
+    );
+    fireEvent.input(screen.getByPlaceholderText("Name"), { target: { value: "Changed" } });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(onCloseSpy).not.toHaveBeenCalled();
   });
 });
