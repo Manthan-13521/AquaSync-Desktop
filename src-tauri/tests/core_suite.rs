@@ -1154,3 +1154,134 @@ fn test_advanced_analytics_empty_and_populated_edge_cases() {
     assert_eq!(adv_yearly.yearly_report.len(), 12);
     assert_eq!(adv_yearly.cash_flow_status, "Negative");
 }
+
+#[test]
+fn test_backup_manifest_path_traversal_rejected_and_source_preserved() {
+    let (_dir, paths, conn) = setup_test_env();
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ];
+    let _att = store_attachment_bytes(&conn, &paths, "safe.png", &png).unwrap();
+    let bkp = create_backup(&conn, &paths, None, "trav_test").unwrap();
+
+    // Tamper manifest relativePath to attempt path traversal outside backup attachments
+    let mpath = std::path::PathBuf::from(&bkp.path).join("manifest.json");
+    let mut mjson: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mpath).unwrap()).unwrap();
+    mjson["attachments"][0]["relativePath"] = serde_json::json!("../../evil.png");
+    fs::write(&mpath, serde_json::to_string_pretty(&mjson).unwrap()).unwrap();
+
+    let err = validate_and_restore_backup(&paths, &std::path::PathBuf::from(&bkp.path));
+    assert!(matches!(err, Err(AppError::Validation(_))));
+    // Active DB must remain completely intact
+    assert!(paths.db_path.exists());
+    aquasync_business_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+}
+
+#[test]
+fn test_password_change_revokes_prior_sessions_and_unicode_pdf_safe() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+    let s1 = login(&conn, "business", "6250".into()).unwrap();
+    let s2 = login(&conn, "business", "6250".into()).unwrap();
+
+    change_password(&mut conn, &s2.token, "6250".into(), "newpass99".into()).unwrap();
+    // Prior session s1 must be revoked while caller session s2 remains active
+    assert!(matches!(require_session(&conn, &s1.token), Err(AppError::Unauthorized)));
+    assert!(require_session(&conn, &s2.token).is_ok());
+
+    // Unicode symbols in customer/notes must produce valid PDF bytes cleanly
+    customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Ganga Waters — ₹500 ‘A1’".into(),
+            phone: Some("9900112233".into()),
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+    let pdf = exports::export_customers_pdf(
+        &conn,
+        &CustomerListFilter {
+            has_due: None,
+            search: None,
+            start_date: None,
+            end_date: None,
+            selector: None,
+            page: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert!(pdf.size_bytes > 400);
+}
+
+#[test]
+fn test_interrupted_tx_rollback_and_source_image_delete() {
+    let (dir, paths, mut conn) = setup_test_env();
+
+    // Create image file on disk, ingest into storage, then delete original file
+    let ext_img = dir.path().join("handwritten_slip.png");
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ];
+    fs::write(&ext_img, &png).unwrap();
+    let att = aquasync_business_desktop_lib::storage::store_attachment_from_path(&conn, &paths, &ext_img).unwrap();
+    fs::remove_file(&ext_img).unwrap();
+
+    // Managed copy stays readable after original source file deletion
+    let preview = get_attachment_preview(&conn, &paths, &att.id, false).unwrap();
+    assert!(preview.info.file_exists);
+    assert_eq!(preview.info.sha256, sha256_bytes(&png));
+
+    // Attempt invalid sale after creating customer -> must rollback atomically
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Rollback Guard".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+    let err = ledger::create_sale(
+        &mut conn,
+        CreateSaleInput {
+            customer_id: c.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![TransactionItemDto {
+                name: "Jar".into(),
+                qty_milli: 1000,
+                price_paise: 10_000,
+            }],
+            transportation_cost_paise: 0,
+            paid_amount_paise: 20_000, // exceeds total 10_000!
+            date: None,
+            receipt_attachment_id: None,
+            idempotency_key: "rb_bad_sale_1".into(),
+        },
+    );
+    assert!(err.is_err());
+    assert_eq!(customers::count_balance_mismatches(&conn).unwrap(), 0);
+    let after = customers::get_customer_detail(&conn, &c.id).unwrap();
+    assert_eq!(after.financials.current_balance_paise, 0);
+}

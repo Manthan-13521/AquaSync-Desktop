@@ -5,8 +5,30 @@ use crate::storage::sha256_file;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::path::{Component, Path, PathBuf};
+
+fn validate_safe_rel_path(rel: &str) -> AppResult<&Path> {
+    let p = Path::new(rel);
+    if rel.trim().is_empty() || p.is_absolute() {
+        return Err(AppError::Validation(
+            "Invalid attachment path in backup manifest (absolute or empty path)".into(),
+        ));
+    }
+    for comp in p.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::Validation(format!(
+                    "Path traversal rejected in backup manifest: {}",
+                    rel
+                )));
+            }
+        }
+    }
+    Ok(p)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,9 +120,10 @@ pub fn create_backup(
         let mut backed_attachments = Vec::with_capacity(rows.len());
         let mut copied_shas = std::collections::HashSet::new();
         for att in rows {
-            let src_file = paths.attachments_dir.join(&att.relative_path);
+            let safe_rel = validate_safe_rel_path(&att.relative_path)?;
+            let src_file = paths.attachments_dir.join(safe_rel);
             if src_file.exists() {
-                let dst_file = temp_dir.join("attachments").join(&att.relative_path);
+                let dst_file = temp_dir.join("attachments").join(safe_rel);
                 if let Some(parent) = dst_file.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -282,7 +305,8 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
         fs::create_dir_all(staged_att.join("quarantine"))?;
 
         for att in &manifest.attachments {
-            let src = backup_folder.join("attachments").join(&att.relative_path);
+            let safe_rel = validate_safe_rel_path(&att.relative_path)?;
+            let src = backup_folder.join("attachments").join(safe_rel);
             if !src.exists() {
                 return Err(AppError::Validation(format!(
                     "Backup missing attachment file: {}",
@@ -296,7 +320,7 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
                     att.relative_path
                 )));
             }
-            let dst = staged_att.join(&att.relative_path);
+            let dst = staged_att.join(safe_rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -324,14 +348,24 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
             let _ = copy_dir_recursive(&paths.objects_dir, &pre_restore_dir.join("objects"));
         }
 
-        // Swap validated DB & attachments into active directories
+        // Stage DB onto target filesystem, fsync, then atomically rename into place
+        let restoring_tmp = paths.db_dir.join(".aquasync.db.restoring");
+        if let Err(e) = (|| -> AppResult<()> {
+            fs::copy(&staged_db, &restoring_tmp)?;
+            File::open(&restoring_tmp)?.sync_all()?;
+            Ok(())
+        })() {
+            let _ = fs::remove_file(&restoring_tmp);
+            return Err(e);
+        }
+
         if wal.exists() {
             let _ = fs::remove_file(&wal);
         }
         if shm.exists() {
             let _ = fs::remove_file(&shm);
         }
-        fs::copy(&staged_db, &paths.db_path)?;
+        fs::rename(&restoring_tmp, &paths.db_path)?;
 
         if paths.objects_dir.exists() {
             let _ = fs::remove_dir_all(&paths.objects_dir);

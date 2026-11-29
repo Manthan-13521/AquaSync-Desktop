@@ -28,6 +28,11 @@
 - Expanded automated tests to **16/16 Rust integration/security tests** (`cargo test`, `5.53s`) and **12/12 Vitest UI tests** (`pnpm test`, `3.28s`), plus verified `vite.config.ts` vendor chunk splitting cleanly (`tsc -b && vite build`, `2.86s`).
 - Added Migration v3 (`003_analytics_cov.sql`: `idx_tx_items_cov`, `idx_tx_sale_sent_id_cov`, `idx_lab_pay_date_cov`) and consolidated `get_advanced_analytics` into single-pass `query_analytics_aggregates`. Re-ran 3.325M extreme benchmark (`aquasync_bench --scale=extreme --endurance-secs=15`): `Advanced Analytics (30d)` dropped to `1,151.89 ms` cold / `1,201.28 ms` p50; `Dashboard Stats` `293.41 ms` p50; 7 full endurance cycles passed in 15s cleanly.
 - Rebuilt and re-staged BOTH release Windows installers to `/Users/manthanjaiswal/AquaSync-Windows-Test/`:
-  - `AquaSync Business_1.0.0_arm64-setup.exe` (`5.42 MiB`, SHA-256 `9dd01b2d94a83f34802f2d3c47e61ced26a6d117fb77bbea4e773bd340443b67`)
-  - `AquaSync Business_1.0.0_x64-setup.exe` (`6.12 MiB`, SHA-256 `220b45872167ec6d9c88b60035f01e34409abf919fad6720901580cd78d89d2a`)
+  - `AquaSync Business_1.0.0_arm64-setup.exe` (`5.45 MiB`, SHA-256 `4683010351eb6682c477faf23beba43b9185906b7416ccb58b0468d9f7485f04`)
+  - `AquaSync Business_1.0.0_x64-setup.exe` (`6.10 MiB`, SHA-256 `0e4a219958c309cf1c9310666071b91a4c30cf0caa9ef92b0ff8376951c8f564`)
 - Updated [FEATURE_PARITY_MATRIX.md](file:///Users/manthanjaiswal/AquaSync-Desktop/docs/FEATURE_PARITY_MATRIX.md), [VERIFICATION_REPORT.md](file:///Users/manthanjaiswal/AquaSync-Desktop/docs/VERIFICATION_REPORT.md), and [WINDOWS_E2E_CHECKLIST.md](file:///Users/manthanjaiswal/AquaSync-Windows-Test/WINDOWS_E2E_CHECKLIST.md). Actual Windows VM testing (install, UI walkthrough, reboot recovery, 8-hour stability soak) remains **PENDING** for Codex / manual QA.
+
+## Phase 12: Independent Security Hardening, Durability Expansion & Final Verification — COMPLETED (NO-GO Pending UTM VM Permission)
+- Audited both repositories cleanly and fixed 3 remaining security/durability gaps: backup manifest `relative_path` traversal validation + atomic `.aquasync.db.restoring` sync & rename (`backup.rs`), prior-session revocation on password change (`auth.rs`), and WinAnsi PDF text sanitization (`exports.rs`).
+- Verified **19/19 Rust tests** (`cargo test`, `8.74s`) + **12/12 Vitest UI tests** (`pnpm test`, `1.70s`) = **31/31 passing**, plus `pnpm audit --prod` (`0` vulnerabilities) and reproduced both `medium` (100k) and `extreme` (3.325M) benchmarks.
+- Rebuilt and re-staged final ARM64 (`5.45 MiB`) & x64 (`6.10 MiB`) NSIS installers (`40 GiB` free on `/System/Volumes/Data`). `utmctl list` remains blocked by `OSStatus error -1743`; honest **NO-GO** verdict issued until live Windows 11 VM & 8-hour soak gates pass.

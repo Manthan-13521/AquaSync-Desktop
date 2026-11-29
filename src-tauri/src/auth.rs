@@ -295,9 +295,15 @@ pub fn change_password(
     new_password.zeroize();
     let now_str = Utc::now().to_rfc3339();
 
+    let hash = hash_session_token(token);
     conn.execute(
         "UPDATE auth_account SET password_hash = ?1, must_change_password = 0, updated_at = ?2 WHERE id = ?3",
         params![new_hash, now_str, account_id],
+    )?;
+    // Revoke any older sessions while keeping the caller's active session intact
+    conn.execute(
+        "DELETE FROM auth_sessions WHERE account_id = ?1 AND token_hash != ?2",
+        params![account_id, hash],
     )?;
     conn.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)

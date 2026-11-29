@@ -768,8 +768,29 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
     Ok(rows)
 }
 
+fn sanitize_pdf_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '₹' => out.push_str("Rs. "),
+            '–' | '—' | '−' => out.push('-'),
+            '‘' | '’' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '•' | '·' => out.push('*'),
+            '…' => out.push_str("..."),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_ascii() && !c.is_control() => out.push(c),
+            // Printable WinAnsi / Latin-1 supplement characters (0xA0..=0xFF)
+            c if ('\u{00A0}'..='\u{00FF}').contains(&c) => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
 fn write_text(layer: &PdfLayerReference, font: &IndirectFontRef, size: f32, x: f32, y: f32, text: &str) {
-    layer.use_text(text, size, Mm(x), Mm(y), font);
+    let safe = sanitize_pdf_text(text);
+    layer.use_text(safe, size, Mm(x), Mm(y), font);
 }
 
 fn draw_line(layer: &PdfLayerReference, x1: f32, y1: f32, x2: f32, y2: f32) {
