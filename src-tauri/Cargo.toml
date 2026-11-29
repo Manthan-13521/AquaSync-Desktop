@@ -1,7 +1,7 @@
 [package]
 name = "aquasync-business-desktop"
-version = "1.0.0"
-description = "AquaSync Business Desktop V1 — Offline Business Accounting, Inventory & Workforce Suite"
+version = "1.1.0"
+description = "AquaSync Business Desktop V1.1 — Secure AI-Ready Business Accounting, Inventory & Workforce Suite"
 authors = ["AquaSync"]
 edition = "2021"
 
@@ -12,6 +12,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "aquasync-business-desktop"
 path = "src/main.rs"
+
+[[bin]]
+name = "aquasync-agent"
+path = "src/bin/aquasync_agent.rs"
 
 [[bin]]
 name = "aquasync_bench"

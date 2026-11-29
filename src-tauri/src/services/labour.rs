@@ -357,6 +357,13 @@ pub fn get_labour_three_month_summary(
 }
 
 pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    mark_attendance_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn mark_attendance_in_tx(conn: &Connection, input: MarkAttendanceInput) -> AppResult<()> {
     parse_date_key(&input.date)?;
     if input.records.is_empty() {
         return Err(AppError::Validation(
@@ -365,7 +372,6 @@ pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> App
     }
 
     let now_str = Utc::now().to_rfc3339();
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     for rec in &input.records {
         let status = match rec.status.trim().to_lowercase().as_str() {
@@ -379,7 +385,7 @@ pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> App
                 )))
             }
         };
-        let exists: bool = tx.query_row(
+        let exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
             [&rec.labour_id],
             |r| r.get(0),
@@ -392,7 +398,7 @@ pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> App
         }
 
         let att_id = uuid::Uuid::new_v4().to_string();
-        tx.execute(
+        conn.execute(
             "INSERT INTO labour_attendance (id, labour_id, att_date, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT(labour_id, att_date) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
@@ -400,11 +406,10 @@ pub fn mark_attendance(conn: &mut Connection, input: MarkAttendanceInput) -> App
         )?;
     }
 
-    tx.commit()?;
     Ok(())
 }
 
-pub fn create_labour_staff(conn: &mut Connection, input: CreateLabourInput) -> AppResult<String> {
+pub fn create_labour_staff(conn: &Connection, input: CreateLabourInput) -> AppResult<String> {
     let name = input.name.trim().to_string();
     let role = input.role.trim().to_string();
     if name.is_empty() || name.len() > 100 {
@@ -443,7 +448,7 @@ pub fn create_labour_staff(conn: &mut Connection, input: CreateLabourInput) -> A
     Ok(id)
 }
 
-pub fn update_labour_staff(conn: &mut Connection, input: UpdateLabourInput) -> AppResult<()> {
+pub fn update_labour_staff(conn: &Connection, input: UpdateLabourInput) -> AppResult<()> {
     let row: Option<(String, String, i64, String)> = conn
         .query_row(
             "SELECT name, role, salary_paise, phone FROM labour_staff WHERE id = ?1 AND is_active = 1",
@@ -483,7 +488,7 @@ pub fn update_labour_staff(conn: &mut Connection, input: UpdateLabourInput) -> A
     Ok(())
 }
 
-pub fn archive_labour_staff(conn: &mut Connection, labour_id: &str) -> AppResult<()> {
+pub fn archive_labour_staff(conn: &Connection, labour_id: &str) -> AppResult<()> {
     let now_str = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE labour_staff SET is_active = 0, updated_at = ?1 WHERE id = ?2 AND is_active = 1",
@@ -497,7 +502,7 @@ pub fn archive_labour_staff(conn: &mut Connection, labour_id: &str) -> AppResult
     Ok(())
 }
 
-pub fn pay_labour(conn: &mut Connection, input: PayLabourInput) -> AppResult<()> {
+pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
     if input.amount_paise <= 0 {
         return Err(AppError::Validation(
             "Payment amount must be positive".into(),
@@ -546,7 +551,7 @@ pub fn pay_labour(conn: &mut Connection, input: PayLabourInput) -> AppResult<()>
     Ok(())
 }
 
-pub fn update_advance(conn: &mut Connection, input: UpdateAdvanceInput) -> AppResult<()> {
+pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult<()> {
     if input.amount_paise < 0 {
         return Err(AppError::Validation(
             "Advance amount cannot be negative".into(),
@@ -592,7 +597,7 @@ pub fn list_vehicles(conn: &Connection) -> AppResult<Vec<VehicleRecord>> {
     Ok(rows)
 }
 
-pub fn create_vehicle(conn: &mut Connection, input: CreateVehicleInput) -> AppResult<VehicleRecord> {
+pub fn create_vehicle(conn: &Connection, input: CreateVehicleInput) -> AppResult<VehicleRecord> {
     let owner = input.owner_name.trim().to_string();
     let plate: String = input
         .vehicle_number

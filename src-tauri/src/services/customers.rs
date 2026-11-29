@@ -202,6 +202,13 @@ pub fn list_customers(
 }
 
 pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> AppResult<CustomerRecord> {
+    let tx = conn.transaction()?;
+    let rec = create_customer_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+pub fn create_customer_in_tx(conn: &Connection, input: CreateCustomerInput) -> AppResult<CustomerRecord> {
     let name = input.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
         return Err(AppError::Validation(
@@ -241,8 +248,7 @@ pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> App
     let now_str = now.to_rfc3339();
     let now_ms = now.timestamp_millis();
 
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO customers (
             id, name, name_lower, phone, business_name, business_name_lower,
             gst_number, address, total_purchase_paise, total_paid_paise, current_due_paise,
@@ -261,7 +267,7 @@ pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> App
             now_ms
         ],
     )?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('CUSTOMER_CREATED', 'customers', ?1, ?2, ?3)",
         params![
@@ -270,7 +276,6 @@ pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> App
             now_str
         ],
     )?;
-    tx.commit()?;
 
     Ok(CustomerRecord {
         id,
@@ -289,7 +294,7 @@ pub fn create_customer(conn: &mut Connection, input: CreateCustomerInput) -> App
     })
 }
 
-pub fn update_customer(conn: &mut Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
+pub fn update_customer(conn: &Connection, input: UpdateCustomerInput) -> AppResult<CustomerRecord> {
     let name = input.name.trim().to_string();
     if name.is_empty() || name.len() > 100 {
         return Err(AppError::Validation(

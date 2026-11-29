@@ -21,6 +21,18 @@ pub enum AppError {
     #[error("Conflict: {0}")]
     Conflict(String),
 
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("Prohibited operation: {0}")]
+    Prohibited(String),
+
+    #[error("Precondition failed: {0}")]
+    PreconditionFailed(String),
+
+    #[error("Expired: {0}")]
+    Expired(String),
+
     #[error("Insufficient stock: {0}")]
     InsufficientStock(String),
 
@@ -53,6 +65,10 @@ impl AppError {
             AppError::Validation(_) => "VALIDATION_ERROR",
             AppError::NotFound(_) => "NOT_FOUND",
             AppError::Conflict(_) => "CONFLICT",
+            AppError::Forbidden(_) => "FORBIDDEN",
+            AppError::Prohibited(_) => "PROHIBITED_OPERATION",
+            AppError::PreconditionFailed(_) => "PRECONDITION_FAILED",
+            AppError::Expired(_) => "EXPIRED",
             AppError::InsufficientStock(_) => "INSUFFICIENT_STOCK",
             AppError::Database(_) => "DATABASE_ERROR",
             AppError::DatabaseCorrupted(_) => "DATABASE_CORRUPTED",

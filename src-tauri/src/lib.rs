@@ -5,7 +5,9 @@ pub mod backup;
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod proposals;
 pub mod services;
+pub mod shortcuts;
 pub mod state;
 pub mod storage;
 
@@ -853,6 +855,239 @@ fn cmd_export_transactions_pdf(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// V1.1 AI PROPOSALS, OWNER APPROVALS, AUDIT & KEYBOARD SHORTCUTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_list_proposal_batches(
+    token: String,
+    status: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<proposals::ProposalBatchSummary>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            proposals::list_proposal_batches(conn, status.as_deref(), page, limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_proposal_batch(
+    token: String,
+    batch_id: String,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalBatchDetail, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            proposals::get_proposal_batch(conn, &batch_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_verify_or_edit_proposal_item(
+    token: String,
+    batch_id: String,
+    item_id: String,
+    updated_operation: Option<serde_json::Value>,
+    mark_verified: bool,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalBatchDetail, String> {
+    state
+        .with_conn(|conn| {
+            let owner_id = auth::require_owner_approval_session(conn, &token)?;
+            proposals::verify_or_edit_proposal_item(
+                conn,
+                &owner_id,
+                &batch_id,
+                &item_id,
+                updated_operation,
+                mark_verified,
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_approve_proposal_batch(
+    token: String,
+    batch_id: String,
+    item_ids: Option<Vec<String>>,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalApprovalRecord, String> {
+    state
+        .with_conn(|conn| {
+            let owner_id = auth::require_owner_approval_session(conn, &token)?;
+            proposals::approve_proposal_batch(conn, &owner_id, &batch_id, item_ids)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_apply_proposal_batch(
+    token: String,
+    batch_id: String,
+    approval_id: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalReceipt, String> {
+    let paths = state.paths.clone();
+    state
+        .with_conn(|conn| {
+            let _owner_id = auth::require_owner_approval_session(conn, &token)?;
+            proposals::apply_approved_batch(
+                conn,
+                &paths,
+                &batch_id,
+                approval_id.as_deref(),
+                "desktop-ui",
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_approve_and_apply_proposal_batch(
+    token: String,
+    batch_id: String,
+    item_ids: Option<Vec<String>>,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalReceipt, String> {
+    let paths = state.paths.clone();
+    state
+        .with_conn(|conn| {
+            let owner_id = auth::require_owner_approval_session(conn, &token)?;
+            let app = proposals::approve_proposal_batch(conn, &owner_id, &batch_id, item_ids)?;
+            proposals::apply_approved_batch(conn, &paths, &batch_id, Some(&app.id), "desktop-ui")
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reject_proposal(
+    token: String,
+    batch_id: String,
+    item_id: Option<String>,
+    reason: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<proposals::ProposalBatchDetail, String> {
+    state
+        .with_conn(|conn| {
+            let owner_id = auth::require_owner_approval_session(conn, &token)?;
+            proposals::reject_proposal(
+                conn,
+                &owner_id,
+                &batch_id,
+                item_id.as_deref(),
+                reason.as_deref().unwrap_or("Rejected by owner"),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_ai_audit_events(
+    token: String,
+    batch_id: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<proposals::AiAuditEventRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            proposals::list_ai_audit_events(conn, batch_id.as_deref(), page, limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_agent_sessions(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<auth::AgentSessionView>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            auth::list_active_agent_sessions(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_revoke_all_agent_sessions(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<usize, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_owner_approval_session(conn, &token)?;
+            auth::revoke_all_agent_sessions(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_shortcuts(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<shortcuts::ShortcutBinding>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            shortcuts::get_shortcuts(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_save_shortcuts(
+    token: String,
+    updates: Vec<shortcuts::UpdateShortcutInput>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<shortcuts::ShortcutBinding>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_owner_approval_session(conn, &token)?;
+            shortcuts::save_shortcuts(conn, updates)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reset_shortcuts(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<shortcuts::ShortcutBinding>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_owner_approval_session(conn, &token)?;
+            shortcuts::reset_shortcuts(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_db_instance_info(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let id = db::get_db_instance_id(conn)?;
+            Ok(serde_json::json!({
+                "dbInstanceId": id,
+                "appVersion": env!("CARGO_PKG_VERSION"),
+            }))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -949,6 +1184,21 @@ pub fn run() {
             cmd_export_transactions_xlsx,
             cmd_export_transactions_pdf,
             cmd_export_full_json,
+            // V1.1 Proposals, Approvals, Audit & Shortcuts
+            cmd_list_proposal_batches,
+            cmd_get_proposal_batch,
+            cmd_verify_or_edit_proposal_item,
+            cmd_approve_proposal_batch,
+            cmd_apply_proposal_batch,
+            cmd_approve_and_apply_proposal_batch,
+            cmd_reject_proposal,
+            cmd_list_ai_audit_events,
+            cmd_list_agent_sessions,
+            cmd_revoke_all_agent_sessions,
+            cmd_get_shortcuts,
+            cmd_save_shortcuts,
+            cmd_reset_shortcuts,
+            cmd_get_db_instance_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AquaSync Business Desktop");

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/001_initial.sql");
 pub const PERF_INDEXES_MIGRATION_SQL: &str = include_str!("../migrations/002_perf_indexes.sql");
 pub const ANALYTICS_COV_MIGRATION_SQL: &str = include_str!("../migrations/003_analytics_cov.sql");
+pub const V1_1_AI_MIGRATION_SQL: &str = include_str!("../migrations/004_v1_1_ai_automation.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -136,7 +137,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 3;
+    const TARGET_VERSION: i64 = 4;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -174,7 +175,44 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 rusqlite::params![3, "003_analytics_cov", Utc::now().to_rfc3339()],
             )?;
         }
+        if current_version < 4 {
+            tx.execute_batch(V1_1_AI_MIGRATION_SQL)?;
+            let inst_id = uuid::Uuid::new_v4().to_string();
+            let now_str = Utc::now().to_rfc3339();
+            tx.execute(
+                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('db_instance_id', ?1)",
+                rusqlite::params![inst_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('app_version', '1.1.0')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('initialized_at', ?1)",
+                rusqlite::params![now_str],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![4, "004_v1_1_ai_automation", now_str],
+            )?;
+        }
         tx.commit()?;
+    }
+
+    // Defensive check in case v4 table exists without instance id
+    let has_instance: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM app_metadata WHERE key = 'db_instance_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_instance == 0 {
+        let inst_id = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('db_instance_id', ?1)",
+            rusqlite::params![inst_id],
+        )?;
     }
 
     let final_version: i64 = conn.query_row(
@@ -183,6 +221,15 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         |r| r.get(0),
     )?;
     Ok(final_version)
+}
+
+pub fn get_db_instance_id(conn: &Connection) -> AppResult<String> {
+    conn.query_row(
+        "SELECT value FROM app_metadata WHERE key = 'db_instance_id'",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| AppError::Database(format!("Failed to read db_instance_id: {e}")))
 }
 
 pub fn seed_defaults(conn: &Connection, initial_password_hash: &str) -> AppResult<()> {

@@ -170,6 +170,16 @@ pub fn create_inventory_item(
     conn: &mut Connection,
     input: CreateStockItemInput,
 ) -> AppResult<InventoryItemRecord> {
+    let tx = conn.transaction()?;
+    let item = create_inventory_item_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(item)
+}
+
+pub fn create_inventory_item_in_tx(
+    conn: &Connection,
+    input: CreateStockItemInput,
+) -> AppResult<InventoryItemRecord> {
     let name = input.name.trim().to_string();
     let sku = input.sku.trim().to_uppercase();
     let unit = input.unit.trim().to_string();
@@ -198,8 +208,7 @@ pub fn create_inventory_item(
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 
-    let tx = conn.transaction()?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO inventory_items (
             id, name, name_lower, sku, category, category_lower, unit,
             current_stock_milli, minimum_stock_milli, version, is_archived, created_at, updated_at
@@ -216,7 +225,7 @@ pub fn create_inventory_item(
             now_str
         ],
     )?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('STOCK_ITEM_CREATED', 'inventory_items', ?1, ?2, ?3)",
         params![
@@ -225,13 +234,12 @@ pub fn create_inventory_item(
             now_str
         ],
     )?;
-    tx.commit()?;
 
     get_inventory_item(conn, &id)
 }
 
 pub fn update_inventory_item(
-    conn: &mut Connection,
+    conn: &Connection,
     input: UpdateStockItemInput,
 ) -> AppResult<InventoryItemRecord> {
     let existing = get_inventory_item(conn, &input.id)?;
@@ -283,6 +291,17 @@ fn apply_stock_movement(
     input: StockMovementInput,
     is_in: bool,
 ) -> AppResult<InventoryItemRecord> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let item = apply_stock_movement_in_tx(&tx, input, is_in)?;
+    tx.commit()?;
+    Ok(item)
+}
+
+pub fn apply_stock_movement_in_tx(
+    conn: &Connection,
+    input: StockMovementInput,
+    is_in: bool,
+) -> AppResult<InventoryItemRecord> {
     if input.quantity_milli <= 0 {
         return Err(AppError::Validation(
             "Movement quantity must be greater than 0".into(),
@@ -297,8 +316,7 @@ fn apply_stock_movement(
         .take(500)
         .collect::<String>();
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let row: Option<(i64, i64)> = tx
+    let row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT current_stock_milli, version FROM inventory_items WHERE id = ?1 AND is_archived = 0",
             [&input.item_id],
@@ -337,7 +355,7 @@ fn apply_stock_movement(
     let now_str = now.to_rfc3339();
     let now_ms = now.timestamp_millis();
 
-    let updated = tx.execute(
+    let updated = conn.execute(
         "UPDATE inventory_items
          SET current_stock_milli = ?1, version = version + 1, updated_at = ?2
          WHERE id = ?3 AND version = ?4 AND is_archived = 0",
@@ -357,7 +375,7 @@ fn apply_stock_movement(
     );
     let action = if is_in { "STOCK_IN" } else { "STOCK_OUT" };
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO inventory_transactions (
             id, txn_code, item_id, action, reason, quantity_milli,
             previous_stock_milli, new_stock_milli, notes, created_at, created_at_epoch_ms
@@ -377,7 +395,6 @@ fn apply_stock_movement(
         ],
     )?;
 
-    tx.commit()?;
     get_inventory_item(conn, &input.item_id)
 }
 
@@ -387,6 +404,14 @@ pub fn stock_in(conn: &mut Connection, input: StockMovementInput) -> AppResult<I
 
 pub fn stock_out(conn: &mut Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
     apply_stock_movement(conn, input, false)
+}
+
+pub fn stock_in_in_tx(conn: &Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
+    apply_stock_movement_in_tx(conn, input, true)
+}
+
+pub fn stock_out_in_tx(conn: &Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
+    apply_stock_movement_in_tx(conn, input, false)
 }
 
 pub fn get_movement_history(
@@ -467,7 +492,7 @@ pub fn get_movement_history(
     })
 }
 
-pub fn archive_inventory_item(conn: &mut Connection, item_id: &str) -> AppResult<()> {
+pub fn archive_inventory_item(conn: &Connection, item_id: &str) -> AppResult<()> {
     let now_str = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE inventory_items SET is_archived = 1, updated_at = ?1 WHERE id = ?2 AND is_archived = 0",

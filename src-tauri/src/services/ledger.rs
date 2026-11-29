@@ -67,6 +67,16 @@ pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<Transa
 }
 
 pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(TransactionRecord, bool)> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (created, is_new) = create_sale_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok((created, is_new))
+}
+
+pub fn create_sale_in_tx(
+    conn: &Connection,
+    input: CreateSaleInput,
+) -> AppResult<(TransactionRecord, bool)> {
     if input.idempotency_key.trim().len() < 8 || input.idempotency_key.len() > 128 {
         return Err(AppError::Validation(
             "Valid idempotency key is required for financial writes".into(),
@@ -125,9 +135,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
     let idem_key = input.idempotency_key.trim().to_string();
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-    if let Some(existing_id) = tx
+    if let Some(existing_id) = conn
         .query_row(
             "SELECT id FROM transactions WHERE idempotency_key = ?1",
             [&idem_key],
@@ -135,12 +143,11 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
         )
         .optional()?
     {
-        drop(tx);
         let existing = get_transaction_by_id(conn, &existing_id)?;
         return Ok((existing, false));
     }
 
-    let cust_exists: bool = tx.query_row(
+    let cust_exists: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1",
         [&input.customer_id],
         |r| r.get(0),
@@ -150,7 +157,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
     }
 
     if let Some(ref att_id) = input.receipt_attachment_id {
-        let att_exists: bool = tx.query_row(
+        let att_exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
             [att_id],
             |r| r.get(0),
@@ -163,7 +170,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
     let tx_id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO transactions (
             id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
             amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
@@ -185,7 +192,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
     )?;
 
     for (idx, item) in cleaned_items.iter().enumerate() {
-        tx.execute(
+        conn.execute(
             "INSERT INTO transaction_items (transaction_id, line_order, name, qty_milli, price_paise)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![tx_id, idx as i64, item.name, item.qty_milli, item.price_paise],
@@ -199,7 +206,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
         (total_paise, input.paid_amount_paise, delta)
     };
 
-    tx.execute(
+    conn.execute(
         "UPDATE customers SET
             total_purchase_paise = total_purchase_paise + ?1,
             total_paid_paise = total_paid_paise + ?2,
@@ -209,7 +216,7 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
         params![inc_purchase, inc_paid, inc_due, now_str, input.customer_id],
     )?;
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('SALE_CREATED', 'transactions', ?1, ?2, ?3)",
         params![
@@ -225,14 +232,22 @@ pub fn create_sale(conn: &mut Connection, input: CreateSaleInput) -> AppResult<(
         ],
     )?;
 
-    tx.commit()?;
-
     let created = get_transaction_by_id(conn, &tx_id)?;
     Ok((created, true))
 }
 
 pub fn create_payment(
     conn: &mut Connection,
+    input: CreatePaymentInput,
+) -> AppResult<(TransactionRecord, bool)> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (created, is_new) = create_payment_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok((created, is_new))
+}
+
+pub fn create_payment_in_tx(
+    conn: &Connection,
     input: CreatePaymentInput,
 ) -> AppResult<(TransactionRecord, bool)> {
     if input.idempotency_key.trim().len() < 8 || input.idempotency_key.len() > 128 {
@@ -266,9 +281,7 @@ pub fn create_payment(
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
     let idem_key = input.idempotency_key.trim().to_string();
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-    if let Some(existing_id) = tx
+    if let Some(existing_id) = conn
         .query_row(
             "SELECT id FROM transactions WHERE idempotency_key = ?1",
             [&idem_key],
@@ -276,12 +289,11 @@ pub fn create_payment(
         )
         .optional()?
     {
-        drop(tx);
         let existing = get_transaction_by_id(conn, &existing_id)?;
         return Ok((existing, false));
     }
 
-    let cust_exists: bool = tx.query_row(
+    let cust_exists: bool = conn.query_row(
         "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1",
         [&input.customer_id],
         |r| r.get(0),
@@ -291,7 +303,7 @@ pub fn create_payment(
     }
 
     if let Some(ref att_id) = input.receipt_attachment_id {
-        let att_exists: bool = tx.query_row(
+        let att_exists: bool = conn.query_row(
             "SELECT COUNT(*) > 0 FROM attachments WHERE id = ?1",
             [att_id],
             |r| r.get(0),
@@ -304,7 +316,7 @@ pub fn create_payment(
     let tx_id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO transactions (
             id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
             amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
@@ -331,7 +343,7 @@ pub fn create_payment(
         (-input.amount_paise, input.amount_paise)
     };
 
-    tx.execute(
+    conn.execute(
         "UPDATE customers SET
             total_paid_paise = total_paid_paise + ?1,
             current_due_paise = current_due_paise + ?2,
@@ -340,7 +352,7 @@ pub fn create_payment(
         params![inc_paid, inc_due, now_str, input.customer_id],
     )?;
 
-    tx.execute(
+    conn.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('PAYMENT_CREATED', 'transactions', ?1, ?2, ?3)",
         params![
@@ -356,13 +368,12 @@ pub fn create_payment(
         ],
     )?;
 
-    tx.commit()?;
     let created = get_transaction_by_id(conn, &tx_id)?;
     Ok((created, true))
 }
 
 pub fn attach_receipt_to_transaction(
-    conn: &mut Connection,
+    conn: &Connection,
     tx_id: &str,
     attachment_id: &str,
 ) -> AppResult<TransactionRecord> {

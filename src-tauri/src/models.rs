@@ -512,7 +512,7 @@ pub struct UpdateLabourInput {
     pub phone: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttendanceItemInput {
     pub labour_id: String,
