@@ -834,10 +834,10 @@ fn test_v1_1_cli_e2e_and_docs_schema_contract() {
     let srch_json: serde_json::Value = serde_json::from_slice(&srch_out.stdout).unwrap();
     assert_eq!(srch_json["data"]["total"], 1);
 
-    // proposals create from file
+    // proposals create from file (including UTF-8 BOM often written by Windows Notepad / PowerShell)
     let batch_file = dir.path().join("cli_batch.json");
-    fs::write(
-        &batch_file,
+    let mut bytes_with_bom = vec![0xEF, 0xBB, 0xBF];
+    bytes_with_bom.extend_from_slice(
         serde_json::json!({
             "title": "CLI Integration Payment",
             "agentSource": "codex",
@@ -852,9 +852,10 @@ fn test_v1_1_cli_e2e_and_docs_schema_contract() {
                 }
             }]
         })
-        .to_string(),
-    )
-    .unwrap();
+        .to_string()
+        .as_bytes(),
+    );
+    fs::write(&batch_file, bytes_with_bom).unwrap();
 
     let create_out = Command::new(&cli_bin)
         .args([

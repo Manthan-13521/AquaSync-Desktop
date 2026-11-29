@@ -754,7 +754,8 @@ fn dispatch_db_command(
                 .get("file")
                 .ok_or_else(|| AppError::Validation("--file <BATCH_JSON> is required".into()))?;
             let raw = fs::read_to_string(file_path)?;
-            let input: CreateProposalBatchInput = serde_json::from_str(&raw)
+            let clean_raw = raw.trim_start_matches('\u{feff}');
+            let input: CreateProposalBatchInput = serde_json::from_str(clean_raw)
                 .map_err(|e| AppError::Validation(format!("Invalid proposal batch JSON: {}", e)))?;
             let detail = proposals::create_proposal_batch(conn, input, &src)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), detail);
