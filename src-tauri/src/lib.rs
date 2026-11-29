@@ -878,6 +878,14 @@ pub fn run() {
             let state = AppState::initialize(data_dir)
                 .map_err(|e| format!("Failed to initialize backend state: {e}"))?;
             app.manage(state);
+
+            let app_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                use tauri::Manager;
+                let st = app_handle.state::<AppState>();
+                st.run_auto_backup_if_due();
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

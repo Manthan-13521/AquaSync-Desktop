@@ -1285,3 +1285,65 @@ fn test_interrupted_tx_rollback_and_source_image_delete() {
     let after = customers::get_customer_detail(&conn, &c.id).unwrap();
     assert_eq!(after.financials.current_balance_paise, 0);
 }
+
+#[test]
+fn test_morning_ist_sales_included_in_dashboard_stats() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Morning Buyer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+
+    // Record a date-only sale dated today in IST (which parses to 12:00:00 IST noon)
+    let today_ist = chrono::Utc::now()
+        .with_timezone(&chrono_tz::Asia::Kolkata)
+        .format("%Y-%m-%d")
+        .to_string();
+    ledger::create_sale(
+        &mut conn,
+        CreateSaleInput {
+            customer_id: c.id,
+            sale_type: "sent".into(),
+            items: vec![TransactionItemDto {
+                name: "Morning Jar".into(),
+                qty_milli: 1_000,
+                price_paise: 50_000,
+            }],
+            transportation_cost_paise: 0,
+            paid_amount_paise: 0,
+            date: Some(today_ist),
+            receipt_attachment_id: None,
+            idempotency_key: "morning_ist_1".into(),
+        },
+    )
+    .unwrap();
+
+    // Even if verified before 12:00 PM IST, today's date-only sale MUST appear in dashboard & range helpers!
+    let morning_utc = chrono::Utc::now()
+        .with_timezone(&chrono_tz::Asia::Kolkata)
+        .date_naive()
+        .and_hms_opt(8, 30, 0)
+        .unwrap();
+    let morning_dt = chrono::TimeZone::from_local_datetime(&chrono_tz::Asia::Kolkata, &morning_utc)
+        .earliest()
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let (day_start, day_end) =
+        aquasync_business_desktop_lib::services::ist_today_range_ms(morning_dt);
+    assert!(
+        day_end > day_start,
+        "IST today range upper bound must cover full IST day"
+    );
+
+    let dash = analytics::get_dashboard_stats(&conn).unwrap();
+    assert_eq!(dash.daily_sales_paise, 50_000);
+    assert_eq!(dash.monthly_sales_paise, 50_000);
+    assert_eq!(dash.yearly_sales_paise, 50_000);
+}

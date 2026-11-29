@@ -336,6 +336,8 @@ export function LabourPage() {
       toast.success("Staff member hired");
       setShowHire(false);
       setNewName("");
+      setNewRole("Staff");
+      setNewSalary("");
       setNewPhone("");
       setCustomRole("");
       void qc.invalidateQueries({ queryKey: ["labour-list"] });

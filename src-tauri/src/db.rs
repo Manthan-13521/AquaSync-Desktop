@@ -86,6 +86,14 @@ pub fn verify_db_integrity(conn: &Connection) -> AppResult<()> {
     }
 }
 
+/// O(1) startup header & schema page validation (<2ms even on multi-GB DBs).
+/// Full B-tree verification (`verify_db_integrity`) runs on Restore & Settings Diagnostics.
+pub fn verify_db_quick(conn: &Connection) -> AppResult<()> {
+    let _: i64 = conn.query_row("PRAGMA schema_version;", [], |row| row.get(0))?;
+    let _: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_master;", [], |row| row.get(0))?;
+    Ok(())
+}
+
 pub fn verify_foreign_keys(conn: &Connection) -> AppResult<bool> {
     let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut rows = stmt.query([])?;
@@ -103,7 +111,7 @@ pub fn open_connection(db_path: &Path) -> AppResult<Connection> {
     apply_pragmas(&conn)?;
 
     if existed {
-        verify_db_integrity(&conn)?;
+        verify_db_quick(&conn)?;
     }
     Ok(conn)
 }

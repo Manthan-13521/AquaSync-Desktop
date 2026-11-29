@@ -11,6 +11,7 @@ use std::sync::Mutex;
 pub struct AppState {
     pub paths: DbPaths,
     pub conn: Mutex<Option<Connection>>,
+    pub backup_lock: Mutex<()>,
     pub db_integrity_ok: Mutex<bool>,
     pub db_integrity_error: Mutex<Option<String>>,
     pub startup_warnings: Mutex<Vec<String>>,
@@ -34,47 +35,6 @@ impl AppState {
                     Err(e) => startup_warnings.push(format!("Attachment reconciliation warning: {e}")),
                 }
 
-                // Trigger automatic daily backup if enabled and >= 24h elapsed
-                let auto_cfg: Option<(i64, String, i64, Option<String>)> = conn
-                    .query_row(
-                        "SELECT auto_backup_enabled, backup_dir, backup_retention_days, last_auto_backup_at
-                         FROM business_profile WHERE id = 1",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .ok();
-
-                if let Some((enabled, dir_str, retention_days, last_at)) = auto_cfg {
-                    if enabled != 0 {
-                        let due = match last_at {
-                            None => true,
-                            Some(ref s) => DateTime::parse_from_rfc3339(s)
-                                .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(24))
-                                .unwrap_or(true),
-                        };
-                        if due {
-                            let custom = if dir_str.trim().is_empty() {
-                                None
-                            } else {
-                                Some(PathBuf::from(dir_str.trim()))
-                            };
-                            match backup::create_backup(&conn, &paths, custom.as_deref(), "daily") {
-                                Ok(_) => {
-                                    let _ = conn.execute(
-                                        "UPDATE business_profile SET last_auto_backup_at = ?1 WHERE id = 1",
-                                        [Utc::now().to_rfc3339()],
-                                    );
-                                    let target_dir = custom.unwrap_or_else(|| paths.backups_dir.clone());
-                                    let _ = backup::apply_retention(&target_dir, retention_days);
-                                }
-                                Err(e) => {
-                                    startup_warnings.push(format!("Auto daily backup failed: {e}"));
-                                }
-                            }
-                        }
-                    }
-                }
-
                 active_conn = Some(conn);
             }
             Err(AppError::DatabaseCorrupted(msg)) => {
@@ -92,10 +52,82 @@ impl AppState {
         Ok(Self {
             paths,
             conn: Mutex::new(active_conn),
+            backup_lock: Mutex::new(()),
             db_integrity_ok: Mutex::new(db_integrity_ok),
             db_integrity_error: Mutex::new(db_integrity_error),
             startup_warnings: Mutex::new(startup_warnings),
         })
+    }
+
+    /// Runs automatic daily backup off the UI startup path so multi-GB databases launch instantaneously.
+    pub fn run_auto_backup_if_due(&self) {
+        let Ok(_bkp_guard) = self.backup_lock.lock() else {
+            return;
+        };
+        if !self.db_integrity_ok.lock().map(|g| *g).unwrap_or(false) {
+            return;
+        }
+        let cfg = self.with_conn(|conn| {
+            let row: Option<(i64, String, i64, Option<String>)> = conn
+                .query_row(
+                    "SELECT auto_backup_enabled, backup_dir, backup_retention_days, last_auto_backup_at
+                     FROM business_profile WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .ok();
+            Ok(row)
+        });
+        let Ok(Some((enabled, dir_str, retention_days, last_at))) = cfg else {
+            return;
+        };
+        if enabled == 0 {
+            return;
+        }
+        let due = match last_at {
+            None => true,
+            Some(ref s) => DateTime::parse_from_rfc3339(s)
+                .map(|dt| Utc::now() - dt.with_timezone(&Utc) >= Duration::hours(24))
+                .unwrap_or(true),
+        };
+        if !due {
+            return;
+        }
+        let custom = if dir_str.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(dir_str.trim()))
+        };
+        let src_conn = match rusqlite::Connection::open_with_flags(
+            &self.paths.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            Ok(c) => {
+                let _ = c.busy_timeout(std::time::Duration::from_millis(5000));
+                c
+            }
+            Err(_) => return,
+        };
+        let bkp_res = backup::create_backup(&src_conn, &self.paths, custom.as_deref(), "daily");
+        drop(src_conn);
+        match bkp_res {
+            Ok(_) => {
+                let _ = self.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE business_profile SET last_auto_backup_at = ?1 WHERE id = 1",
+                        [Utc::now().to_rfc3339()],
+                    )?;
+                    Ok(())
+                });
+                let target_dir = custom.unwrap_or_else(|| self.paths.backups_dir.clone());
+                let _ = backup::apply_retention(&target_dir, retention_days);
+            }
+            Err(e) => {
+                if let Ok(mut warns) = self.startup_warnings.lock() {
+                    warns.push(format!("Auto daily backup failed: {e}"));
+                }
+            }
+        }
     }
 
     pub fn with_conn<F, T>(&self, f: F) -> AppResult<T>
@@ -119,6 +151,10 @@ impl AppState {
     }
 
     pub fn restore_from_backup_folder(&self, backup_folder: &std::path::Path) -> AppResult<PathBuf> {
+        let _bkp_guard = self
+            .backup_lock
+            .lock()
+            .map_err(|_| AppError::Internal("Backup lock poisoned".into()))?;
         let mut guard = self
             .conn
             .lock()

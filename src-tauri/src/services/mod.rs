@@ -103,6 +103,16 @@ pub fn parse_tx_date(input: Option<&str>) -> AppResult<(String, i64)> {
     }
 }
 
+fn ist_end_of_day_ms(today: NaiveDate) -> i64 {
+    Kolkata
+        .from_local_datetime(&(today + Duration::days(1)).and_time(NaiveTime::MIN))
+        .earliest()
+        .unwrap()
+        .with_timezone(&Utc)
+        .timestamp_millis()
+        - 1
+}
+
 pub fn ist_today_range_ms(now: DateTime<Utc>) -> (i64, i64) {
     let ist = now.with_timezone(&Kolkata);
     let today = ist.date_naive();
@@ -112,11 +122,12 @@ pub fn ist_today_range_ms(now: DateTime<Utc>) -> (i64, i64) {
         .unwrap()
         .with_timezone(&Utc)
         .timestamp_millis();
-    (start, now.timestamp_millis())
+    (start, ist_end_of_day_ms(today))
 }
 
 pub fn ist_month_range_ms(now: DateTime<Utc>) -> (i64, i64) {
     let ist = now.with_timezone(&Kolkata);
+    let today = ist.date_naive();
     let first = NaiveDate::from_ymd_opt(ist.year(), ist.month(), 1).unwrap();
     let start = Kolkata
         .from_local_datetime(&first.and_time(NaiveTime::MIN))
@@ -124,11 +135,12 @@ pub fn ist_month_range_ms(now: DateTime<Utc>) -> (i64, i64) {
         .unwrap()
         .with_timezone(&Utc)
         .timestamp_millis();
-    (start, now.timestamp_millis())
+    (start, ist_end_of_day_ms(today))
 }
 
 pub fn ist_year_range_ms(now: DateTime<Utc>) -> (i64, i64) {
     let ist = now.with_timezone(&Kolkata);
+    let today = ist.date_naive();
     let jan1 = NaiveDate::from_ymd_opt(ist.year(), 1, 1).unwrap();
     let start = Kolkata
         .from_local_datetime(&jan1.and_time(NaiveTime::MIN))
@@ -136,7 +148,7 @@ pub fn ist_year_range_ms(now: DateTime<Utc>) -> (i64, i64) {
         .unwrap()
         .with_timezone(&Utc)
         .timestamp_millis();
-    (start, now.timestamp_millis())
+    (start, ist_end_of_day_ms(today))
 }
 
 pub fn format_inr_plain(paise: i64) -> String {

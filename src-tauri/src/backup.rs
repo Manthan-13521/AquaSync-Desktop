@@ -348,11 +348,13 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
             let _ = copy_dir_recursive(&paths.objects_dir, &pre_restore_dir.join("objects"));
         }
 
-        // Stage DB onto target filesystem, fsync, then atomically rename into place
+        // Stage DB onto target filesystem with write handle so FlushFileBuffers (sync_all) works on Windows too
         let restoring_tmp = paths.db_dir.join(".aquasync.db.restoring");
         if let Err(e) = (|| -> AppResult<()> {
-            fs::copy(&staged_db, &restoring_tmp)?;
-            File::open(&restoring_tmp)?.sync_all()?;
+            let mut src = File::open(&staged_db)?;
+            let mut dst = File::create(&restoring_tmp)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
             Ok(())
         })() {
             let _ = fs::remove_file(&restoring_tmp);

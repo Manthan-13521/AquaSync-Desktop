@@ -345,6 +345,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let keep = args.iter().any(|a| a == "--keep");
+    let skip_backup = args.iter().any(|a| a == "--skip-backup");
 
     let cfg = config_for(scale_arg);
     let total_records = cfg.customers
@@ -451,16 +452,25 @@ fn main() {
     );
 
     // Backup & Restore benchmark
-    let bkp_t0 = Instant::now();
-    let bkp = create_backup(&conn, &paths, None, "bench").unwrap();
-    println!(
-        "  [Backup] time={:.2}s valid={}",
-        bkp_t0.elapsed().as_secs_f64(),
-        bkp.manifest_valid
-    );
-    let rst_t0 = Instant::now();
-    let _ = validate_and_restore_backup(&paths, &PathBuf::from(&bkp.path)).unwrap();
-    println!("  [Verified Restore] time={:.2}s", rst_t0.elapsed().as_secs_f64());
+    let conn = if !skip_backup {
+        let bkp_t0 = Instant::now();
+        let bkp = create_backup(&conn, &paths, None, "bench").unwrap();
+        println!(
+            "  [Backup] time={:.2}s valid={}",
+            bkp_t0.elapsed().as_secs_f64(),
+            bkp.manifest_valid
+        );
+        let rst_t0 = Instant::now();
+        // Release SQLite file locks before atomic DB swap (required on Windows)
+        drop(conn);
+        let _ = validate_and_restore_backup(&paths, &PathBuf::from(&bkp.path)).unwrap();
+        let reopened = open_connection(&paths.db_path).unwrap();
+        println!("  [Verified Restore] time={:.2}s", rst_t0.elapsed().as_secs_f64());
+        reopened
+    } else {
+        println!("  [Backup/Restore] skipped (--skip-backup)");
+        conn
+    };
 
     // Optional endurance loop
     if endurance_secs > 0 {
