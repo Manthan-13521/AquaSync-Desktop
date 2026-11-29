@@ -99,6 +99,111 @@ pub fn export_customers_xlsx(
     ))
 }
 
+pub fn export_customers_pdf(
+    conn: &Connection,
+    filter: &CustomerListFilter,
+) -> AppResult<ExportResult> {
+    let biz = get_business_profile(conn)?;
+    let (where_sql, bind_vals) = build_customer_where_clause(filter)?;
+
+    let (doc, p1, l1) = PdfDocument::new(
+        "Customers Report",
+        Mm(210.0),
+        Mm(297.0),
+        "Customers",
+    );
+    let font_reg = doc
+        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
+        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+    let font_bold = doc
+        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
+        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+
+    let mut cur_layer = doc.get_page(p1).get_layer(l1);
+    write_text(&cur_layer, &font_bold, 15.0, 14.0, 280.0, &biz.name);
+    write_text(
+        &cur_layer,
+        &font_bold,
+        11.0,
+        14.0,
+        272.0,
+        "Customers Directory & Balance Summary",
+    );
+    draw_line(&cur_layer, 12.0, 267.0, 198.0, 267.0);
+
+    let draw_hdr = |layer: &PdfLayerReference, y: f32| {
+        write_text(layer, &font_bold, 8.5, 14.0, y, "Customer");
+        write_text(layer, &font_bold, 8.5, 68.0, y, "Phone");
+        write_text(layer, &font_bold, 8.5, 100.0, y, "Purchase");
+        write_text(layer, &font_bold, 8.5, 134.0, y, "Paid");
+        write_text(layer, &font_bold, 8.5, 168.0, y, "Due Balance");
+        draw_line(layer, 12.0, y - 2.0, 198.0, y - 2.0);
+    };
+
+    let mut y = 260.0f32;
+    draw_hdr(&cur_layer, y);
+    y -= 7.0;
+
+    let sql = format!(
+        "SELECT name, phone, total_purchase_paise, total_paid_paise, current_due_paise
+         FROM customers {where_sql} ORDER BY name_lower ASC, id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
+    let mut total_due_sum = 0i64;
+    let mut count = 0usize;
+
+    while let Some(r) = rows.next()? {
+        if y < 24.0 {
+            let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Cont");
+            cur_layer = doc.get_page(new_p).get_layer(new_l);
+            y = 280.0;
+            draw_hdr(&cur_layer, y);
+            y -= 7.0;
+        }
+        let name: String = r.get(0)?;
+        let phone: String = r.get(1)?;
+        let purch: i64 = r.get(2)?;
+        let paid: i64 = r.get(3)?;
+        let due: i64 = r.get(4)?;
+        total_due_sum += due;
+        count += 1;
+
+        let short_name: String = name.chars().take(28).collect();
+        write_text(&cur_layer, &font_reg, 8.0, 14.0, y, &short_name);
+        write_text(&cur_layer, &font_reg, 8.0, 68.0, y, &phone);
+        write_text(&cur_layer, &font_reg, 8.0, 100.0, y, &format_inr_plain(purch));
+        write_text(&cur_layer, &font_reg, 8.0, 134.0, y, &format_inr_plain(paid));
+        write_text(&cur_layer, &font_bold, 8.0, 168.0, y, &format_inr_plain(due));
+        y -= 5.5;
+    }
+
+    if y < 24.0 {
+        let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Summary");
+        cur_layer = doc.get_page(new_p).get_layer(new_l);
+        y = 275.0;
+    }
+    draw_line(&cur_layer, 12.0, y, 198.0, y);
+    y -= 6.0;
+    write_text(
+        &cur_layer,
+        &font_bold,
+        9.0,
+        14.0,
+        y,
+        &format!("Total Profiles: {}  |  Net Due: {}", count, format_inr_plain(total_due_sum)),
+    );
+
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    Ok(to_export_result(
+        "aquasync_customers.pdf".into(),
+        "application/pdf",
+        bytes,
+    ))
+}
+
 pub fn export_transactions_xlsx(
     conn: &Connection,
     filter: &TransactionFilter,
@@ -258,8 +363,7 @@ pub fn export_transactions_pdf(
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          {where_sql}
-         ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC
-         LIMIT 5000"
+         ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
@@ -678,4 +782,105 @@ fn draw_line(layer: &PdfLayerReference, x1: f32, y1: f32, x2: f32, y2: f32) {
     };
     layer.set_outline_color(Color::Rgb(Rgb::new(0.2, 0.2, 0.2, None)));
     layer.add_line(line);
+}
+
+pub fn export_full_json(conn: &Connection) -> AppResult<ExportResult> {
+    let biz = get_business_profile(conn)?;
+
+    let mut cust_stmt = conn.prepare(
+        "SELECT id, name, phone, business_name, gst_number, address,
+                total_purchase_paise, total_paid_paise, current_due_paise, created_at
+         FROM customers ORDER BY name_lower ASC",
+    )?;
+    let customers = cust_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "phone": r.get::<_, String>(2)?,
+                "businessName": r.get::<_, String>(3)?,
+                "gstNumber": r.get::<_, String>(4)?,
+                "address": r.get::<_, String>(5)?,
+                "totalPurchasePaise": r.get::<_, i64>(6)?,
+                "totalPaidPaise": r.get::<_, i64>(7)?,
+                "currentDuePaise": r.get::<_, i64>(8)?,
+                "createdAt": r.get::<_, String>(9)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut inv_stmt = conn.prepare(
+        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at
+         FROM inventory_items WHERE is_archived = 0",
+    )?;
+    let inventory = inv_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "sku": r.get::<_, String>(2)?,
+                "category": r.get::<_, String>(3)?,
+                "unit": r.get::<_, String>(4)?,
+                "currentStockMilli": r.get::<_, i64>(5)?,
+                "minimumStockMilli": r.get::<_, i64>(6)?,
+                "version": r.get::<_, i64>(7)?,
+                "updatedAt": r.get::<_, String>(8)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut lab_stmt = conn.prepare(
+        "SELECT id, name, role, salary_paise, phone, is_active, created_at FROM labour_staff",
+    )?;
+    let labour_staff = lab_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "role": r.get::<_, String>(2)?,
+                "salaryPaise": r.get::<_, i64>(3)?,
+                "phone": r.get::<_, String>(4)?,
+                "isActive": r.get::<_, i64>(5)? != 0,
+                "createdAt": r.get::<_, String>(6)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut veh_stmt = conn.prepare(
+        "SELECT id, owner_name, vehicle_number, created_at FROM vehicles",
+    )?;
+    let vehicles = veh_stmt
+        .query_map([], |r| {
+            Ok(serde_json::json!({
+                "id": r.get::<_, String>(0)?,
+                "ownerName": r.get::<_, String>(1)?,
+                "vehicleNumber": r.get::<_, String>(2)?,
+                "createdAt": r.get::<_, String>(3)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let tx_count: i64 = conn.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
+
+    let snapshot = serde_json::json!({
+        "exportedAt": Utc::now().to_rfc3339(),
+        "businessProfile": biz,
+        "customersCount": customers.len(),
+        "customers": customers,
+        "inventory": inventory,
+        "labourStaff": labour_staff,
+        "vehicles": vehicles,
+        "transactionsCount": tx_count,
+    });
+    let bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| AppError::Internal(format!("JSON export failed: {e}")))?;
+
+    Ok(to_export_result(
+        format!(
+            "aquasync_export_{}.json",
+            Utc::now().format("%Y%m%d_%H%M%S")
+        ),
+        "application/json",
+        bytes,
+    ))
 }

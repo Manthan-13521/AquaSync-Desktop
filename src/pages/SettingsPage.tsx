@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle } from "lucide-react";
+import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle, FileJson } from "lucide-react";
 import toast from "react-hot-toast";
 import { useAuth } from "../lib/auth";
-import { ipc, parseIpcError } from "../lib/ipc";
+import { downloadExportResult, ipc, parseIpcError } from "../lib/ipc";
 
 export function SettingsPage() {
   const { profile, theme, applyTheme, refreshProfile, refreshStatus } = useAuth();
@@ -118,6 +118,16 @@ export function SettingsPage() {
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
+
+  const handleExportJson = async () => {
+    try {
+      const res = await ipc.exportFullJson();
+      downloadExportResult(res);
+      toast.success(`Exported ${res.filename}`);
+    } catch (e) {
+      toast.error(parseIpcError(e));
+    }
+  };
 
   const diag = diagQuery.data;
 
@@ -266,13 +276,22 @@ export function SettingsPage() {
             <h2 className="font-semibold text-base flex items-center gap-2">
               <HardDrive className="w-4 h-4 text-brand" /> Data Backups & Restore
             </h2>
-            <button
-              onClick={() => createBackupMut.mutate()}
-              disabled={createBackupMut.isPending}
-              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-500"
-            >
-              {createBackupMut.isPending ? "Backing up..." : "+ Backup Now"}
-            </button>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportJson()}
+                className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-surface-hover border border-border text-xs font-medium hover:opacity-80"
+              >
+                <FileJson className="w-3.5 h-3.5 text-brand" /> Export JSON
+              </button>
+              <button
+                onClick={() => createBackupMut.mutate()}
+                disabled={createBackupMut.isPending}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-500"
+              >
+                {createBackupMut.isPending ? "Backing up..." : "+ Backup Now"}
+              </button>
+            </div>
           </div>
           <div className="space-y-2 max-h-56 overflow-y-auto custom-scrollbar">
             {(backupsQuery.data ?? []).length === 0 ? (

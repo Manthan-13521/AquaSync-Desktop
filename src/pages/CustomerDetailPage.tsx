@@ -10,6 +10,8 @@ import {
   Plus,
   Trash2,
   Eye,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
@@ -416,6 +418,31 @@ export function CustomerDetailPage() {
             </tbody>
           </table>
         </div>
+        {txQuery.data && txQuery.data.totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
+            <span>
+              Page {txQuery.data.page} of {txQuery.data.totalPages} ({txQuery.data.total} entries)
+            </span>
+            <div className="flex gap-1.5">
+              <button
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+                aria-label="Previous ledger page"
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                disabled={page >= txQuery.data.totalPages}
+                onClick={() => setPage((p) => p + 1)}
+                aria-label="Next ledger page"
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Edit Customer Modal */}

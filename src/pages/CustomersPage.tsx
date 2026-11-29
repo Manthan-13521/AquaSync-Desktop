@@ -1,7 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Search, Plus, FileSpreadsheet, ChevronLeft, ChevronRight, Users, ExternalLink } from "lucide-react";
+import { Search, Plus, FileSpreadsheet, FileText, ChevronLeft, ChevronRight, Users, ExternalLink } from "lucide-react";
 import toast from "react-hot-toast";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
 import { Modal } from "../components/Modal";
@@ -10,11 +10,18 @@ import { downloadExportResult, formatRupees, ipc, parseIpcError } from "../lib/i
 export function CustomersPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [hasDueOnly, setHasDueOnly] = useState(false);
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [page, setPage] = useState(1);
   const [showAdd, setShowAdd] = useState(false);
+  const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
 
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -23,7 +30,7 @@ export function CustomersPage() {
   const [address, setAddress] = useState("");
 
   const filter = {
-    search: search.trim() || undefined,
+    search: debouncedSearch.trim() || undefined,
     hasDue: hasDueOnly,
     startDate: startDate || undefined,
     endDate: endDate || undefined,
@@ -58,13 +65,20 @@ export function CustomersPage() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
-  const handleExportExcel = async () => {
+  const handleExport = async (kind: "xlsx" | "pdf") => {
+    if (exporting) return;
+    setExporting(kind);
     try {
-      const res = await ipc.exportCustomersXlsx(filter);
+      const res =
+        kind === "xlsx"
+          ? await ipc.exportCustomersXlsx(filter)
+          : await ipc.exportCustomersPdf(filter);
       downloadExportResult(res);
       toast.success(`Exported ${res.filename}`);
     } catch (e) {
       toast.error(parseIpcError(e));
+    } finally {
+      setExporting(null);
     }
   };
 
@@ -84,10 +98,18 @@ export function CustomersPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
-            onClick={handleExportExcel}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm"
+            disabled={exporting !== null}
+            onClick={() => void handleExport("xlsx")}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm disabled:opacity-50"
           >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Export Excel
+            <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> {exporting === "xlsx" ? "Exporting..." : "Export Excel"}
+          </button>
+          <button
+            disabled={exporting !== null}
+            onClick={() => void handleExport("pdf")}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border hover:bg-surface-hover text-sm disabled:opacity-50"
+          >
+            <FileText className="w-4 h-4 text-rose-400" /> {exporting === "pdf" ? "Exporting..." : "Export PDF"}
           </button>
           <button
             onClick={() => setShowAdd(true)}
@@ -129,7 +151,15 @@ export function CustomersPage() {
           <DateRangePickerPopover
             startDate={startDate}
             endDate={endDate}
-            onChange={(s, e) => { setStartDate(s); setEndDate(e); setPage(1); }}
+            onChange={(s, e) => {
+              if (s && e && s > e) {
+                toast.error("Start date cannot be after end date");
+                return;
+              }
+              setStartDate(s);
+              setEndDate(e);
+              setPage(1);
+            }}
           />
         </div>
       </div>

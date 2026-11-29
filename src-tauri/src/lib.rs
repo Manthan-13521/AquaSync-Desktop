@@ -798,6 +798,33 @@ fn cmd_export_customers_xlsx(
 }
 
 #[tauri::command]
+fn cmd_export_customers_pdf(
+    token: String,
+    filter: CustomerListFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::export_customers_pdf(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_full_json(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::export_full_json(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
 fn cmd_export_transactions_xlsx(
     token: String,
     filter: TransactionFilter,
@@ -910,8 +937,10 @@ pub fn run() {
             cmd_generate_invoice_pdf,
             cmd_list_invoices,
             cmd_export_customers_xlsx,
+            cmd_export_customers_pdf,
             cmd_export_transactions_xlsx,
             cmd_export_transactions_pdf,
+            cmd_export_full_json,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AquaSync Business Desktop");

@@ -628,10 +628,13 @@ export const ipc = {
   listInvoices: (limit?: number) => authedInvoke<InvoiceRecord[]>("cmd_list_invoices", { limit }),
   exportCustomersXlsx: (filter: CustomerListFilter) =>
     authedInvoke<ExportResult>("cmd_export_customers_xlsx", { filter }),
+  exportCustomersPdf: (filter: CustomerListFilter) =>
+    authedInvoke<ExportResult>("cmd_export_customers_pdf", { filter }),
   exportTransactionsXlsx: (filter: TransactionFilter) =>
     authedInvoke<ExportResult>("cmd_export_transactions_xlsx", { filter }),
   exportTransactionsPdf: (filter: TransactionFilter) =>
     authedInvoke<ExportResult>("cmd_export_transactions_pdf", { filter }),
+  exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),
 } as const;
 
 // ─── Precision Formatting & Parsing Helpers ────────────────────────────────

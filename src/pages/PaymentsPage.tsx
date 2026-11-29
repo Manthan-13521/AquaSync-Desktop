@@ -1,9 +1,19 @@
 import { useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { CreditCard, Plus, ArrowDownLeft, ArrowUpRight, Paperclip, Eye } from "lucide-react";
+import {
+  CreditCard,
+  Plus,
+  ArrowDownLeft,
+  ArrowUpRight,
+  Paperclip,
+  Eye,
+  ChevronLeft,
+  ChevronRight,
+} from "lucide-react";
 import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
+import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { Modal } from "../components/Modal";
 import {
   fileToBase64,
@@ -17,6 +27,7 @@ import {
 
 export function PaymentsPage() {
   const qc = useQueryClient();
+  const [filterCustomerId, setFilterCustomerId] = useState("");
   const [page, setPage] = useState(1);
   const [showModal, setShowModal] = useState(false);
   const [viewAttId, setViewAttId] = useState<string | null>(null);
@@ -31,13 +42,8 @@ export function PaymentsPage() {
   const [attId, setAttId] = useState<string | undefined>();
 
   const payQuery = useQuery({
-    queryKey: ["payments-list", page],
-    queryFn: () => ipc.listPayments(undefined, page, 25),
-  });
-
-  const custSelectorQuery = useQuery({
-    queryKey: ["customers-selector"],
-    queryFn: () => ipc.listCustomers({ selector: true, page: 1, limit: 1000 }),
+    queryKey: ["payments-list", filterCustomerId, page],
+    queryFn: () => ipc.listPayments(filterCustomerId || undefined, page, 25),
   });
 
   const createMut = useMutation({
@@ -55,6 +61,7 @@ export function PaymentsPage() {
     onSuccess: () => {
       toast.success("Payment recorded");
       setShowModal(false);
+      setCustomerId("");
       setAmount("");
       setNotes("");
       setAttId(undefined);
@@ -99,12 +106,24 @@ export function PaymentsPage() {
           </h1>
           <p className="text-sm text-muted">Canonical cash & UPI receipts, disbursements & inline sale settlements</p>
         </div>
-        <button
-          onClick={() => setShowModal(true)}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500"
-        >
-          <Plus className="w-4 h-4" /> Record Payment
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="w-56">
+            <CustomerSearchSelect
+              value={filterCustomerId}
+              onSelect={(c) => {
+                setFilterCustomerId(c?.id || "");
+                setPage(1);
+              }}
+              placeholder="Filter by customer..."
+            />
+          </div>
+          <button
+            onClick={() => setShowModal(true)}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500"
+          >
+            <Plus className="w-4 h-4" /> Record Payment
+          </button>
+        </div>
       </div>
 
       {/* Summary Cards */}
@@ -116,7 +135,9 @@ export function PaymentsPage() {
               {formatRupees(summary?.totalReceiptsPaise ?? 0)}
             </div>
           </div>
-          <div className="p-2.5 rounded-xl bg-emerald-500/10 text-emerald-400"><ArrowDownLeft className="w-5 h-5" /></div>
+          <div className="p-2.5 rounded-xl bg-emerald-500/10 text-emerald-400">
+            <ArrowDownLeft className="w-5 h-5" />
+          </div>
         </div>
         <div className="p-5 rounded-2xl bg-surface border border-border flex items-center justify-between">
           <div>
@@ -125,11 +146,17 @@ export function PaymentsPage() {
               {formatRupees(summary?.totalDisbursementsPaise ?? 0)}
             </div>
           </div>
-          <div className="p-2.5 rounded-xl bg-rose-500/10 text-rose-400"><ArrowUpRight className="w-5 h-5" /></div>
+          <div className="p-2.5 rounded-xl bg-rose-500/10 text-rose-400">
+            <ArrowUpRight className="w-5 h-5" />
+          </div>
         </div>
         <div className="p-5 rounded-2xl bg-surface border border-border">
           <div className="text-xs text-muted">Net Cashflow</div>
-          <div className={`text-2xl font-bold font-mono mt-1 ${(summary?.netCashflowPaise ?? 0) >= 0 ? "text-brand" : "text-rose-400"}`}>
+          <div
+            className={`text-2xl font-bold font-mono mt-1 ${
+              (summary?.netCashflowPaise ?? 0) >= 0 ? "text-brand" : "text-rose-400"
+            }`}
+          >
             {formatRupees(summary?.netCashflowPaise ?? 0)}
           </div>
         </div>
@@ -152,9 +179,13 @@ export function PaymentsPage() {
             </thead>
             <tbody className="divide-y divide-border">
               {payQuery.isLoading ? (
-                <tr><td colSpan={7} className="p-8 text-center text-muted">Loading cashflow...</td></tr>
+                <tr>
+                  <td colSpan={7} className="p-8 text-center text-muted">Loading cashflow...</td>
+                </tr>
               ) : !payQuery.data || payQuery.data.data.length === 0 ? (
-                <tr><td colSpan={7} className="p-8 text-center text-muted">No payment entries yet.</td></tr>
+                <tr>
+                  <td colSpan={7} className="p-8 text-center text-muted">No payment entries yet.</td>
+                </tr>
               ) : (
                 payQuery.data.data.map((tx) => {
                   const isReceipt =
@@ -165,28 +196,53 @@ export function PaymentsPage() {
                     <tr key={tx.id} className="hover:bg-surface-hover/50">
                       <td className="px-4 py-3 font-mono text-xs">{tx.txDate}</td>
                       <td className="px-4 py-3 font-medium">
-                        <Link to={`/customers/${tx.customerId}`} className="hover:text-brand">{tx.customerName}</Link>
+                        <Link to={`/customers/${tx.customerId}`} className="hover:text-brand">
+                          {tx.customerName}
+                        </Link>
                       </td>
                       <td className="px-4 py-3">
-                        <span className={`px-2 py-0.5 rounded text-xs font-medium ${isReceipt ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"}`}>
-                          {tx.category === "SALE" ? "Inline Sale Payment" : isReceipt ? "Received" : "Disbursed"}
+                        <span
+                          className={`px-2 py-0.5 rounded text-xs font-medium ${
+                            isReceipt ? "bg-emerald-500/15 text-emerald-400" : "bg-rose-500/15 text-rose-400"
+                          }`}
+                        >
+                          {tx.category === "SALE"
+                            ? isReceipt
+                              ? "Inline Sale Receipt"
+                              : "Inline Sale Disbursement"
+                            : isReceipt
+                              ? "Received"
+                              : "Disbursed"}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-xs uppercase text-muted">{tx.paymentMethod || "SALE"}</td>
                       <td className="px-4 py-3 text-xs text-muted">{tx.notes || "—"}</td>
-                      <td className={`px-4 py-3 text-right font-mono font-semibold ${isReceipt ? "text-emerald-400" : "text-rose-400"}`}>
-                        {isReceipt ? "+" : "-"}{formatRupees(cashAmt)}
+                      <td
+                        className={`px-4 py-3 text-right font-mono font-semibold ${
+                          isReceipt ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {isReceipt ? "+" : "-"}
+                        {formatRupees(cashAmt)}
                       </td>
                       <td className="px-4 py-3 text-center">
                         {tx.receiptAttachmentId ? (
-                          <button onClick={() => setViewAttId(tx.receiptAttachmentId!)} className="inline-flex items-center gap-1 text-xs text-brand hover:underline">
+                          <button
+                            onClick={() => setViewAttId(tx.receiptAttachmentId!)}
+                            className="inline-flex items-center gap-1 text-xs text-brand hover:underline"
+                          >
                             <Eye className="w-3.5 h-3.5" /> View
                           </button>
                         ) : (
                           <label className="inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-hover text-xs cursor-pointer">
                             <Paperclip className="w-3 h-3" />
                             {uploadingTxId === tx.id ? "..." : "Attach"}
-                            <input type="file" accept="image/*,application/pdf" className="hidden" onChange={(e) => void handleReceiptUpload(e, tx.id)} />
+                            <input
+                              type="file"
+                              accept="image/*,application/pdf"
+                              className="hidden"
+                              onChange={(e) => void handleReceiptUpload(e, tx.id)}
+                            />
                           </label>
                         )}
                       </td>
@@ -198,11 +254,25 @@ export function PaymentsPage() {
           </table>
         </div>
         {payQuery.data && payQuery.data.totalPages > 1 && (
-          <div className="px-4 py-3 border-t border-border flex justify-between text-xs text-muted">
-            <span>Page {payQuery.data.page} of {payQuery.data.totalPages}</span>
-            <div className="flex gap-2">
-              <button disabled={page <= 1} onClick={() => setPage((p) => p - 1)} className="px-2.5 py-1 rounded border border-border disabled:opacity-40">Prev</button>
-              <button disabled={page >= payQuery.data.totalPages} onClick={() => setPage((p) => p + 1)} className="px-2.5 py-1 rounded border border-border disabled:opacity-40">Next</button>
+          <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
+            <span>
+              Page {payQuery.data.page} of {payQuery.data.totalPages} ({payQuery.data.total} entries)
+            </span>
+            <div className="flex gap-1.5">
+              <button
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                disabled={page >= payQuery.data.totalPages}
+                onClick={() => setPage((p) => p + 1)}
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
             </div>
           </div>
         )}
@@ -212,24 +282,33 @@ export function PaymentsPage() {
         <form onSubmit={(e: FormEvent) => { e.preventDefault(); createMut.mutate(); }} className="space-y-3.5">
           <div>
             <label className="block text-xs text-muted mb-1">Customer *</label>
-            <select required value={customerId} onChange={(e) => setCustomerId(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
-              <option value="">Select customer...</option>
-              {(custSelectorQuery.data?.data ?? []).map((c) => (
-                <option key={c.id} value={c.id}>{c.name}</option>
-              ))}
-            </select>
+            <CustomerSearchSelect
+              value={customerId}
+              required
+              allowClear={false}
+              onSelect={(c) => setCustomerId(c?.id || "")}
+              placeholder="Choose customer..."
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Direction</label>
-              <select value={payType} onChange={(e) => setPayType(e.target.value as "received" | "paid")} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
+              <select
+                value={payType}
+                onChange={(e) => setPayType(e.target.value as "received" | "paid")}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
                 <option value="received">Payment Received</option>
                 <option value="paid">Payment Given</option>
               </select>
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">Method</label>
-              <select value={method} onChange={(e) => setMethod(e.target.value as "cash" | "upi")} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
+              <select
+                value={method}
+                onChange={(e) => setMethod(e.target.value as "cash" | "upi")}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
                 <option value="cash">Cash</option>
                 <option value="upi">UPI</option>
               </select>
@@ -238,25 +317,53 @@ export function PaymentsPage() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Amount (₹) *</label>
-              <input required type="number" step="0.01" min="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">Date (IST)</label>
-              <input type="date" value={date} onChange={(e) => setDate(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+              <input
+                type="date"
+                value={date}
+                onChange={(e) => setDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
             </div>
           </div>
           <div>
             <label className="block text-xs text-muted mb-1">Notes</label>
-            <input value={notes} onChange={(e) => setNotes(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            <input
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           <label className="flex items-center gap-2 text-xs cursor-pointer bg-background/60 p-3 rounded-xl border border-border">
             <Paperclip className="w-4 h-4 text-brand" />
             <span>{attId ? "Receipt attached ✓" : "Attach Receipt (optional)"}</span>
-            <input type="file" accept="image/*,application/pdf" className="hidden" onChange={(e) => void handleReceiptUpload(e, "modal")} />
+            <input
+              type="file"
+              accept="image/*,application/pdf"
+              className="hidden"
+              onChange={(e) => void handleReceiptUpload(e, "modal")}
+            />
           </label>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowModal(false)} className="px-4 py-2 rounded-xl bg-surface-hover text-sm">Cancel</button>
-            <button type="submit" disabled={createMut.isPending} className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium">
+            <button type="button" onClick={() => setShowModal(false)} className="px-4 py-2 rounded-xl bg-surface-hover text-sm">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={createMut.isPending}
+              className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium"
+            >
               {createMut.isPending ? "Saving..." : "Record Payment"}
             </button>
           </div>

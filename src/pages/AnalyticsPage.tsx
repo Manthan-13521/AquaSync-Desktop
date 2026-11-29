@@ -206,6 +206,17 @@ export function AnalyticsPage() {
                   </div>
                 ))}
               </div>
+              {data.leastPerformingProducts.length > 0 && (
+                <div className="pt-3 border-t border-border space-y-1">
+                  <div className="text-[11px] font-semibold text-muted uppercase">Least Performing Products</div>
+                  {data.leastPerformingProducts.map((p) => (
+                    <div key={p.name} className="flex justify-between text-xs text-muted">
+                      <span className="truncate">{p.name} ({formatMilli(p.totalSoldMilli)})</span>
+                      <span className="font-mono">{formatRupees(p.totalRevenuePaise)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </>
           )}
         </div>

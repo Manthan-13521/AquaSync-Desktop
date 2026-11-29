@@ -98,3 +98,24 @@ body {
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: var(--muted);
 }
+
+@media print {
+  aside,
+  header,
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  main {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  #a4-invoice {
+    box-shadow: none !important;
+    margin: 0 !important;
+    width: 210mm !important;
+  }
+}

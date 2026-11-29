@@ -1,6 +1,18 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { HardHat, Plus, Search, Truck, Trash2, ChevronDown, ChevronRight, CheckCircle2 } from "lucide-react";
+import {
+  HardHat,
+  Plus,
+  Search,
+  Truck,
+  Trash2,
+  ChevronDown,
+  ChevronRight,
+  ChevronLeft,
+  CheckCircle2,
+  Edit3,
+  Archive,
+} from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
 import {
@@ -13,16 +25,22 @@ import {
   type LabourStaffView,
 } from "../lib/ipc";
 
+const ROLE_PRESETS = ["Staff", "Operator", "Cleaner", "Driver", "Guard", "Other"];
+
 function LabourRow({
   staff,
   selected,
   onToggleSelect,
+  onEdit,
+  onArchive,
   attDate,
   month,
 }: {
   staff: LabourStaffView;
   selected: boolean;
   onToggleSelect: () => void;
+  onEdit: (s: LabourStaffView) => void;
+  onArchive: (s: LabourStaffView) => void;
   attDate: string;
   month: string;
 }) {
@@ -64,7 +82,8 @@ function LabourRow({
   });
 
   const advMut = useMutation({
-    mutationFn: () => ipc.updateAdvance({ labourId: staff.id, month, amountPaise: rupeesToPaise(advAmount) }),
+    mutationFn: () =>
+      ipc.updateAdvance({ labourId: staff.id, month, amountPaise: rupeesToPaise(advAmount) }),
     onSuccess: () => {
       toast.success("Advance updated");
       setShowAdvModal(false);
@@ -76,28 +95,39 @@ function LabourRow({
   return (
     <div className="border-b border-border last:border-b-0">
       <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 hover:bg-surface-hover/40">
-        <div className="flex items-center gap-3 min-w-[200px]">
+        <div className="flex items-center gap-3 min-w-[220px]">
           <input type="checkbox" checked={selected} onChange={onToggleSelect} className="rounded" />
           <button onClick={() => setExpanded((e) => !e)} className="text-muted hover:text-foreground">
             {expanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
           </button>
           <div>
-            <div className="font-semibold text-sm">{staff.name}</div>
+            <div className="font-semibold text-sm flex items-center gap-2">
+              {staff.name}
+              <span className="text-[10px] px-1.5 py-0.5 rounded bg-surface-hover text-muted uppercase">
+                {staff.statusLabel}
+              </span>
+            </div>
             <div className="text-xs text-muted">
               {staff.role} • {formatRupees(staff.salaryPaise)}/day {staff.phone ? `• ${staff.phone}` : ""}
             </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           {(["present", "half_day", "absent"] as const).map((st) => {
             const active = staff.todayStatus === st;
             const colors =
               st === "present"
-                ? active ? "bg-emerald-600 text-white" : "bg-surface-hover text-muted"
+                ? active
+                  ? "bg-emerald-600 text-white"
+                  : "bg-surface-hover text-muted"
                 : st === "half_day"
-                  ? active ? "bg-amber-600 text-white" : "bg-surface-hover text-muted"
-                  : active ? "bg-rose-600 text-white" : "bg-surface-hover text-muted";
+                  ? active
+                    ? "bg-amber-600 text-white"
+                    : "bg-surface-hover text-muted"
+                  : active
+                    ? "bg-rose-600 text-white"
+                    : "bg-surface-hover text-muted";
             return (
               <button
                 key={st}
@@ -110,7 +140,7 @@ function LabourRow({
           })}
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono">
+        <div className="flex items-center gap-3 text-xs font-mono">
           <div>
             <span className="text-muted">Paid: </span>
             <span className="text-emerald-400">{formatRupees(staff.totalPaidPaise)}</span>
@@ -121,6 +151,20 @@ function LabourRow({
               {formatRupees(staff.duePaise)}
             </span>
           </div>
+          <button
+            onClick={() => onEdit(staff)}
+            title="Edit staff"
+            className="p-1.5 rounded-lg text-muted hover:text-brand hover:bg-surface-hover"
+          >
+            <Edit3 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={() => onArchive(staff)}
+            title="Archive staff"
+            className="p-1.5 rounded-lg text-muted hover:text-rose-400 hover:bg-rose-500/10"
+          >
+            <Archive className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
 
@@ -128,7 +172,10 @@ function LabourRow({
         <div className="px-6 py-4 bg-background/50 border-t border-border space-y-4">
           <div className="flex flex-wrap items-center gap-3">
             <form
-              onSubmit={(e) => { e.preventDefault(); payMut.mutate(); }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                payMut.mutate();
+              }}
               className="flex items-center gap-2"
             >
               <input
@@ -141,7 +188,11 @@ function LabourRow({
                 onChange={(e) => setPayAmount(e.target.value)}
                 className="w-32 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
               />
-              <button type="submit" disabled={payMut.isPending} className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium">
+              <button
+                type="submit"
+                disabled={payMut.isPending}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium"
+              >
                 Pay Wage
               </button>
             </form>
@@ -152,24 +203,39 @@ function LabourRow({
               Month Advance: {formatRupees(staff.monthAdvancePaise)} (Edit)
             </button>
             <div className="text-xs text-muted">
-              Lifetime Earned: <span className="font-mono text-foreground">{formatRupees(staff.lifetimeEarnedPaise)}</span>
+              Month Present: {staff.monthPresentDays}d ({staff.monthHalfDays}h) • Lifetime Earned:{" "}
+              <span className="font-mono text-foreground">{formatRupees(staff.lifetimeEarnedPaise)}</span>
             </div>
           </div>
 
-          {/* 3-Month Summary */}
           <div>
-            <div className="text-xs font-semibold text-muted mb-2">Last 3 Months Summary (Full History Preserved)</div>
+            <div className="text-xs font-semibold text-muted mb-2">
+              Last 3 Months Summary (Full History Preserved)
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               {(summaryQuery.data?.months ?? []).map((m) => (
-                <div key={`${m.month}-${m.year}`} className="p-3 rounded-xl bg-surface border border-border text-xs space-y-1">
+                <div
+                  key={`${m.month}-${m.year}`}
+                  className="p-3 rounded-xl bg-surface border border-border text-xs space-y-1"
+                >
                   <div className="font-semibold flex justify-between">
-                    <span>{m.month} {m.year}</span>
+                    <span>
+                      {m.month} {m.year}
+                    </span>
                     <span className="text-brand">{m.status}</span>
                   </div>
-                  <div className="text-muted">Present: {m.presentDays} • Half: {m.halfDays}</div>
-                  <div>Earned: <span className="font-mono">{formatRupees(m.earnedPaise)}</span></div>
-                  <div>Paid: <span className="font-mono text-emerald-400">{formatRupees(m.paidPaise)}</span></div>
-                  <div>Advance: <span className="font-mono">{formatRupees(m.advanceAmountPaise)}</span></div>
+                  <div className="text-muted">
+                    Present: {m.presentDays} • Half: {m.halfDays}
+                  </div>
+                  <div>
+                    Earned: <span className="font-mono">{formatRupees(m.earnedPaise)}</span>
+                  </div>
+                  <div>
+                    Paid: <span className="font-mono text-emerald-400">{formatRupees(m.paidPaise)}</span>
+                  </div>
+                  <div>
+                    Advance: <span className="font-mono">{formatRupees(m.advanceAmountPaise)}</span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -178,14 +244,40 @@ function LabourRow({
       )}
 
       <Modal open={showAdvModal} onClose={() => setShowAdvModal(false)} title={`Monthly Advance — ${staff.name}`}>
-        <form onSubmit={(e: FormEvent) => { e.preventDefault(); advMut.mutate(); }} className="space-y-3">
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            advMut.mutate();
+          }}
+          className="space-y-3"
+        >
           <div>
             <label className="block text-xs text-muted mb-1">Month ({month}) Advance (₹)</label>
-            <input type="number" step="0.01" min="0" required value={advAmount} onChange={(e) => setAdvAmount(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            <input
+              type="number"
+              step="0.01"
+              min="0"
+              required
+              value={advAmount}
+              onChange={(e) => setAdvAmount(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowAdvModal(false)} className="px-4 py-2 rounded-xl bg-surface-hover text-sm">Cancel</button>
-            <button type="submit" disabled={advMut.isPending} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium">Update</button>
+            <button
+              type="button"
+              onClick={() => setShowAdvModal(false)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={advMut.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              Update
+            </button>
           </div>
         </form>
       </Modal>
@@ -196,6 +288,7 @@ function LabourRow({
 export function LabourPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
   const [attDate, setAttDate] = useState(todayIST());
   const [month, setMonth] = useState(currentMonthIST());
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -203,16 +296,24 @@ export function LabourPage() {
   const [showVehicles, setShowVehicles] = useState(false);
 
   const [newName, setNewName] = useState("");
-  const [newRole, setNewRole] = useState("Operator");
+  const [newRole, setNewRole] = useState("Staff");
+  const [customRole, setCustomRole] = useState("");
   const [newSalary, setNewSalary] = useState("500");
   const [newPhone, setNewPhone] = useState("");
+
+  const [editingStaff, setEditingStaff] = useState<LabourStaffView | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editRole, setEditRole] = useState("");
+  const [editSalary, setEditSalary] = useState("");
+  const [editPhone, setEditPhone] = useState("");
 
   const [vehOwner, setVehOwner] = useState("");
   const [vehPlate, setVehPlate] = useState("");
 
   const labourQuery = useQuery({
-    queryKey: ["labour-list", search, attDate, month],
-    queryFn: () => ipc.getLabourList({ search: search || undefined, date: attDate, month, page: 1, limit: 100 }),
+    queryKey: ["labour-list", search, attDate, month, page],
+    queryFn: () =>
+      ipc.getLabourList({ search: search || undefined, date: attDate, month, page, limit: 50 }),
   });
 
   const vehiclesQuery = useQuery({
@@ -222,13 +323,49 @@ export function LabourPage() {
   });
 
   const hireMut = useMutation({
-    mutationFn: () =>
-      ipc.createLabourStaff({ name: newName, role: newRole, salaryPaise: rupeesToPaise(newSalary), phone: newPhone }),
+    mutationFn: () => {
+      const role = newRole === "Other" ? customRole.trim() : newRole;
+      return ipc.createLabourStaff({
+        name: newName,
+        role,
+        salaryPaise: rupeesToPaise(newSalary),
+        phone: newPhone,
+      });
+    },
     onSuccess: () => {
       toast.success("Staff member hired");
       setShowHire(false);
       setNewName("");
       setNewPhone("");
+      setCustomRole("");
+      void qc.invalidateQueries({ queryKey: ["labour-list"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const editMut = useMutation({
+    mutationFn: () => {
+      if (!editingStaff) throw new Error("No staff selected");
+      return ipc.updateLabourStaff({
+        id: editingStaff.id,
+        name: editName,
+        role: editRole,
+        salaryPaise: rupeesToPaise(editSalary),
+        phone: editPhone,
+      });
+    },
+    onSuccess: () => {
+      toast.success("Staff details updated");
+      setEditingStaff(null);
+      void qc.invalidateQueries({ queryKey: ["labour-list"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const archiveMut = useMutation({
+    mutationFn: (id: string) => ipc.archiveLabourStaff(id),
+    onSuccess: () => {
+      toast.success("Staff member archived");
       void qc.invalidateQueries({ queryKey: ["labour-list"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
@@ -307,35 +444,73 @@ export function LabourPage() {
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
           <div className="text-xs text-muted">Total Paid</div>
-          <div className="text-xl font-bold font-mono text-emerald-400 mt-1">{formatRupees(summary?.totalPaidPaise ?? 0)}</div>
+          <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
+            {formatRupees(summary?.totalPaidPaise ?? 0)}
+          </div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
           <div className="text-xs text-muted">Total Advance</div>
-          <div className="text-xl font-bold font-mono mt-1">{formatRupees(summary?.totalAdvancePaise ?? 0)}</div>
+          <div className="text-xl font-bold font-mono mt-1">
+            {formatRupees(summary?.totalAdvancePaise ?? 0)}
+          </div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
           <div className="text-xs text-muted">Total Due</div>
-          <div className="text-xl font-bold font-mono text-amber-400 mt-1">{formatRupees(summary?.totalDuePaise ?? 0)}</div>
+          <div className="text-xl font-bold font-mono text-amber-400 mt-1">
+            {formatRupees(summary?.totalDuePaise ?? 0)}
+          </div>
         </div>
       </div>
 
       {/* Vehicle Management Section */}
       {showVehicles && (
         <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
-          <h2 className="font-semibold text-sm flex items-center gap-2"><Truck className="w-4 h-4 text-brand" /> Vehicle Registry</h2>
-          <form onSubmit={(e: FormEvent) => { e.preventDefault(); addVehMut.mutate(); }} className="flex flex-wrap gap-2">
-            <input required placeholder="Owner Name" value={vehOwner} onChange={(e) => setVehOwner(e.target.value)} className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
-            <input required placeholder="Plate (e.g. KA01AB1234)" value={vehPlate} onChange={(e) => setVehPlate(e.target.value)} className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase" />
-            <button type="submit" disabled={addVehMut.isPending} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium">Add Vehicle</button>
+          <h2 className="font-semibold text-sm flex items-center gap-2">
+            <Truck className="w-4 h-4 text-brand" /> Vehicle Registry
+          </h2>
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              addVehMut.mutate();
+            }}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              required
+              placeholder="Owner Name"
+              value={vehOwner}
+              onChange={(e) => setVehOwner(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+            <input
+              required
+              placeholder="Plate (e.g. KA01AB1234)"
+              value={vehPlate}
+              onChange={(e) => setVehPlate(e.target.value)}
+              className="px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase"
+            />
+            <button
+              type="submit"
+              disabled={addVehMut.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              Add Vehicle
+            </button>
           </form>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {(vehiclesQuery.data ?? []).map((v) => (
-              <div key={v.id} className="p-3 rounded-xl bg-background/60 border border-border flex items-center justify-between">
+              <div
+                key={v.id}
+                className="p-3 rounded-xl bg-background/60 border border-border flex items-center justify-between"
+              >
                 <div>
                   <div className="font-mono font-bold text-sm">{v.vehicleNumber}</div>
                   <div className="text-xs text-muted">{v.ownerName}</div>
                 </div>
-                <button onClick={() => delVehMut.mutate(v.id)} className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg">
+                <button
+                  onClick={() => delVehMut.mutate(v.id)}
+                  className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg"
+                >
                   <Trash2 className="w-4 h-4" />
                 </button>
               </div>
@@ -349,7 +524,15 @@ export function LabourPage() {
         <div className="flex items-center gap-2">
           <div className="relative w-60">
             <Search className="w-4 h-4 text-muted absolute left-3 top-2.5" />
-            <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search staff..." className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-sm" />
+            <input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search staff..."
+              className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           {selectedIds.length > 0 && (
             <button
@@ -362,7 +545,15 @@ export function LabourPage() {
         </div>
         <div className="flex items-center gap-2 text-xs">
           <label className="text-muted">Attendance Date:</label>
-          <input type="date" value={attDate} onChange={(e) => { setAttDate(e.target.value); setMonth(e.target.value.slice(0, 7)); }} className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border" />
+          <input
+            type="date"
+            value={attDate}
+            onChange={(e) => {
+              setAttDate(e.target.value);
+              setMonth(e.target.value.slice(0, 7));
+            }}
+            className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border"
+          />
         </div>
       </div>
 
@@ -371,7 +562,9 @@ export function LabourPage() {
         {labourQuery.isLoading ? (
           <div className="p-8 text-center text-muted text-sm">Loading workforce...</div>
         ) : !labourQuery.data || labourQuery.data.staff.length === 0 ? (
-          <div className="p-8 text-center text-muted text-sm">No active staff found. Click Hire Staff to add workers.</div>
+          <div className="p-8 text-center text-muted text-sm">
+            No active staff found. Click Hire Staff to add workers.
+          </div>
         ) : (
           labourQuery.data.staff.map((st) => (
             <LabourRow
@@ -383,36 +576,201 @@ export function LabourPage() {
                   prev.includes(st.id) ? prev.filter((x) => x !== st.id) : [...prev, st.id],
                 )
               }
+              onEdit={(s) => {
+                setEditingStaff(s);
+                setEditName(s.name);
+                setEditRole(s.role);
+                setEditSalary((s.salaryPaise / 100).toString());
+                setEditPhone(s.phone);
+              }}
+              onArchive={(s) => {
+                if (window.confirm(`Archive staff member "${s.name}"? Their attendance & payroll history will be preserved.`)) {
+                  archiveMut.mutate(s.id);
+                }
+              }}
               attDate={attDate}
               month={month}
             />
           ))
         )}
+        {labourQuery.data && labourQuery.data.totalPages > 1 && (
+          <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
+            <span>
+              Page {labourQuery.data.page} of {labourQuery.data.totalPages} ({labourQuery.data.total} staff)
+            </span>
+            <div className="flex gap-1.5">
+              <button
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <button
+                disabled={page >= labourQuery.data.totalPages}
+                onClick={() => setPage((p) => p + 1)}
+                className="p-1.5 rounded-lg border border-border disabled:opacity-40"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
+      {/* Hire Staff Modal */}
       <Modal open={showHire} onClose={() => setShowHire(false)} title="Hire Staff Member">
-        <form onSubmit={(e: FormEvent) => { e.preventDefault(); hireMut.mutate(); }} className="space-y-3">
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            hireMut.mutate();
+          }}
+          className="space-y-3"
+        >
           <div>
             <label className="block text-xs text-muted mb-1">Full Name *</label>
-            <input required value={newName} onChange={(e) => setNewName(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            <input
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Role *</label>
-              <input required value={newRole} onChange={(e) => setNewRole(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+              <select
+                value={newRole}
+                onChange={(e) => setNewRole(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                {ROLE_PRESETS.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">Daily Wage (₹) *</label>
-              <input required type="number" step="0.01" min="1" value={newSalary} onChange={(e) => setNewSalary(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="1"
+                value={newSalary}
+                onChange={(e) => setNewSalary(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          </div>
+          {newRole === "Other" && (
+            <div>
+              <label className="block text-xs text-muted mb-1">Custom Role *</label>
+              <input
+                required
+                value={customRole}
+                onChange={(e) => setCustomRole(e.target.value)}
+                placeholder="Enter custom role"
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          )}
+          <div>
+            <label className="block text-xs text-muted mb-1">Phone</label>
+            <input
+              value={newPhone}
+              onChange={(e) => setNewPhone(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowHire(false)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={hireMut.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              Save
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Edit Staff Modal */}
+      <Modal
+        open={Boolean(editingStaff)}
+        onClose={() => setEditingStaff(null)}
+        title={`Edit Staff — ${editingStaff?.name || ""}`}
+      >
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            editMut.mutate();
+          }}
+          className="space-y-3"
+        >
+          <div>
+            <label className="block text-xs text-muted mb-1">Full Name *</label>
+            <input
+              required
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Role *</label>
+              <input
+                required
+                value={editRole}
+                onChange={(e) => setEditRole(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Daily Wage (₹) *</label>
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="1"
+                value={editSalary}
+                onChange={(e) => setEditSalary(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
             </div>
           </div>
           <div>
             <label className="block text-xs text-muted mb-1">Phone</label>
-            <input value={newPhone} onChange={(e) => setNewPhone(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
+            <input
+              value={editPhone}
+              onChange={(e) => setEditPhone(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setShowHire(false)} className="px-4 py-2 rounded-xl bg-surface-hover text-sm">Cancel</button>
-            <button type="submit" disabled={hireMut.isPending} className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium">Save</button>
+            <button
+              type="button"
+              onClick={() => setEditingStaff(null)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={editMut.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              Save Changes
+            </button>
           </div>
         </form>
       </Modal>
