@@ -12,6 +12,7 @@ import {
   ChevronLeft,
   ChevronRight,
   RotateCcw,
+  RefreshCw,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import {
@@ -55,6 +56,7 @@ export function ApprovalsPage() {
   const batchesQuery = useQuery({
     queryKey: ["proposal-batches", statusFilter, page],
     queryFn: () => ipc.listProposalBatches({ status: statusFilter || undefined, page, limit: 20 }),
+    refetchInterval: 3000,
   });
 
   const activeBatchId = selectedBatchId ?? batchesQuery.data?.data[0]?.id ?? null;
@@ -185,7 +187,7 @@ export function ApprovalsPage() {
   };
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto" data-sensitive-confirm="true">
+    <div className="space-y-6 max-w-7xl mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-foreground flex items-center gap-2">
@@ -196,6 +198,14 @@ export function ApprovalsPage() {
           </p>
         </div>
         <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => invalidateAll()}
+            title="Refresh pending proposals"
+            className="px-3 py-2 rounded-xl bg-surface border border-border text-muted hover:text-foreground text-sm flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-4 h-4" /> Refresh
+          </button>
           <button
             type="button"
             onClick={() => setTab("proposals")}
@@ -357,7 +367,7 @@ export function ApprovalsPage() {
 
                   {/* Explicit Owner Batch Buttons — Never Bound To Any Keyboard Shortcut */}
                   {!["APPLIED", "REJECTED", "EXPIRED"].includes(detail.status) && (
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap gap-2" data-sensitive-confirm="true">
                       <button
                         type="button"
                         disabled={approveAndApplyMut.isPending}
