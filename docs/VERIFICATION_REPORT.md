@@ -66,8 +66,9 @@ Compared `/Users/manthanjaiswal/AquaSync/app/business/[businessSlug]/admin/*` an
 
 - **Medium Scale inside Windows 11 ARM (`100k` records, `46.86 MB` DB):** Dashboard `28.23 ms` p50, Analytics `35.11 ms` p50, Customer Search `1.99 ms` p50, Transactions `0.30 ms` p50, Stock `2.93 ms` p50, Labour `1.61 ms` p50, Backup `1.83s`, Verified Restore `2.76s`, 68 endurance cycles / 5s.
 - **Extreme Scale inside Windows 11 ARM (`3.325M` primary records + 1M items, `1,795.68 MB` DB + `246.31 MB` WAL):**
-  - Backend: Seeding `322.01s` + `ANALYZE 46.62s`, Dashboard `634.73 ms` p50, Analytics 30d `1,829.80 ms` p50, Customer Search `5.22 ms` p50, Transactions `0.33 ms` p50, Inventory `46.41 ms` p50, Labour `38.00 ms` p50, Export 25k XLSX `0.30s` (`0.92 MB`), Full Backup (`432.19s`, prior run `valid=true`).
-  - **Live Windows Desktop WebView2 UI on 3.325M DB (`1.88 GB`):** Cold startup -> login ready `5,908 ms`, Login -> Dashboard `842 ms`, Customers (25k) `63 ms`, Customer Search `343 ms`, Sales (1M) `1,416 ms`, Stock (50k) `114 ms`, Labour (250k) `61 ms`, Analytics (30d) `4,614 ms`, RAM `111.52 MiB` main + `127.11 MiB` WebView2.
+  - **Extreme Scale inside Windows 11 ARM (`3.325M` primary records + 1M items, `1,795.68 MB` DB + `246.31 MB` WAL):**
+    - Backend (`HEAD` `1089f1b9...`): Seeding `329.73s` + `ANALYZE 50.67s`, Dashboard `654.54 ms` p50, Analytics 30d `1,956.85 ms` p50, Customer Search `5.28 ms` p50, Transactions `0.50 ms` p50, Inventory `46.57 ms` p50, Labour `38.51 ms` p50, Export 25k XLSX `0.34s` (`0.92 MB`), **Full Backup `280.95s` (`valid=true`)**, **Verified Restore `266.72s`** + post-restore reconciliation (`exit=0`).
+  - **Live Windows Desktop WebView2 UI on 3.325M DB (`1.88 GB`):** Cold startup -> login ready `5,908 ms` (target `<3s` unmet at 3.325M scale; `1,725 ms` on clean first run), Login -> Dashboard `842 ms` (target `<500 ms` unmet at 3.325M), Customers (25k) `63 ms`, Customer Search `343 ms` (live UI unmet vs `<150 ms`; backend `5.28 ms`), Sales (1M) `1,416 ms`, Stock (50k) `114 ms`, Labour (250k) `61 ms`, Analytics (30d) `4,614 ms`, RAM `111.52 MiB` main + `127.11 MiB` WebView2.
 
 ---
 
@@ -87,10 +88,10 @@ Compared `/Users/manthanjaiswal/AquaSync/app/business/[businessSlug]/admin/*` an
 ## 7. Final Production Installers (`/Users/manthanjaiswal/AquaSync-Windows-Test/`)
 
 1. **Windows ARM64 (`aarch64-pc-windows-msvc`):**
-   - Path: `/Users/manthanjaiswal/AquaSync-Windows-Test/AquaSync Business_1.0.0_arm64-setup.exe`
-   - Size: `5,702,077` bytes (`5.44 MiB`)
+   - Path: `/Users/manthanjaiswal/AquaSync-Desktop-V1-Release/AquaSync Business_1.0.0_arm64-setup.exe` (also staged in `/Users/manthanjaiswal/AquaSync-Windows-Test/`)
+   - Size: `5,731,638` bytes (`5.47 MiB`)
    - SHA-256: `1054c6d6600570013855026b94445f7461d9c3c0773df7bab17824ffc3423b1b`
 2. **Windows x64 (`x86_64-pc-windows-msvc`):**
-   - Path: `/Users/manthanjaiswal/AquaSync-Windows-Test/AquaSync Business_1.0.0_x64-setup.exe`
+   - Path: `/Users/manthanjaiswal/AquaSync-Desktop-V1-Release/AquaSync Business_1.0.0_x64-setup.exe` (also staged in `/Users/manthanjaiswal/AquaSync-Windows-Test/`)
    - Size: `6,431,600` bytes (`6.13 MiB`)
    - SHA-256: `df699fbbabf59500e5115729c4a5bfb0bdb69ab281e2d47dbcd29a547d32cf0d`
