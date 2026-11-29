@@ -17,7 +17,7 @@ path = "src/main.rs"
 name = "aquasync-agent"
 path = "src/bin/aquasync_agent.rs"
 
-[[bin]]
+[[example]]
 name = "aquasync_bench"
 path = "src/bin/bench.rs"
 
