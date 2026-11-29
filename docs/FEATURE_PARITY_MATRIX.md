@@ -53,3 +53,18 @@
 4. **90-day destructive cleanup in `attendance` & `labour/payments`**: Removed in Desktop so historical payroll and attendance records are never silently purged.
 5. **Currency float precision**: Web used IEEE-754 floats with `normalizeMoney`. Desktop represents all monetary values in integer **paise** (`i64`) in Rust and SQLite, and fixed-precision `i64` milli-units (scale 1000) for quantities and basis points (`i64`) for tax rates.
 6. **Customer & Transactions Exports**: Web capped at 10,000 rows in memory. Desktop uses streaming/chunked CSV/XLSX/PDF generation without loading entire massive tables into RAM.
+
+---
+
+## 4. Audit Verification & Parity Fixes Completed (Pre-Codex Handoff)
+
+All desktop pages (`Login`, `Dashboard`, `Customers`, `CustomerDetail`, `Sales`, `Payments`, `Labour`, `Stock`, `Analytics`, `Invoice`, `Settings`) were re-audited line-by-line against `/Users/manthanjaiswal/AquaSync` and updated:
+
+1. **Customers List PDF Export (`src-tauri/src/services/exports.rs`, `src/pages/CustomersPage.tsx`):** Implemented `cmd_export_customers_pdf` generating multi-page PDF directory + aggregate balance totals alongside Excel export, with 250 ms search debounce and `startDate > endDate` validation guard.
+2. **Customer Detail Ledger Pagination (`src/pages/CustomerDetailPage.tsx`):** Added Prev/Next ledger pagination (`page`, `totalPages`, `total`) so all customer transactions beyond page 1 remain accessible alongside date/`Only Payments` filters and PDF/Excel statements.
+3. **25k+ Customer Dropdown Scalability (`src/components/CustomerSearchSelect.tsx`):** Replaced truncated 1,000-row `<select>` lists on Sales, Payments, and Invoice pages with a debounced prefix-search selector (`cmd_list_customers`, `limit: 50`).
+4. **Sales & Payments Ledger Completeness (`src/pages/SalesPage.tsx`, `src/pages/PaymentsPage.tsx`):** Added Sale Detail inspection modal (items breakdown, transport cost, inline settlement, balance, receipt viewer link), canonical `Inline Sale Disbursement` cashflow badge on Payments, and Prev/Next pagination on Payments.
+5. **Labour & Stock Full CRUD (`src/pages/LabourPage.tsx`, `src/pages/StockPage.tsx`):** Added Edit Staff modal (`cmd_update_labour_staff`), Archive Staff action (`cmd_archive_labour_staff`), Role presets + `"Other"` custom role, Edit Product modal (`cmd_update_inventory_item`), 4-tier stock health badges (`Healthy`, `Near Minimum`, `Low Stock`, `Out Of Stock`), unit `<datalist>` presets, and pagination on Stock products & movement history.
+6. **Analytics, Invoice A4 Print & Settings Full JSON Export (`src/pages/AnalyticsPage.tsx`, `src/pages/InvoicePage.tsx`, `src/pages/SettingsPage.tsx`, `src/index.css`):** Exposed `leastPerformingProducts`, added toggleable `#a4-invoice` A4 HTML print preview with `@media print` isolation + GST tax summary + bank details + Indian number-to-words, and added `cmd_export_full_json` button in Settings.
+
+> **Status Note:** Source code parity and automated backend/UI suites are verified on macOS; interactive Windows 11 VM execution remains pending Codex/manual QA (blocked from this terminal by macOS `OSStatus error -1743`).

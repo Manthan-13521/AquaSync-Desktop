@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/001_initial.sql");
 pub const PERF_INDEXES_MIGRATION_SQL: &str = include_str!("../migrations/002_perf_indexes.sql");
+pub const ANALYTICS_COV_MIGRATION_SQL: &str = include_str!("../migrations/003_analytics_cov.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -127,7 +128,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 2;
+    const TARGET_VERSION: i64 = 3;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -156,6 +157,13 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![2, "002_perf_indexes", Utc::now().to_rfc3339()],
+            )?;
+        }
+        if current_version < 3 {
+            tx.execute_batch(ANALYTICS_COV_MIGRATION_SQL)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![3, "003_analytics_cov", Utc::now().to_rfc3339()],
             )?;
         }
         tx.commit()?;

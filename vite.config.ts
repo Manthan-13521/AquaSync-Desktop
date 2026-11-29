@@ -11,6 +11,17 @@ export default defineConfig({
     },
   },
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "react-vendor": ["react", "react-dom", "react-router-dom"],
+          "charts-vendor": ["recharts"],
+          "ui-vendor": ["lucide-react", "@tanstack/react-query", "react-hot-toast"],
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

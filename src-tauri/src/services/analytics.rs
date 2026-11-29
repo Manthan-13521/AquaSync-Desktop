@@ -166,57 +166,119 @@ fn ist_year_bounds_ms(year: i32) -> AppResult<(i64, i64)> {
     Ok((start, end))
 }
 
-/// Computes range totals for each bucket key in SQL (`tx_date` for daily or `substr(tx_date,1,7)` for monthly).
-fn query_bucketed_summary(
+#[derive(Default)]
+struct AnalyticsAggregates {
+    total_revenue_paise: i64,
+    purchase_in_paise: i64,
+    sale_paid_in_paise: i64,
+    sale_paid_out_paise: i64,
+    labour_paid_paise: i64,
+    year_buckets: HashMap<String, (i64, i64)>,
+    day_buckets: HashMap<String, (i64, i64)>,
+}
+
+/// Computes range KPIs, daily buckets, and yearly monthly buckets in a single covering-index pass
+/// over `transactions` (SALE) and a single range-indexed pass over `labour_payments`.
+fn query_analytics_aggregates(
     conn: &Connection,
-    start_ms: i64,
-    end_ms: i64,
+    range_start_ms: i64,
+    range_end_ms: i64,
+    yr_start_ms: i64,
+    yr_end_ms: i64,
     start_date_str: &str,
     end_date_str: &str,
-    monthly: bool,
-) -> AppResult<HashMap<String, (i64, i64)>> {
-    let bucket_expr = if monthly { "substr(tx_date, 1, 7)" } else { "tx_date" };
-    let lab_expr = if monthly { "substr(paid_at, 1, 7)" } else { "substr(paid_at, 1, 10)" };
+    yr_start_str: &str,
+    yr_end_str: &str,
+    max_scan_next_date: &str,
+    include_daily: bool,
+) -> AppResult<AnalyticsAggregates> {
+    let mut agg = AnalyticsAggregates::default();
+    let scan_start_ms = range_start_ms.min(yr_start_ms);
+    let scan_end_ms = range_end_ms.max(yr_end_ms);
 
-    let mut map: HashMap<String, (i64, i64)> = HashMap::new();
-
-    // Revenue and Purchase Expenses across covering index idx_tx_analytics_cov
-    let sql = format!(
-        "SELECT {bucket_expr} AS bk,
-                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0)
+    let mut stmt = conn.prepare(
+        "SELECT tx_date,
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND transaction_type='received' THEN amount_paise ELSE 0 END), 0)
          FROM transactions
-         WHERE category = 'SALE' AND tx_date_epoch_ms BETWEEN ?1 AND ?2
-         GROUP BY bk"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![start_ms, end_ms], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-    })?;
+         WHERE category = 'SALE' AND transaction_type IN ('sent', 'received')
+           AND tx_date_epoch_ms BETWEEN ?1 AND ?2
+         GROUP BY tx_date",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            scan_start_ms,
+            scan_end_ms,
+            range_start_ms,
+            range_end_ms,
+            yr_start_ms,
+            yr_end_ms
+        ],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        },
+    )?;
     for r in rows {
-        let (bk, rev, exp) = r?;
-        let entry = map.entry(bk).or_insert((0, 0));
-        entry.0 += rev;
-        entry.1 += exp;
+        let (tx_date, r_rev, r_pur, r_pin, r_pout, y_rev, y_pur) = r?;
+        agg.total_revenue_paise += r_rev;
+        agg.purchase_in_paise += r_pur;
+        agg.sale_paid_in_paise += r_pin;
+        agg.sale_paid_out_paise += r_pout;
+
+        if include_daily && (r_rev != 0 || r_pur != 0) {
+            let de = agg.day_buckets.entry(tx_date.clone()).or_insert((0, 0));
+            de.0 += r_rev;
+            de.1 += r_pur;
+        }
+        if (y_rev != 0 || y_pur != 0) && tx_date.len() >= 7 {
+            let ye = agg.year_buckets.entry(tx_date[..7].to_string()).or_insert((0, 0));
+            ye.0 += y_rev;
+            ye.1 += y_pur;
+        }
     }
 
-    let lab_sql = format!(
-        "SELECT {lab_expr} AS bk, COALESCE(SUM(amount_paise), 0)
+    let min_date_str = if start_date_str < yr_start_str {
+        start_date_str
+    } else {
+        yr_start_str
+    };
+    let mut lab_stmt = conn.prepare(
+        "SELECT substr(paid_at, 1, 10) AS dy, COALESCE(SUM(amount_paise), 0)
          FROM labour_payments
-         WHERE substr(paid_at, 1, 10) BETWEEN ?1 AND ?2
-         GROUP BY bk"
-    );
-    let mut lab_stmt = conn.prepare(&lab_sql)?;
-    let lab_rows = lab_stmt.query_map(params![start_date_str, end_date_str], |r| {
+         WHERE paid_at >= ?1 AND paid_at < ?2
+         GROUP BY dy",
+    )?;
+    let lab_rows = lab_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })?;
     for r in lab_rows {
-        let (bk, exp) = r?;
-        let entry = map.entry(bk).or_insert((0, 0));
-        entry.1 += exp;
+        let (dy, amt) = r?;
+        if dy.as_str() >= start_date_str && dy.as_str() <= end_date_str {
+            agg.labour_paid_paise += amt;
+            if include_daily {
+                let de = agg.day_buckets.entry(dy.clone()).or_insert((0, 0));
+                de.1 += amt;
+            }
+        }
+        if dy.as_str() >= yr_start_str && dy.as_str() <= yr_end_str && dy.len() >= 7 {
+            let ye = agg.year_buckets.entry(dy[..7].to_string()).or_insert((0, 0));
+            ye.1 += amt;
+        }
     }
 
-    Ok(map)
+    Ok(agg)
 }
 
 pub fn get_advanced_analytics(
@@ -247,29 +309,40 @@ pub fn get_advanced_analytics(
         }
     };
 
-    // Single pass for range totals
-    let (total_revenue_paise, purchase_in, sale_paid_in, sale_paid_out, pay_in, pay_out): (
-        i64, i64, i64, i64, i64, i64,
-    ) = conn.query_row(
-        "SELECT
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0)
-         FROM transactions
-         WHERE tx_date_epoch_ms BETWEEN ?1 AND ?2",
-        params![range_start_ms, now_end_ms],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    let (yr_start_ms, yr_end_ms) = ist_year_bounds_ms(today.year())?;
+    let yr_start_str = format!("{:04}-01-01", today.year());
+    let yr_end_str = format!("{:04}-12-31", today.year());
+    let max_scan_next_date = format!("{:04}-01-01", today.year() + 1);
+
+    let agg = query_analytics_aggregates(
+        conn,
+        range_start_ms,
+        now_end_ms,
+        yr_start_ms,
+        yr_end_ms,
+        &start_date_str,
+        &end_date_str,
+        &yr_start_str,
+        &yr_end_str,
+        &max_scan_next_date,
+        !use_monthly_trend,
     )?;
 
-    let labour_paid: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(amount_paise), 0)
-         FROM labour_payments
-         WHERE substr(paid_at, 1, 10) BETWEEN ?1 AND ?2",
-        params![start_date_str, end_date_str],
-        |r| r.get(0),
+    let total_revenue_paise = agg.total_revenue_paise;
+    let purchase_in = agg.purchase_in_paise;
+    let sale_paid_in = agg.sale_paid_in_paise;
+    let sale_paid_out = agg.sale_paid_out_paise;
+    let labour_paid = agg.labour_paid_paise;
+
+    let (pay_in, pay_out): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0)
+         FROM transactions
+         WHERE category = 'PAYMENT' AND transaction_type IN ('received', 'paid', 'sent')
+           AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
+        params![range_start_ms, now_end_ms],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
     let total_expenses_paise = purchase_in + labour_paid;
@@ -287,18 +360,12 @@ pub fn get_advanced_analytics(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    // Single-pass yearly bucketed summary (used both for yearly_report AND yearly trend)
-    let (yr_start_ms, yr_end_ms) = ist_year_bounds_ms(today.year())?;
-    let yr_start_str = format!("{:04}-01-01", today.year());
-    let yr_end_str = format!("{:04}-12-31", today.year());
-    let year_buckets = query_bucketed_summary(conn, yr_start_ms, yr_end_ms, &yr_start_str, &yr_end_str, true)?;
-
     let mut yearly_report = Vec::with_capacity(12);
     let mut prev_rev: Option<i64> = None;
     for m in 1..=12u32 {
         let first = NaiveDate::from_ymd_opt(today.year(), m, 1).unwrap();
         let m_key = format!("{:04}-{:02}", today.year(), m);
-        let (rev, exp) = year_buckets.get(&m_key).copied().unwrap_or((0, 0));
+        let (rev, exp) = agg.year_buckets.get(&m_key).copied().unwrap_or((0, 0));
         let growth_pct = match prev_rev {
             Some(pr) if pr > 0 => ((rev - pr) as f64 / pr as f64) * 100.0,
             _ => 0.0,
@@ -323,13 +390,11 @@ pub fn get_advanced_analytics(
             })
             .collect()
     } else {
-        let day_buckets =
-            query_bucketed_summary(conn, range_start_ms, now_end_ms, &start_date_str, &end_date_str, false)?;
         let mut pts = Vec::with_capacity(days_count as usize);
         for i in (0..days_count).rev() {
             let d = today - Duration::days(i);
             let d_str = d.format("%Y-%m-%d").to_string();
-            let (rev, exp) = day_buckets.get(&d_str).copied().unwrap_or((0, 0));
+            let (rev, exp) = agg.day_buckets.get(&d_str).copied().unwrap_or((0, 0));
             pts.push(TrendPoint {
                 date: d.format("%d %b").to_string(),
                 revenue_paise: rev,

@@ -2,7 +2,9 @@ use aquasync_business_desktop_lib::auth::{
     auth_status, change_password, hash_password, login, logout, require_session, verify_password,
     DEFAULT_BOOTSTRAP_ARGON2_HASH,
 };
-use aquasync_business_desktop_lib::backup::{create_backup, list_backups, validate_and_restore_backup};
+use aquasync_business_desktop_lib::backup::{
+    apply_retention, create_backup, list_backups, validate_and_restore_backup,
+};
 use aquasync_business_desktop_lib::db::{open_connection, run_migrations, seed_defaults, DbPaths};
 use aquasync_business_desktop_lib::error::AppError;
 use aquasync_business_desktop_lib::models::*;
@@ -13,8 +15,8 @@ use aquasync_business_desktop_lib::services::{
 };
 use aquasync_business_desktop_lib::state::AppState;
 use aquasync_business_desktop_lib::storage::{
-    detect_allowed_magic, get_attachment_preview, reconcile_attachments, sanitize_filename,
-    store_attachment_bytes, MAX_ATTACHMENT_BYTES,
+    detect_allowed_magic, get_attachment_preview, reconcile_attachments, safe_resolve_within,
+    sanitize_filename, sha256_bytes, store_attachment_bytes, MAX_ATTACHMENT_BYTES,
 };
 use rusqlite::Connection;
 use std::fs;
@@ -652,4 +654,503 @@ fn test_business_profile_exports_and_gst_invoice_pdf() {
     assert_eq!(inv_rec.grand_total_paise, 118_000);
     assert!(inv_pdf.size_bytes > 800);
     assert_eq!(exports::list_invoices(&conn, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn test_customers_pdf_export_and_filters() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+
+    let c1 = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Alpha Enterprises".into(),
+            phone: Some("9111111111".into()),
+            business_name: Some("Alpha Water".into()),
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+    let _c2 = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Beta Resorts".into(),
+            phone: Some("9222222222".into()),
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+
+    ledger::create_sale(
+        &mut conn,
+        CreateSaleInput {
+            customer_id: c1.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![TransactionItemDto {
+                name: "Can".into(),
+                qty_milli: 2_000,
+                price_paise: 5_000,
+            }],
+            transportation_cost_paise: 0,
+            paid_amount_paise: 0,
+            date: None,
+            receipt_attachment_id: None,
+            idempotency_key: "cust_pdf_sale_1".into(),
+        },
+    )
+    .unwrap();
+
+    // has_due filter returns only Alpha
+    let due_list = customers::list_customers(
+        &conn,
+        &CustomerListFilter {
+            has_due: Some(true),
+            search: None,
+            start_date: None,
+            end_date: None,
+            selector: None,
+            page: Some(1),
+            limit: Some(25),
+        },
+    )
+    .unwrap();
+    assert_eq!(due_list.total, 1);
+    assert_eq!(due_list.data[0].name, "Alpha Enterprises");
+
+    // Invalid date range start > end rejected
+    let bad_range = customers::list_customers(
+        &conn,
+        &CustomerListFilter {
+            has_due: None,
+            search: None,
+            start_date: Some("2026-12-01".into()),
+            end_date: Some("2026-11-01".into()),
+            selector: None,
+            page: None,
+            limit: None,
+        },
+    );
+    assert!(matches!(bad_range, Err(AppError::Validation(_))));
+
+    let pdf = exports::export_customers_pdf(
+        &conn,
+        &CustomerListFilter {
+            has_due: Some(true),
+            search: Some("Alpha".into()),
+            start_date: None,
+            end_date: None,
+            selector: None,
+            page: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(pdf.filename, "aquasync_customers.pdf");
+    assert_eq!(pdf.mime_type, "application/pdf");
+    assert!(pdf.size_bytes > 500);
+}
+
+#[test]
+fn test_full_json_export_and_ledger_pagination() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Paginated Buyer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+
+    // Insert 30 transactions -> must paginate across 2 pages at limit=25
+    for i in 0..30 {
+        ledger::create_payment(
+            &mut conn,
+            CreatePaymentInput {
+                customer_id: c.id.clone(),
+                payment_type: "received".into(),
+                payment_method: "cash".into(),
+                amount_paise: 1_000,
+                date: Some(format!("2026-10-{:02}", (i % 28) + 1)),
+                notes: Some(format!("Pay #{i}")),
+                receipt_attachment_id: None,
+                idempotency_key: format!("pag_pay_{i:02}_key"),
+            },
+        )
+        .unwrap();
+    }
+
+    let p1 = ledger::list_transactions(
+        &conn,
+        &TransactionFilter {
+            customer_id: Some(c.id.clone()),
+            start_date: None,
+            end_date: None,
+            only_payments: Some(true),
+            category: None,
+            page: Some(1),
+            limit: Some(25),
+        },
+    )
+    .unwrap();
+    assert_eq!(p1.total, 30);
+    assert_eq!(p1.total_pages, 2);
+    assert_eq!(p1.data.len(), 25);
+
+    let p2 = ledger::list_transactions(
+        &conn,
+        &TransactionFilter {
+            customer_id: Some(c.id.clone()),
+            start_date: None,
+            end_date: None,
+            only_payments: Some(true),
+            category: None,
+            page: Some(2),
+            limit: Some(25),
+        },
+    )
+    .unwrap();
+    assert_eq!(p2.data.len(), 5);
+
+    let full_json = exports::export_full_json(&conn).unwrap();
+    assert_eq!(full_json.mime_type, "application/json");
+    assert!(full_json.size_bytes > 200);
+}
+
+#[test]
+fn test_security_sql_injection_and_path_traversal() {
+    let (_dir, paths, mut conn) = setup_test_env();
+
+    // Path traversal blocked
+    assert!(safe_resolve_within(&paths.attachments_dir, "../../etc/passwd").is_err());
+    assert!(safe_resolve_within(&paths.attachments_dir, "/absolute/path.png").is_err());
+    assert!(safe_resolve_within(&paths.attachments_dir, "objects/ab/file.png").is_ok());
+
+    // Spoofed magic bytes / script / executable headers rejected
+    assert!(detect_allowed_magic(&[0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00]).is_err());
+    assert!(detect_allowed_magic(b"%PDF-1.4").is_ok());
+
+    // SQL injection payload in customer name & search is treated safely as literal data
+    let sqli = "'; DROP TABLE customers; --";
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: sqli.into(),
+            phone: Some("999".into()),
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(c.name, sqli);
+
+    let search_res = customers::list_customers(
+        &conn,
+        &CustomerListFilter {
+            has_due: None,
+            search: Some("'; DROP TABLE".into()),
+            start_date: None,
+            end_date: None,
+            selector: None,
+            page: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(search_res.total, 1);
+}
+
+#[test]
+fn test_persistence_across_restart_and_audit_log() {
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path().to_path_buf();
+
+    // Boot 1: initialize AppState, create data, update business profile, then drop AppState
+    {
+        let state = AppState::initialize(data_dir.clone()).unwrap();
+        state
+            .with_conn(|conn| {
+                let c = customers::create_customer(
+                    conn,
+                    CreateCustomerInput {
+                        name: "Persistent Corp".into(),
+                        phone: Some("9001234567".into()),
+                        business_name: None,
+                        gst_number: None,
+                        address: None,
+                    },
+                )?;
+                ledger::create_sale(
+                    conn,
+                    CreateSaleInput {
+                        customer_id: c.id,
+                        sale_type: "sent".into(),
+                        items: vec![TransactionItemDto {
+                            name: "Water 20L".into(),
+                            qty_milli: 5_000,
+                            price_paise: 4_000,
+                        }],
+                        transportation_cost_paise: 0,
+                        paid_amount_paise: 5_000,
+                        date: None,
+                        receipt_attachment_id: None,
+                        idempotency_key: "persist_sale_key_1".into(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Boot 2: fresh AppState on same directory confirms persistence + schema v3 + audit_log
+    {
+        let state2 = AppState::initialize(data_dir).unwrap();
+        assert!(*state2.db_integrity_ok.lock().unwrap());
+        state2
+            .with_conn(|conn| {
+                let schema_ver: i64 =
+                    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+                assert_eq!(schema_ver, 3);
+                let list = customers::list_customers(
+                    conn,
+                    &CustomerListFilter {
+                        has_due: None,
+                        search: Some("Persistent Corp".into()),
+                        start_date: None,
+                        end_date: None,
+                        selector: None,
+                        page: None,
+                        limit: None,
+                    },
+                )?;
+                assert_eq!(list.total, 1);
+                assert_eq!(list.data[0].current_due_paise, 15_000);
+                let audit_count: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
+                assert!(audit_count >= 2);
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn test_unauthorized_invalid_inputs_and_crud_updates() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+
+    // Unauthorized token checks
+    assert!(matches!(require_session(&conn, ""), Err(AppError::Unauthorized)));
+    assert!(matches!(
+        require_session(&conn, "forged_token_12345"),
+        Err(AppError::Unauthorized)
+    ));
+
+    // Customer + Invalid sale inputs rejected
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Validation Client".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+
+    // paid > total rejected
+    assert!(ledger::create_sale(
+        &mut conn,
+        CreateSaleInput {
+            customer_id: c.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![TransactionItemDto {
+                name: "Item".into(),
+                qty_milli: 1_000,
+                price_paise: 1_000,
+            }],
+            transportation_cost_paise: 0,
+            paid_amount_paise: 5_000,
+            date: None,
+            receipt_attachment_id: None,
+            idempotency_key: "bad_paid_sale_key".into(),
+        },
+    )
+    .is_err());
+
+    // Inventory update + duplicate SKU conflict + archive preserves history
+    let item = inventory::create_inventory_item(
+        &mut conn,
+        CreateStockItemInput {
+            name: "Filter".into(),
+            sku: "FLT-01".into(),
+            category: None,
+            unit: "Pcs".into(),
+            minimum_stock_milli: 5_000,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        inventory::create_inventory_item(
+            &mut conn,
+            CreateStockItemInput {
+                name: "Filter Dup".into(),
+                sku: "FLT-01".into(),
+                category: None,
+                unit: "Pcs".into(),
+                minimum_stock_milli: 5_000,
+            },
+        ),
+        Err(AppError::Conflict(_))
+    ));
+    let updated_item = inventory::update_inventory_item(
+        &mut conn,
+        UpdateStockItemInput {
+            id: item.id.clone(),
+            name: Some("RO Filter".into()),
+            category: Some("Parts".into()),
+            unit: Some("Box".into()),
+            minimum_stock_milli: Some(8_000),
+        },
+    )
+    .unwrap();
+    assert_eq!(updated_item.name, "RO Filter");
+    assert_eq!(updated_item.unit, "Box");
+    inventory::archive_inventory_item(&mut conn, &item.id).unwrap();
+    assert_eq!(
+        inventory::get_inventory_page(&conn, None, None, None)
+            .unwrap()
+            .total,
+        0
+    );
+
+    // Labour update & archive
+    let lid = labour::create_labour_staff(
+        &mut conn,
+        CreateLabourInput {
+            name: "Raju".into(),
+            role: "Helper".into(),
+            salary_paise: 40_000,
+            phone: None,
+        },
+    )
+    .unwrap();
+    labour::update_labour_staff(
+        &mut conn,
+        UpdateLabourInput {
+            id: lid.clone(),
+            name: Some("Raju Sharma".into()),
+            role: Some("Driver".into()),
+            salary_paise: Some(55_000),
+            phone: Some("9898989898".into()),
+        },
+    )
+    .unwrap();
+    let list_res = labour::get_labour_list(&conn, None, None, None, None, None).unwrap();
+    assert_eq!(list_res.staff[0].name, "Raju Sharma");
+    assert_eq!(list_res.staff[0].salary_paise, 55_000);
+    labour::archive_labour_staff(&mut conn, &lid).unwrap();
+    assert_eq!(
+        labour::get_labour_list(&conn, None, None, None, None, None)
+            .unwrap()
+            .staff
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn test_attachment_backup_restore_with_images_and_retention() {
+    let dir = TempDir::new().unwrap();
+    let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
+    let mut conn = open_connection(&paths.db_path).unwrap();
+    run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
+    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+
+    // Minimal valid 1x1 PNG
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ];
+    let att = store_attachment_bytes(&conn, &paths, "receipt_photo.png", &png).unwrap();
+    let expected_sha = sha256_bytes(&png);
+    assert_eq!(att.sha256, expected_sha);
+
+    let bkp = create_backup(&conn, &paths, None, "img_bkp").unwrap();
+    assert_eq!(bkp.attachment_count, 1);
+
+    // Wipe live DB & attachments/objects to simulate catastrophic data loss, then restore
+    drop(conn);
+    fs::remove_dir_all(&paths.objects_dir).unwrap();
+    fs::create_dir_all(&paths.objects_dir).unwrap();
+    fs::remove_file(&paths.db_path).unwrap();
+
+    validate_and_restore_backup(&paths, &std::path::PathBuf::from(&bkp.path)).unwrap();
+    let reopened = open_connection(&paths.db_path).unwrap();
+    let prev = get_attachment_preview(&reopened, &paths, &att.id, false).unwrap();
+    assert!(prev.info.file_exists);
+    assert_eq!(prev.info.sha256, expected_sha);
+
+    // Retention preserves newest 3 backups
+    let removed = apply_retention(&paths.backups_dir, 30).unwrap();
+    assert_eq!(removed, 0);
+}
+
+#[test]
+fn test_advanced_analytics_empty_and_populated_edge_cases() {
+    let (_dir, _paths, mut conn) = setup_test_env();
+
+    // Empty database does not divide by zero
+    let empty_dash = analytics::get_dashboard_stats(&conn).unwrap();
+    assert_eq!(empty_dash.daily_sales_paise, 0);
+    let empty_adv = analytics::get_advanced_analytics(&conn, "7d").unwrap();
+    assert_eq!(empty_adv.trend_data.len(), 7);
+    assert_eq!(empty_adv.profit_margin_pct, 0.0);
+    assert_eq!(empty_adv.cash_flow_status, "Neutral");
+
+    // Populate outflow > inflow -> Negative cash flow status & least performing products
+    let c = customers::create_customer(
+        &mut conn,
+        CreateCustomerInput {
+            name: "Analytics Shop".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+        },
+    )
+    .unwrap();
+    ledger::create_payment(
+        &mut conn,
+        CreatePaymentInput {
+            customer_id: c.id,
+            payment_type: "paid".into(),
+            payment_method: "cash".into(),
+            amount_paise: 25_000,
+            date: None,
+            notes: None,
+            receipt_attachment_id: None,
+            idempotency_key: "adv_outflow_1".into(),
+        },
+    )
+    .unwrap();
+
+    let adv_yearly = analytics::get_advanced_analytics(&conn, "yearly").unwrap();
+    assert_eq!(adv_yearly.trend_data.len(), 12);
+    assert_eq!(adv_yearly.yearly_report.len(), 12);
+    assert_eq!(adv_yearly.cash_flow_status, "Negative");
 }
