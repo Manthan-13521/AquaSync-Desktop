@@ -99,7 +99,7 @@ export function AnalyticsPage() {
         <div className="p-4 rounded-2xl bg-surface border border-border">
           <div className="text-xs text-muted">Operating Expenses</div>
           <div className="text-xl font-bold font-mono text-rose-400 mt-1">
-            {formatRupees(data.totalExpensesPaise)}
+            {formatRupees(data.operatingExpensesPaise ?? 0)}
           </div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
