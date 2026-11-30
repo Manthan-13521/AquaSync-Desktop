@@ -1,15 +1,17 @@
-//! Labour & Vehicles service — Staff CRUD, Attendance, Wages, Advances, 3-month Summary, Vehicles.
+//! Labour & Vehicles service — Staff CRUD, Attendance (rate-snapshotted), Wages,
+//! Append-only Dated Advances, 3-month Summary, Vehicles.
 //!
 //! Full historical payroll & attendance records are preserved indefinitely (no destructive 90-day purge).
 //! All monetary values in integer `i64` paise. IST calendar used for today/month boundaries.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreateLabourInput, CreateVehicleInput, LabourListResponse, LabourMonthSummary,
-    LabourPageSummary, LabourStaffView, LabourThreeMonthSummaryResponse, MarkAttendanceInput,
-    PayLabourInput, UpdateAdvanceInput, UpdateLabourInput, VehicleRecord,
+    AddLabourAdvanceEntryInput, CreateLabourInput, CreateVehicleInput, LabourAdvanceEntryRecord,
+    LabourListResponse, LabourMonthSummary, LabourPageSummary, LabourStaffView,
+    LabourThreeMonthSummaryResponse, MarkAttendanceInput, PayLabourInput, UpdateAdvanceInput,
+    UpdateLabourInput, VehicleRecord,
 };
-use crate::services::parse_date_key;
+use crate::services::{parse_date_key, parse_tx_date};
 use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Asia::Kolkata;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
@@ -41,8 +43,14 @@ fn validate_month_key(month: &str) -> AppResult<(i32, u32, String)> {
     Ok((y, m, format!("{:04}-{:02}", y, m)))
 }
 
-fn calc_earned_paise(present_days: i64, half_days: i64, daily_rate_paise: i64) -> i64 {
-    ((present_days * 2 + half_days) * daily_rate_paise) / 2
+/// Half-up rounding for half-day rate: (rate + 1) / 2.
+#[inline]
+fn calc_row_earned_paise(status: &str, rate_paise: i64) -> i64 {
+    match status {
+        "present" => rate_paise,
+        "half_day" => (rate_paise + 1) / 2,
+        _ => 0,
+    }
 }
 
 pub fn get_labour_list(
@@ -92,7 +100,6 @@ pub fn get_labour_list(
         |r| r.get(0),
     )?;
 
-    // Batch aggregate queries across ALL active staff (eliminates N+1 queries on 250k+ rows)
     let mut all_stmt = conn.prepare(
         "SELECT id, salary_paise FROM labour_staff WHERE is_active = 1",
     )?;
@@ -109,31 +116,52 @@ pub fn get_labour_list(
         }
     }
 
-    let mut month_att_map: HashMap<String, (i64, i64)> = HashMap::new();
+    // Earned wages computed in SQL using snapshotted rate (falling back to current salary_paise for pre-V1.2 rows)
+    let mut month_att_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
     {
         let mut s = conn.prepare(
-            "SELECT labour_id,
-                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
-             FROM labour_attendance WHERE att_date LIKE ?1 GROUP BY labour_id",
+            "SELECT la.labour_id,
+                    COALESCE(SUM(CASE WHEN la.status = 'present' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN la.status = 'half_day' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(
+                        CASE WHEN la.status = 'present' THEN COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise)
+                             WHEN la.status = 'half_day' THEN (COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise) + 1) / 2
+                             ELSE 0 END
+                    ), 0)
+             FROM labour_attendance la
+             JOIN labour_staff ls ON ls.id = la.labour_id
+             WHERE la.att_date LIKE ?1
+             GROUP BY la.labour_id",
         )?;
-        for r in s.query_map([&month_like], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
-            let (lid, p, h) = r?;
-            month_att_map.insert(lid, (p, h));
+        for r in s.query_map([&month_like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })? {
+            let (lid, p, h, earned) = r?;
+            month_att_map.insert(lid, (p, h, earned));
         }
     }
 
-    let mut life_att_map: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut life_earned_map: HashMap<String, i64> = HashMap::new();
     {
         let mut s = conn.prepare(
-            "SELECT labour_id,
-                    COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
-             FROM labour_attendance GROUP BY labour_id",
+            "SELECT la.labour_id,
+                    COALESCE(SUM(
+                        CASE WHEN la.status = 'present' THEN COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise)
+                             WHEN la.status = 'half_day' THEN (COALESCE(la.daily_rate_snapshot_paise, ls.salary_paise) + 1) / 2
+                             ELSE 0 END
+                    ), 0)
+             FROM labour_attendance la
+             JOIN labour_staff ls ON ls.id = la.labour_id
+             GROUP BY la.labour_id",
         )?;
-        for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))? {
-            let (lid, p, h) = r?;
-            life_att_map.insert(lid, (p, h));
+        for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (lid, earned) = r?;
+            life_earned_map.insert(lid, earned);
         }
     }
 
@@ -149,7 +177,10 @@ pub fn get_labour_list(
     let mut total_adv_map: HashMap<String, i64> = HashMap::new();
     let mut month_adv_map: HashMap<String, i64> = HashMap::new();
     {
-        let mut s = conn.prepare("SELECT labour_id, month, amount_paise FROM labour_advances")?;
+        let mut s = conn.prepare(
+            "SELECT staff_id, year_month, COALESCE(SUM(amount_paise), 0)
+             FROM labour_advance_entries GROUP BY staff_id, year_month",
+        )?;
         for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))? {
             let (lid, m, amt) = r?;
             *total_adv_map.entry(lid.clone()).or_insert(0) += amt;
@@ -164,12 +195,11 @@ pub fn get_labour_list(
     let mut sum_total_advance = 0i64;
     let mut sum_total_due = 0i64;
 
-    for (id, sal) in &all_staff {
+    for (id, _) in &all_staff {
         if today_map.get(id).map(|s| s.as_str()) == Some("present") {
             sum_present_today += 1;
         }
-        let (lp, lh) = life_att_map.get(id).copied().unwrap_or((0, 0));
-        let earned = calc_earned_paise(lp, lh, *sal);
+        let earned = life_earned_map.get(id).copied().unwrap_or(0);
         let paid = paid_map.get(id).copied().unwrap_or(0);
         let adv = total_adv_map.get(id).copied().unwrap_or(0);
         let due = earned - paid - adv;
@@ -209,10 +239,9 @@ pub fn get_labour_list(
     let mut staff = Vec::with_capacity(rows.len());
     for (id, name, role, salary_paise, phone) in rows {
         let today_status = today_map.get(&id).cloned();
-        let (month_present_days, month_half_days) = month_att_map.get(&id).copied().unwrap_or((0, 0));
-        let month_earned_paise = calc_earned_paise(month_present_days, month_half_days, salary_paise);
-        let (lp, lh) = life_att_map.get(&id).copied().unwrap_or((0, 0));
-        let lifetime_earned_paise = calc_earned_paise(lp, lh, salary_paise);
+        let (month_present_days, month_half_days, month_earned_paise) =
+            month_att_map.get(&id).copied().unwrap_or((0, 0, 0));
+        let lifetime_earned_paise = life_earned_map.get(&id).copied().unwrap_or(0);
         let total_paid_paise = paid_map.get(&id).copied().unwrap_or(0);
         let advance_paise = total_adv_map.get(&id).copied().unwrap_or(0);
         let month_advance_paise = month_adv_map.get(&id).copied().unwrap_or(0);
@@ -299,29 +328,31 @@ pub fn get_labour_three_month_summary(
     for (y, m) in month_pairs {
         let m_key = format!("{:04}-{:02}", y, m);
         let m_like = format!("{m_key}-%");
-        let (present_days, half_days): (i64, i64) = conn.query_row(
+        let (present_days, half_days, earned_paise): (i64, i64, i64) = conn.query_row(
             "SELECT
                 COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(
+                    CASE WHEN status = 'present' THEN COALESCE(daily_rate_snapshot_paise, ?3)
+                         WHEN status = 'half_day' THEN (COALESCE(daily_rate_snapshot_paise, ?3) + 1) / 2
+                         ELSE 0 END
+                ), 0)
              FROM labour_attendance WHERE labour_id = ?1 AND att_date LIKE ?2",
-            params![labour_id, m_like],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            params![labour_id, m_like, salary_per_day_paise],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let earned_paise = calc_earned_paise(present_days, half_days, salary_per_day_paise);
         let paid_paise: i64 = conn.query_row(
             "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_payments
              WHERE labour_id = ?1 AND paid_at LIKE ?2",
             params![labour_id, m_like],
             |r| r.get(0),
         )?;
-        let advance_amount_paise: i64 = conn
-            .query_row(
-                "SELECT COALESCE(amount_paise, 0) FROM labour_advances WHERE labour_id = ?1 AND month = ?2",
-                params![labour_id, m_key],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or(0);
+        let advance_amount_paise: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries
+             WHERE staff_id = ?1 AND year_month = ?2",
+            params![labour_id, m_key],
+            |r| r.get(0),
+        )?;
 
         let due_amount_paise = earned_paise - paid_paise - advance_amount_paise;
         let status = if due_amount_paise > 0 {
@@ -385,27 +416,36 @@ pub fn mark_attendance_in_tx(conn: &Connection, input: MarkAttendanceInput) -> A
                 )))
             }
         };
-        let exists: bool = conn.query_row(
-            "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
-            [&rec.labour_id],
-            |r| r.get(0),
-        )?;
-        if !exists {
+        let daily_rate_opt: Option<i64> = conn
+            .query_row(
+                "SELECT salary_paise FROM labour_staff WHERE id = ?1 AND is_active = 1",
+                [&rec.labour_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(daily_rate) = daily_rate_opt else {
             return Err(AppError::NotFound(format!(
                 "Active labour staff {} not found",
                 rec.labour_id
             )));
-        }
+        };
 
         let att_id = uuid::Uuid::new_v4().to_string();
+        // Snapshot the daily wage rate at the time attendance is marked so future salary hikes
+        // never retroactively alter historical earned wages!
         conn.execute(
-            "INSERT INTO labour_attendance (id, labour_id, att_date, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT(labour_id, att_date) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
-            params![att_id, rec.labour_id, input.date, status, now_str],
+            "INSERT INTO labour_attendance (
+                id, labour_id, att_date, status, daily_rate_snapshot_paise, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(labour_id, att_date) DO UPDATE SET
+                status = excluded.status,
+                daily_rate_snapshot_paise = COALESCE(labour_attendance.daily_rate_snapshot_paise, excluded.daily_rate_snapshot_paise),
+                updated_at = excluded.updated_at",
+            params![att_id, rec.labour_id, input.date, status, daily_rate, now_str],
         )?;
     }
 
+    let _ = calc_row_earned_paise("present", 0); // keep helper available
     Ok(())
 }
 
@@ -509,12 +549,12 @@ pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
         ));
     }
     let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1",
+        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
         [&input.labour_id],
         |r| r.get(0),
     )?;
     if !exists {
-        return Err(AppError::NotFound("Labour staff not found".into()));
+        return Err(AppError::NotFound("Active labour staff not found".into()));
     }
 
     let paid_at = match input.paid_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -551,6 +591,137 @@ pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
     Ok(())
 }
 
+/// Append-only advance entry (V1.2 preferred endpoint).
+pub fn add_labour_advance_entry(
+    conn: &mut Connection,
+    input: AddLabourAdvanceEntryInput,
+) -> AppResult<LabourAdvanceEntryRecord> {
+    if input.amount_paise <= 0 {
+        return Err(AppError::Validation(
+            "Advance amount must be positive".into(),
+        ));
+    }
+    let staff_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM labour_staff WHERE id = ?1 AND is_active = 1",
+            [&input.labour_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(staff_name) = staff_name else {
+        return Err(AppError::NotFound("Active labour staff not found".into()));
+    };
+
+    let (entry_date, entry_epoch_ms) = parse_tx_date(input.entry_date.as_deref())?;
+    let year_month = entry_date[..7].to_string();
+    let method = input
+        .payment_method
+        .as_deref()
+        .unwrap_or("cash")
+        .trim()
+        .to_lowercase();
+    let notes = input.notes.unwrap_or_default().trim().to_string();
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_str = Utc::now().to_rfc3339();
+
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO labour_advance_entries (
+            id, staff_id, entry_date, entry_date_epoch_ms, year_month,
+            amount_paise, payment_method, notes, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+        params![
+            id,
+            input.labour_id,
+            entry_date,
+            entry_epoch_ms,
+            year_month,
+            input.amount_paise,
+            method,
+            notes,
+            now_str,
+        ],
+    )?;
+
+    // Keep legacy monthly summary table synchronized
+    let month_sum: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
+        params![input.labour_id, year_month],
+        |r| r.get(0),
+    )?;
+    let sum_id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO labour_advances (id, labour_id, month, amount_paise, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(labour_id, month) DO UPDATE SET amount_paise = excluded.amount_paise, updated_at = excluded.updated_at",
+        params![sum_id, input.labour_id, year_month, month_sum, now_str],
+    )?;
+    tx.commit()?;
+
+    Ok(LabourAdvanceEntryRecord {
+        id,
+        staff_id: input.labour_id,
+        staff_name,
+        entry_date,
+        year_month,
+        amount_paise: input.amount_paise,
+        payment_method: method,
+        notes,
+        created_at: now_str,
+    })
+}
+
+pub fn list_labour_advance_entries(
+    conn: &Connection,
+    labour_id: Option<&str>,
+    year_month: Option<&str>,
+) -> AppResult<Vec<LabourAdvanceEntryRecord>> {
+    let mut clauses = Vec::new();
+    let mut bind_vals: Vec<SqlValue> = Vec::new();
+    if let Some(lid) = labour_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let idx = bind_vals.len() + 1;
+        clauses.push(format!("lae.staff_id = ?{idx}"));
+        bind_vals.push(SqlValue::Text(lid.to_string()));
+    }
+    if let Some(ym) = year_month.map(str::trim).filter(|s| !s.is_empty()) {
+        let idx = bind_vals.len() + 1;
+        clauses.push(format!("lae.year_month = ?{idx}"));
+        bind_vals.push(SqlValue::Text(ym.to_string()));
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT lae.id, lae.staff_id, ls.name, lae.entry_date, lae.year_month,
+                lae.amount_paise, lae.payment_method, lae.notes, lae.created_at
+         FROM labour_advance_entries lae
+         JOIN labour_staff ls ON ls.id = lae.staff_id
+         {where_sql}
+         ORDER BY lae.entry_date_epoch_ms DESC, lae.created_at DESC
+         LIMIT 200"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+            Ok(LabourAdvanceEntryRecord {
+                id: r.get(0)?,
+                staff_id: r.get(1)?,
+                staff_name: r.get(2)?,
+                entry_date: r.get(3)?,
+                year_month: r.get(4)?,
+                amount_paise: r.get(5)?,
+                payment_method: r.get(6)?,
+                notes: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Legacy monthly advance setter preserved for V1/V1.1 compatibility, synced cleanly with `labour_advance_entries`.
 pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult<()> {
     if input.amount_paise < 0 {
         return Err(AppError::Validation(
@@ -559,12 +730,12 @@ pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult
     }
     let (_, _, month_key) = validate_month_key(&input.month)?;
     let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1",
+        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
         [&input.labour_id],
         |r| r.get(0),
     )?;
     if !exists {
-        return Err(AppError::NotFound("Labour staff not found".into()));
+        return Err(AppError::NotFound("Active labour staff not found".into()));
     }
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -575,6 +746,33 @@ pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult
          ON CONFLICT(labour_id, month) DO UPDATE SET amount_paise = excluded.amount_paise, updated_at = excluded.updated_at",
         params![id, input.labour_id, month_key, input.amount_paise, now_str],
     )?;
+
+    // Synchronize labour_advance_entries for this month cleanly
+    conn.execute(
+        "DELETE FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
+        params![input.labour_id, month_key],
+    )?;
+    if input.amount_paise > 0 {
+        let entry_date = format!("{month_key}-01");
+        let (_, entry_epoch) = parse_tx_date(Some(&entry_date))?;
+        let eid = uuid::Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO labour_advance_entries (
+                id, staff_id, entry_date, entry_date_epoch_ms, year_month,
+                amount_paise, payment_method, notes, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'cash', 'Monthly advance entry', ?7, ?7)",
+            params![
+                eid,
+                input.labour_id,
+                entry_date,
+                entry_epoch,
+                month_key,
+                input.amount_paise,
+                now_str
+            ],
+        )?;
+    }
+
     Ok(())
 }
 

@@ -15,7 +15,7 @@ use aquasync_business_desktop_lib::models::{
 use aquasync_business_desktop_lib::proposals::{
     self, CreateProposalBatchInput,
 };
-use aquasync_business_desktop_lib::services::{analytics, customers, inventory, labour, ledger};
+use aquasync_business_desktop_lib::services::{analytics, customers, expenses, inventory, labour, ledger};
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -25,9 +25,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const EXPECTED_SCHEMA_VERSION: i64 = 4;
+const EXPECTED_SCHEMA_VERSION: i64 = 5;
 
-const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.1 — Runtime Agent Guide
+const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.2 — Runtime Agent Guide
 
 ## Hard Safety Rules
 1. Never invent, extrapolate, or silently alter unreadable/ambiguous handwritten values. Mark them in `uncertainFields` so the owner verifies inside AquaSync UI.
@@ -321,13 +321,17 @@ AUTH COMMANDS:
 
 READ COMMANDS (read-only by default, bounded & paginated):
   dashboard
+  profit summary [--timeframe 7d|30d|yearly|fy]
   customers search [--name Q] [--phone P] [--has-due] [--page N] [--limit N]
   customers get --id CUSTOMER_ID
   customers ledger --id CUSTOMER_ID [--page N] [--limit N]
+  suppliers search [--name Q] [--has-due] [--page N] [--limit N]
   products search [--name Q] [--page N] [--limit N]
   stock movements [--item-id ID] [--page N] [--limit N]
   sales list [--customer-id ID] [--page N] [--limit N]
+  purchases list [--supplier-id ID] [--page N] [--limit N]
   payments list [--customer-id ID] [--page N] [--limit N]
+  expenses list [--category CAT] [--page N] [--limit N]
   labour list [--search Q] [--page N] [--limit N]
   vehicles list
   attachments inspect --file <PATH>
@@ -567,6 +571,57 @@ fn dispatch_db_command(
             let stats = analytics::get_dashboard_stats(conn)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), stats);
         }
+        ["profit", "summary"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let tf = parsed.flags.get("timeframe").map(String::as_str).unwrap_or("30d");
+            let report = analytics::get_advanced_analytics(conn, tf)?;
+            emit_ok(
+                cmd_joined,
+                Some(schema_ver),
+                Some(db_id.to_string()),
+                Some(&paths.data_dir),
+                serde_json::json!({
+                    "timeframe": tf,
+                    "totalRevenuePaise": report.total_revenue_paise,
+                    "costedRevenuePaise": report.costed_revenue_paise,
+                    "uncostedRevenuePaise": report.uncosted_revenue_paise,
+                    "totalCogsPaise": report.total_cogs_paise,
+                    "grossProfitPaise": report.gross_profit_paise,
+                    "grossMarginPct": report.gross_margin_pct,
+                    "operatingExpensesPaise": report.operating_expenses_paise,
+                    "netProfitPaise": report.net_profit_paise,
+                    "totalReceivablesPaise": report.total_receivables_paise,
+                    "supplierPayablesPaise": report.supplier_payables_paise,
+                }),
+            );
+        }
+        ["suppliers", "search"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let search = parsed
+                .flags
+                .get("name")
+                .or_else(|| parsed.flags.get("phone"))
+                .or_else(|| parsed.flags.get("q"))
+                .cloned();
+            let page = parse_opt_i64(parsed, "page")?.unwrap_or(1).max(1);
+            let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(20).clamp(1, 50);
+            let res = customers::list_parties(
+                conn,
+                &CustomerListFilter {
+                    has_due: if parsed.bools.contains("has-due") { Some(true) } else { None },
+                    search,
+                    start_date: None,
+                    end_date: None,
+                    selector: Some(false),
+                    page: Some(page),
+                    limit: Some(limit),
+                },
+                Some("SUPPLIER"),
+            )?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
         ["customers", "search"] => {
             let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
             auth::require_agent_session(conn, &tok, "read")?;
@@ -701,6 +756,34 @@ fn dispatch_db_command(
                     limit: Some(limit),
                 },
             )?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["purchases", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let page = parse_opt_i64(parsed, "page")?.unwrap_or(1).max(1);
+            let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(25).clamp(1, 50);
+            let res = ledger::list_transactions(
+                conn,
+                &TransactionFilter {
+                    customer_id: parsed.flags.get("supplier-id").cloned(),
+                    start_date: parsed.flags.get("start-date").cloned(),
+                    end_date: parsed.flags.get("end-date").cloned(),
+                    only_payments: Some(false),
+                    category: Some("PURCHASE".into()),
+                    page: Some(page),
+                    limit: Some(limit),
+                },
+            )?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["expenses", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let page = parse_opt_i64(parsed, "page")?.unwrap_or(1).max(1);
+            let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(25).clamp(1, 50);
+            let cat = parsed.flags.get("category").map(String::as_str);
+            let res = expenses::list_expenses(conn, cat, None, None, page, limit)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
         }
         ["payments", "list"] => {

@@ -1,7 +1,7 @@
 [package]
 name = "aquasync-business-desktop"
-version = "1.1.0"
-description = "AquaSync Business Desktop V1.1 — Secure AI-Ready Business Accounting, Inventory & Workforce Suite"
+version = "1.2.0"
+description = "AquaSync Business Desktop V1.2 — Connected Business Logic, MWA/FIFO Inventory Costing & Financial Accuracy"
 authors = ["AquaSync"]
 edition = "2021"
 

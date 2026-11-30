@@ -1,7 +1,8 @@
-//! Analytics service — Dashboard KPIs and Advanced Business Intelligence.
+//! Analytics service — Dashboard KPIs and Advanced Business Intelligence (V1.2).
 //!
 //! All currency values are integer `i64` paise; all IST boundaries use `chrono_tz::Asia::Kolkata`.
 //! Uses single-pass covering-index queries and partial indexes so 3.325M+ rows stay fast.
+//! Excludes reversed rows (`is_reversed = 1 OR doc_kind = 'REVERSAL'`) from revenue/COGS/top-N.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -33,6 +34,18 @@ fn fetch_recent_limit(conn: &Connection, sql: &str, load_items: bool) -> AppResu
                 receipt_attachment_id: r.get(11)?,
                 items: Vec::new(),
                 created_at: r.get(12)?,
+                doc_kind: r.get(13)?,
+                is_reversed: r.get::<_, i64>(14)? != 0,
+                reversal_of_tx_id: r.get(15)?,
+                linked_sale_tx_id: r.get(16)?,
+                subtotal_paise: r.get(17)?,
+                discount_paise: r.get(18)?,
+                outward_freight_paise: r.get(19)?,
+                inward_freight_paise: r.get(20)?,
+                total_cogs_paise: r.get(21)?,
+                gross_profit_paise: r.get(22)?,
+                cost_status: r.get(23)?,
+                item_links: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -42,7 +55,7 @@ fn fetch_recent_limit(conn: &Connection, sql: &str, load_items: bool) -> AppResu
             "SELECT name, qty_milli, price_paise FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC",
         )?;
         for rec in &mut rows {
-            if rec.category == "SALE" {
+            if rec.category != "PAYMENT" {
                 rec.items = item_stmt
                     .query_map([&rec.id], |ir| {
                         Ok(TransactionItemDto {
@@ -64,7 +77,6 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
     let (month_start, _) = ist_month_range_ms(now);
     let (year_start, _) = ist_year_range_ms(now);
 
-    // Single pass over covering index idx_tx_analytics_cov for daily/monthly/yearly totals
     let (daily_sales_paise, monthly_sales_paise, yearly_sales_paise): (i64, i64, i64) =
         conn.query_row(
             "SELECT
@@ -73,47 +85,95 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
                 COALESCE(SUM(amount_paise), 0)
              FROM transactions
              WHERE category = 'SALE' AND transaction_type = 'sent'
+               AND is_reversed = 0 AND doc_kind != 'REVERSAL'
                AND tx_date_epoch_ms BETWEEN ?3 AND ?4",
             params![day_start, month_start, year_start, now_ms],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
-    let total_receivables_paise: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(current_due_paise), 0) FROM customers WHERE current_due_paise > 0",
-        [],
-        |r| r.get(0),
+    // Subtract sales returns in current month for net COGS & GP on dashboard
+    let (month_cogs_sales, month_gp_sales, uncosted_sales_count): (i64, i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(total_cogs_paise), 0),
+            COALESCE(SUM(gross_profit_paise), 0),
+            COALESCE(SUM(CASE WHEN cost_status IN ('MISSING_COST','LEGACY_UNTRACKED','PARTIAL_COST') THEN 1 ELSE 0 END), 0)
+         FROM transactions
+         WHERE category = 'SALE' AND transaction_type = 'sent'
+           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
+           AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
+        params![month_start, now_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
 
-    let low_stock_alert_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM inventory_items
-         WHERE is_archived = 0 AND current_stock_milli <= minimum_stock_milli",
+    let (month_ret_cogs, month_ret_gp): (i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(total_cogs_paise), 0), COALESCE(SUM(gross_profit_paise), 0)
+             FROM transactions
+             WHERE category = 'SALES_RETURN' AND is_reversed = 0
+               AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
+            params![month_start, now_ms],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0));
+
+    let total_cogs_paise = (month_cogs_sales - month_ret_cogs).max(0);
+    let gross_profit_paise = month_gp_sales + month_ret_gp;
+
+    let (total_receivables_paise, total_supplier_payables_paise): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN supplier_payable_paise > 0 THEN supplier_payable_paise ELSE 0 END), 0)
+         FROM customers",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    // Top 5 recent sales without full-table COUNT(*)
+    let (low_stock_alert_count, total_stock_value_paise): (i64, i64) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN current_stock_milli <= minimum_stock_milli THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(total_stock_value_paise), 0)
+         FROM inventory_items
+         WHERE is_archived = 0",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let monthly_expenses_paise: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE expense_date_epoch_ms BETWEEN ?1 AND ?2",
+            params![month_start, now_ms],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
     let recent_sales = fetch_recent_limit(
         conn,
         "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
                 t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
+                t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
+                t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
+                t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
-         WHERE t.category = 'SALE'
+         WHERE t.category = 'SALE' AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
          ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC, t.id DESC
          LIMIT 5",
         true,
     )?;
 
-    // Top 5 recent payments using partial index idx_tx_cashflow_partial without COUNT(*)
     let recent_payments = fetch_recent_limit(
         conn,
         "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
                 t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
+                t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
+                t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
+                t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
-         WHERE t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0)
+         WHERE (t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))
+           AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
          ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC, t.id DESC
          LIMIT 5",
         false,
@@ -127,6 +187,12 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
         low_stock_alert_count,
         recent_sales,
         recent_payments,
+        total_cogs_paise,
+        gross_profit_paise,
+        total_stock_value_paise,
+        total_supplier_payables_paise,
+        monthly_expenses_paise,
+        uncosted_sales_count,
     })
 }
 
@@ -169,16 +235,20 @@ fn ist_year_bounds_ms(year: i32) -> AppResult<(i64, i64)> {
 #[derive(Default)]
 struct AnalyticsAggregates {
     total_revenue_paise: i64,
+    costed_revenue_paise: i64,
+    total_cogs_paise: i64,
+    gross_profit_paise: i64,
     purchase_in_paise: i64,
     sale_paid_in_paise: i64,
     sale_paid_out_paise: i64,
     labour_paid_paise: i64,
+    labour_advances_paise: i64,
+    operating_expenses_paise: i64,
+    // bucket tuple: (revenue, expenses, profit_contribution)
     year_buckets: HashMap<String, (i64, i64)>,
     day_buckets: HashMap<String, (i64, i64)>,
 }
 
-/// Computes range KPIs, daily buckets, and yearly monthly buckets in a single covering-index pass
-/// over `transactions` (SALE) and a single range-indexed pass over `labour_payments`.
 fn query_analytics_aggregates(
     conn: &Connection,
     range_start_ms: i64,
@@ -196,16 +266,24 @@ fn query_analytics_aggregates(
     let scan_start_ms = range_start_ms.min(yr_start_ms);
     let scan_end_ms = range_end_ms.max(yr_end_ms);
 
+    // 1. Scan transactions (excluding reversed rows & REVERSAL docs)
     let mut stmt = conn.prepare(
         "SELECT tx_date,
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND transaction_type='received' THEN amount_paise ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='sent' AND cost_status='COSTED' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='sent' THEN total_cogs_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALE' AND transaction_type='sent' THEN gross_profit_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALES_RETURN' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALES_RETURN' THEN total_cogs_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALES_RETURN' THEN gross_profit_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALE' AND transaction_type='sent' THEN total_cogs_paise ELSE 0 END), 0)
          FROM transactions
-         WHERE category = 'SALE' AND transaction_type IN ('sent', 'received')
+         WHERE category IN ('SALE', 'SALES_RETURN')
+           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
            AND tx_date_epoch_ms BETWEEN ?1 AND ?2
          GROUP BY tx_date",
     )?;
@@ -227,28 +305,55 @@ fn query_analytics_aggregates(
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
             ))
         },
     )?;
     for r in rows {
-        let (tx_date, r_rev, r_pur, r_pin, r_pout, y_rev, y_pur) = r?;
-        agg.total_revenue_paise += r_rev;
+        let (
+            tx_date,
+            r_rev,
+            r_pur,
+            r_pin,
+            r_pout,
+            r_costed_rev,
+            r_cogs,
+            r_gp,
+            ret_rev,
+            ret_cogs,
+            ret_gp,
+            y_rev,
+            y_cogs,
+        ) = r?;
+
+        let net_rev = r_rev - ret_rev;
+        let net_cogs = r_cogs - ret_cogs;
+        agg.total_revenue_paise += net_rev;
+        agg.costed_revenue_paise += (r_costed_rev - ret_rev).max(0);
+        agg.total_cogs_paise += net_cogs;
+        agg.gross_profit_paise += r_gp + ret_gp;
         agg.purchase_in_paise += r_pur;
         agg.sale_paid_in_paise += r_pin;
         agg.sale_paid_out_paise += r_pout;
 
-        if include_daily && (r_rev != 0 || r_pur != 0) {
+        if include_daily && (net_rev != 0 || r_pur != 0 || net_cogs != 0) {
             let de = agg.day_buckets.entry(tx_date.clone()).or_insert((0, 0));
-            de.0 += r_rev;
-            de.1 += r_pur;
+            de.0 += net_rev;
+            de.1 += net_cogs + r_pur;
         }
-        if (y_rev != 0 || y_pur != 0) && tx_date.len() >= 7 {
+        if (y_rev != 0 || y_cogs != 0) && tx_date.len() >= 7 {
             let ye = agg.year_buckets.entry(tx_date[..7].to_string()).or_insert((0, 0));
             ye.0 += y_rev;
-            ye.1 += y_pur;
+            ye.1 += y_cogs;
         }
     }
 
+    // 2. Scan labour_payments
     let min_date_str = if start_date_str < yr_start_str {
         start_date_str
     } else {
@@ -260,13 +365,52 @@ fn query_analytics_aggregates(
          WHERE paid_at >= ?1 AND paid_at < ?2
          GROUP BY dy",
     )?;
-    let lab_rows = lab_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
+    for r in lab_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    for r in lab_rows {
+    })? {
         let (dy, amt) = r?;
         if dy.as_str() >= start_date_str && dy.as_str() <= end_date_str {
             agg.labour_paid_paise += amt;
+            if include_daily {
+                let de = agg.day_buckets.entry(dy.clone()).or_insert((0, 0));
+                de.1 += amt;
+            }
+        }
+        if dy.as_str() >= yr_start_str && dy.as_str() <= yr_end_str && dy.len() >= 7 {
+            let ye = agg.year_buckets.entry(dy[..7].to_string()).or_insert((0, 0));
+            ye.1 += amt;
+        }
+    }
+
+    // 3. Scan labour_advance_entries (included in cash out)
+    let mut adv_stmt = conn.prepare(
+        "SELECT entry_date, COALESCE(SUM(amount_paise), 0)
+         FROM labour_advance_entries
+         WHERE entry_date >= ?1 AND entry_date < ?2
+         GROUP BY entry_date",
+    )?;
+    for r in adv_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (dy, amt) = r?;
+        if dy.as_str() >= start_date_str && dy.as_str() <= end_date_str {
+            agg.labour_advances_paise += amt;
+        }
+    }
+
+    // 4. Scan operating expenses (V1.2 expenses table)
+    let mut exp_stmt = conn.prepare(
+        "SELECT expense_date, COALESCE(SUM(amount_paise), 0)
+         FROM expenses
+         WHERE expense_date >= ?1 AND expense_date < ?2
+         GROUP BY expense_date",
+    )?;
+    for r in exp_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })? {
+        let (dy, amt) = r?;
+        if dy.as_str() >= start_date_str && dy.as_str() <= end_date_str {
+            agg.operating_expenses_paise += amt;
             if include_daily {
                 let de = agg.day_buckets.entry(dy.clone()).or_insert((0, 0));
                 de.1 += amt;
@@ -291,11 +435,30 @@ pub fn get_advanced_analytics(
     let end_date_str = today.format("%Y-%m-%d").to_string();
     let (_, now_end_ms) = ist_day_bounds_ms(today)?;
 
+    let fy_start_month: u32 = conn
+        .query_row(
+            "SELECT financial_year_start_month FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(4)
+        .clamp(1, 12) as u32;
+
     let (range_start_ms, start_date_str, days_count, use_monthly_trend) = match timeframe {
         "7d" => {
             let start_date = today - Duration::days(6);
             let (s_ms, _) = ist_day_bounds_ms(start_date)?;
             (s_ms, start_date.format("%Y-%m-%d").to_string(), 7i64, false)
+        }
+        "fy" => {
+            let fy_year = if today.month() >= fy_start_month {
+                today.year()
+            } else {
+                today.year() - 1
+            };
+            let fy_start = NaiveDate::from_ymd_opt(fy_year, fy_start_month, 1).unwrap();
+            let (s_ms, _) = ist_day_bounds_ms(fy_start)?;
+            (s_ms, fy_start.format("%Y-%m-%d").to_string(), 12i64, true)
         }
         "yearly" | "12m" => {
             let jan1 = NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap();
@@ -329,35 +492,46 @@ pub fn get_advanced_analytics(
     )?;
 
     let total_revenue_paise = agg.total_revenue_paise;
+    let total_cogs_paise = agg.total_cogs_paise;
+    let gross_profit_paise = agg.gross_profit_paise;
+    let costed_revenue_paise = agg.costed_revenue_paise;
+    let uncosted_revenue_paise = total_revenue_paise.saturating_sub(costed_revenue_paise);
+    let operating_expenses_paise = agg.operating_expenses_paise;
+    let labour_paid = agg.labour_paid_paise;
+    let labour_advances_paise = agg.labour_advances_paise;
     let purchase_in = agg.purchase_in_paise;
     let sale_paid_in = agg.sale_paid_in_paise;
     let sale_paid_out = agg.sale_paid_out_paise;
-    let labour_paid = agg.labour_paid_paise;
 
-    let (pay_in, pay_out): (i64, i64) = conn.query_row(
+    let (pay_in, pay_out, pur_paid_in_cash): (i64, i64, i64) = conn.query_row(
         "SELECT
-            COALESCE(SUM(CASE WHEN transaction_type='received' THEN amount_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
+                              WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
          FROM transactions
-         WHERE category = 'PAYMENT' AND transaction_type IN ('received', 'paid', 'sent')
+         WHERE category IN ('PAYMENT','PURCHASE')
+           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
            AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
         params![range_start_ms, now_end_ms],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
 
-    let total_expenses_paise = purchase_in + labour_paid;
-    let net_profit_paise = total_revenue_paise - total_expenses_paise;
+    let total_expenses_paise = purchase_in + labour_paid + operating_expenses_paise + total_cogs_paise;
+    let net_profit_paise = gross_profit_paise - labour_paid - operating_expenses_paise;
     let cash_in_paise = pay_in + sale_paid_in;
-    let cash_out_paise = pay_out + sale_paid_out + labour_paid;
+    let cash_out_paise =
+        pay_out + sale_paid_out + pur_paid_in_cash + labour_paid + labour_advances_paise + operating_expenses_paise;
     let current_cash_flow_paise = cash_in_paise - cash_out_paise;
 
-    let (total_receivables_paise, total_payables_paise): (i64, i64) = conn.query_row(
+    let (total_receivables_paise, total_payables_paise, supplier_payables_paise): (i64, i64, i64) = conn.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0)
+            COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN supplier_payable_paise > 0 THEN supplier_payable_paise ELSE 0 END), 0)
          FROM customers",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
 
     let mut yearly_report = Vec::with_capacity(12);
@@ -405,12 +579,13 @@ pub fn get_advanced_analytics(
         pts
     };
 
-    // Transaction-first CTE for Top 5 customers in range (avoids 25k x 2M nested scan)
+    // Strict range Top 5 Customers (never falls back to all-time on empty timeframe!)
     let mut stmt_top_c = conn.prepare(
         "WITH range_cust AS (
             SELECT customer_id, SUM(amount_paise) AS range_rev
             FROM transactions
             WHERE category = 'SALE' AND transaction_type = 'sent'
+              AND is_reversed = 0 AND doc_kind != 'REVERSAL'
               AND tx_date_epoch_ms BETWEEN ?1 AND ?2
             GROUP BY customer_id
             ORDER BY range_rev DESC
@@ -421,7 +596,7 @@ pub fn get_advanced_analytics(
          JOIN customers c ON c.id = rc.customer_id
          ORDER BY rc.range_rev DESC",
     )?;
-    let mut top_customers = stmt_top_c
+    let top_customers = stmt_top_c
         .query_map(params![range_start_ms, now_end_ms], |r| {
             Ok(CustomerInsightPoint {
                 id: r.get(0)?,
@@ -431,23 +606,6 @@ pub fn get_advanced_analytics(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
-
-    if top_customers.is_empty() {
-        let mut fb = conn.prepare(
-            "SELECT id, name, total_purchase_paise, current_due_paise
-             FROM customers ORDER BY total_purchase_paise DESC LIMIT 5",
-        )?;
-        top_customers = fb
-            .query_map([], |r| {
-                Ok(CustomerInsightPoint {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    total_purchase_paise: r.get(2)?,
-                    current_due_paise: r.get(3)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-    }
 
     let mut stmt_pending = conn.prepare(
         "SELECT id, name, total_purchase_paise, current_due_paise
@@ -469,11 +627,12 @@ pub fn get_advanced_analytics(
 
     let mut stmt_prod = conn.prepare(
         "SELECT ti.name,
-                COALESCE(SUM((ti.qty_milli * ti.price_paise + 500) / 1000), 0) AS rev,
+                COALESCE(SUM((ti.qty_milli * ti.price_paise + 500) / 1000 - ti.discount_paise), 0) AS rev,
                 COALESCE(SUM(ti.qty_milli), 0) AS sold_milli
          FROM transactions t
          JOIN transaction_items ti ON ti.transaction_id = t.id
          WHERE t.category = 'SALE' AND t.transaction_type = 'sent'
+           AND t.is_reversed = 0 AND t.doc_kind != 'REVERSAL'
            AND t.tx_date_epoch_ms BETWEEN ?1 AND ?2
          GROUP BY LOWER(ti.name)
          ORDER BY rev DESC",
@@ -496,12 +655,15 @@ pub fn get_advanced_analytics(
     };
 
     let total_payments_received_paise = cash_in_paise;
-    let total_payments_given_paise = pay_out + sale_paid_out;
+    let total_payments_given_paise = pay_out + sale_paid_out + pur_paid_in_cash;
 
     let mut stmt_methods = conn.prepare(
-        "SELECT COALESCE(payment_method, 'cash') AS method, COALESCE(SUM(amount_paise), 0) AS total
+        "SELECT COALESCE(payment_method, 'cash') AS method,
+                COALESCE(SUM(CASE WHEN category='PAYMENT' THEN amount_paise ELSE paid_amount_paise END), 0) AS total
          FROM transactions
-         WHERE category = 'PAYMENT' AND transaction_type = 'received'
+         WHERE ((category = 'PAYMENT' AND transaction_type = 'received')
+             OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))
+           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
            AND tx_date_epoch_ms BETWEEN ?1 AND ?2
          GROUP BY COALESCE(payment_method, 'cash')
          ORDER BY total DESC",
@@ -515,6 +677,11 @@ pub fn get_advanced_analytics(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    let gross_margin_pct = if total_revenue_paise > 0 {
+        ((gross_profit_paise as f64 / total_revenue_paise as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
     let profit_margin_pct = if total_revenue_paise > 0 {
         ((net_profit_paise as f64 / total_revenue_paise as f64) * 1000.0).round() / 10.0
     } else {
@@ -559,5 +726,13 @@ pub fn get_advanced_analytics(
         profit_margin_pct,
         receivable_ratio_pct,
         cash_flow_status,
+        total_cogs_paise,
+        gross_profit_paise,
+        gross_margin_pct,
+        costed_revenue_paise,
+        uncosted_revenue_paise,
+        operating_expenses_paise,
+        labour_advances_paise,
+        supplier_payables_paise,
     })
 }

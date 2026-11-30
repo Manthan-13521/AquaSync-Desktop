@@ -551,6 +551,7 @@ fn test_business_profile_exports_and_gst_invoice_pdf() {
             auto_backup_enabled: None,
             backup_dir: None,
             backup_retention_days: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -917,7 +918,7 @@ fn test_persistence_across_restart_and_audit_log() {
             .with_conn(|conn| {
                 let schema_ver: i64 =
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-                assert_eq!(schema_ver, 4);
+                assert_eq!(schema_ver, 5);
                 let list = customers::list_customers(
                     conn,
                     &CustomerListFilter {

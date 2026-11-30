@@ -8,6 +8,7 @@ pub const INITIAL_MIGRATION_SQL: &str = include_str!("../migrations/001_initial.
 pub const PERF_INDEXES_MIGRATION_SQL: &str = include_str!("../migrations/002_perf_indexes.sql");
 pub const ANALYTICS_COV_MIGRATION_SQL: &str = include_str!("../migrations/003_analytics_cov.sql");
 pub const V1_1_AI_MIGRATION_SQL: &str = include_str!("../migrations/004_v1_1_ai_automation.sql");
+pub const V1_2_BUSINESS_LOGIC_SQL: &str = include_str!("../migrations/005_v1_2_business_logic.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -137,7 +138,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 4;
+    const TARGET_VERSION: i64 = 5;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -153,6 +154,9 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
             }
         }
 
+        // Disable FK enforcement outside transaction so v5 table rebuilds can proceed safely;
+        // restored and verified immediately after commit.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let tx = conn.transaction()?;
         if current_version < 1 {
             tx.execute_batch(INITIAL_MIGRATION_SQL)?;
@@ -196,7 +200,25 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 rusqlite::params![4, "004_v1_1_ai_automation", now_str],
             )?;
         }
+        if current_version < 5 {
+            tx.execute_batch(V1_2_BUSINESS_LOGIC_SQL)?;
+            let now_str = Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE app_metadata SET value = '1.2.0' WHERE key = 'app_version'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![5, "005_v1_2_business_logic", now_str],
+            )?;
+        }
         tx.commit()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        if !verify_foreign_keys(conn)? {
+            return Err(AppError::DatabaseCorrupted(
+                "Foreign key integrity verification failed after schema migration".into(),
+            ));
+        }
     }
 
     // Defensive check in case v4 table exists without instance id

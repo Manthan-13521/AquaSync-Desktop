@@ -1,13 +1,20 @@
-//! Inventory & Stock service — CRUD, IN/OUT movements, optimistic concurrency, audit log.
+//! Inventory & Stock service — CRUD, IN/OUT movements, MWA/FIFO costing integration,
+//! optimistic concurrency, opening cost confirmation, and audit log.
 //!
 //! Quantities are stored as integer `i64` milli-units (`1000` = `1.000` unit).
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CreateStockItemInput, InventoryItemRecord, InventoryKpis, InventoryMovementRecord,
-    InventoryPageResponse, PaginatedResponse, StockMovementInput, UpdateStockItemInput,
+    AssignLegacyCostInput, CreateStockItemInput, CreateStockItemV2Input, InventoryItemRecord,
+    InventoryKpis, InventoryMovementRecord, InventoryPageResponse, PaginatedResponse,
+    StockMovementInput, StockMovementV2Input, UpdateStockItemInput, UpdateStockItemV2Input,
 };
-use crate::services::ist_today_range_ms;
+use crate::services::costing::{
+    apply_stock_movement_in_tx as costing_apply_in_tx, assign_legacy_opening_cost_in_tx,
+    record_opening_stock_in_tx, replay_item_chronology_in_tx,
+    StockMovementInput as CostingMovementInput,
+};
+use crate::services::{ist_today_range_ms, parse_tx_date};
 use chrono::Utc;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 
@@ -20,6 +27,22 @@ const VALID_REASONS: &[&str] = &[
     "WASTAGE",
     "RETURN",
     "ADJUSTMENT",
+    "SALES_RETURN",
+    "SALES_RETURN_DAMAGED",
+    "PURCHASE_RETURN",
+    "PRODUCTION",
+    "REVERSAL",
+];
+
+const VALID_ITEM_TYPES: &[&str] = &[
+    "FINISHED_GOOD",
+    "RAW_MATERIAL",
+    "COMPONENT",
+    "CONSUMABLE",
+    "PACKAGING",
+    "TRADED_GOOD",
+    "SERVICE",
+    "OTHER",
 ];
 
 fn validate_reason(reason: &str) -> AppResult<String> {
@@ -35,9 +58,22 @@ fn validate_reason(reason: &str) -> AppResult<String> {
     }
 }
 
+fn validate_item_type(raw: &str) -> AppResult<String> {
+    let norm = raw.trim().to_uppercase();
+    if VALID_ITEM_TYPES.contains(&norm.as_str()) {
+        Ok(norm)
+    } else {
+        Err(AppError::Validation(format!(
+            "Invalid item type '{}'",
+            raw
+        )))
+    }
+}
+
 pub fn get_inventory_item(conn: &Connection, id: &str) -> AppResult<InventoryItemRecord> {
     conn.query_row(
-        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at
+        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at,
+                item_type, hsn_code, default_gst_bps, default_sell_price_paise, avg_cost_paise, total_stock_value_paise
          FROM inventory_items WHERE id = ?1 AND is_archived = 0",
         [id],
         |r| {
@@ -51,6 +87,12 @@ pub fn get_inventory_item(conn: &Connection, id: &str) -> AppResult<InventoryIte
                 minimum_stock_milli: r.get(6)?,
                 version: r.get(7)?,
                 updated_at: r.get(8)?,
+                item_type: r.get(9)?,
+                hsn_code: r.get(10)?,
+                default_gst_bps: r.get(11)?,
+                default_sell_price_paise: r.get(12)?,
+                avg_cost_paise: r.get(13)?,
+                total_stock_value_paise: r.get(14)?,
             })
         },
     )
@@ -98,7 +140,8 @@ pub fn get_inventory_page(
     page_params.push(SqlValue::Integer(offset));
 
     let sql = format!(
-        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at
+        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at,
+                item_type, hsn_code, default_gst_bps, default_sell_price_paise, avg_cost_paise, total_stock_value_paise
          FROM inventory_items
          {where_sql}
          ORDER BY updated_at DESC, name_lower ASC
@@ -117,22 +160,37 @@ pub fn get_inventory_page(
                 minimum_stock_milli: r.get(6)?,
                 version: r.get(7)?,
                 updated_at: r.get(8)?,
+                item_type: r.get(9)?,
+                hsn_code: r.get(10)?,
+                default_gst_bps: r.get(11)?,
+                default_sell_price_paise: r.get(12)?,
+                avg_cost_paise: r.get(13)?,
+                total_stock_value_paise: r.get(14)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let (total_products, healthy, near_minimum, low_stock, out_of_stock): (i64, i64, i64, i64, i64) =
-        conn.query_row(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli >= (minimum_stock_milli * 125 / 100) THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli >= minimum_stock_milli AND current_stock_milli < (minimum_stock_milli * 125 / 100) THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli < minimum_stock_milli THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN current_stock_milli <= 0 THEN 1 ELSE 0 END), 0)
-             FROM inventory_items WHERE is_archived = 0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+    let (
+        total_products,
+        healthy,
+        near_minimum,
+        low_stock,
+        out_of_stock,
+        total_stock_value_paise,
+        uncosted_items_count,
+    ): (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli >= (minimum_stock_milli * 125 / 100) THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli >= minimum_stock_milli AND current_stock_milli < (minimum_stock_milli * 125 / 100) THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND current_stock_milli < minimum_stock_milli THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN current_stock_milli <= 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(total_stock_value_paise), 0),
+            COALESCE(SUM(CASE WHEN current_stock_milli > 0 AND total_stock_value_paise = 0 THEN 1 ELSE 0 END), 0)
+         FROM inventory_items WHERE is_archived = 0",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
 
     let (day_start, now_ms) = ist_today_range_ms(Utc::now());
     let todays_consumption_milli: i64 = conn.query_row(
@@ -158,6 +216,8 @@ pub fn get_inventory_page(
             low_stock,
             out_of_stock,
             todays_consumption_milli,
+            total_stock_value_paise,
+            uncosted_items_count,
         },
         total,
         page,
@@ -238,9 +298,78 @@ pub fn create_inventory_item_in_tx(
     get_inventory_item(conn, &id)
 }
 
+pub fn create_inventory_item_v2(
+    conn: &mut Connection,
+    input: CreateStockItemV2Input,
+) -> AppResult<InventoryItemRecord> {
+    let item_type = match input.item_type.as_deref() {
+        Some(t) if !t.trim().is_empty() => validate_item_type(t)?,
+        _ => "FINISHED_GOOD".to_string(),
+    };
+    let hsn_code = input.hsn_code.as_deref().unwrap_or("").trim().to_string();
+    let default_gst_bps = input.default_gst_bps.unwrap_or(0).clamp(0, 10_000);
+    let default_sell_price_paise = input.default_sell_price_paise.unwrap_or(0).max(0);
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let created = create_inventory_item_in_tx(
+        &tx,
+        CreateStockItemInput {
+            name: input.name,
+            sku: input.sku,
+            category: input.category,
+            unit: input.unit,
+            minimum_stock_milli: input.minimum_stock_milli,
+        },
+    )?;
+
+    tx.execute(
+        "UPDATE inventory_items
+         SET item_type = ?1, hsn_code = ?2, default_gst_bps = ?3, default_sell_price_paise = ?4
+         WHERE id = ?5",
+        params![
+            item_type,
+            hsn_code,
+            default_gst_bps,
+            default_sell_price_paise,
+            created.id
+        ],
+    )?;
+
+    if let Some(opening_qty) = input.opening_stock_milli {
+        if opening_qty > 0 {
+            let cost = input.opening_unit_cost_paise.unwrap_or(0).max(0);
+            let (d_str, d_ms) = parse_tx_date(None)?;
+            record_opening_stock_in_tx(&tx, &created.id, opening_qty, cost, &d_str, d_ms)?;
+        }
+    }
+
+    tx.commit()?;
+    get_inventory_item(conn, &created.id)
+}
+
 pub fn update_inventory_item(
     conn: &Connection,
     input: UpdateStockItemInput,
+) -> AppResult<InventoryItemRecord> {
+    update_inventory_item_v2(
+        conn,
+        UpdateStockItemV2Input {
+            id: input.id,
+            name: input.name,
+            category: input.category,
+            unit: input.unit,
+            minimum_stock_milli: input.minimum_stock_milli,
+            item_type: None,
+            hsn_code: None,
+            default_gst_bps: None,
+            default_sell_price_paise: None,
+        },
+    )
+}
+
+pub fn update_inventory_item_v2(
+    conn: &Connection,
+    input: UpdateStockItemV2Input,
 ) -> AppResult<InventoryItemRecord> {
     let existing = get_inventory_item(conn, &input.id)?;
     let name = input
@@ -266,12 +395,28 @@ pub fn update_inventory_item(
             "Minimum stock threshold cannot be negative".into(),
         ));
     }
+    let item_type = match input.item_type.as_deref() {
+        Some(t) if !t.trim().is_empty() => validate_item_type(t)?,
+        _ => existing.item_type,
+    };
+    let hsn_code = input.hsn_code.unwrap_or(existing.hsn_code).trim().to_string();
+    let default_gst_bps = input
+        .default_gst_bps
+        .unwrap_or(existing.default_gst_bps)
+        .clamp(0, 10_000);
+    let default_sell_price_paise = input
+        .default_sell_price_paise
+        .unwrap_or(existing.default_sell_price_paise)
+        .max(0);
+
     let now_str = Utc::now().to_rfc3339();
     conn.execute(
         "UPDATE inventory_items
          SET name = ?1, name_lower = ?2, category = ?3, category_lower = ?4,
-             unit = ?5, minimum_stock_milli = ?6, updated_at = ?7
-         WHERE id = ?8 AND is_archived = 0",
+             unit = ?5, minimum_stock_milli = ?6,
+             item_type = ?7, hsn_code = ?8, default_gst_bps = ?9, default_sell_price_paise = ?10,
+             updated_at = ?11
+         WHERE id = ?12 AND is_archived = 0",
         params![
             name,
             name.to_lowercase(),
@@ -279,6 +424,10 @@ pub fn update_inventory_item(
             category.to_lowercase(),
             unit,
             min_stock,
+            item_type,
+            hsn_code,
+            default_gst_bps,
+            default_sell_price_paise,
             now_str,
             input.id
         ],
@@ -286,20 +435,31 @@ pub fn update_inventory_item(
     get_inventory_item(conn, &input.id)
 }
 
-fn apply_stock_movement(
+pub fn assign_legacy_opening_cost(
     conn: &mut Connection,
-    input: StockMovementInput,
+    input: AssignLegacyCostInput,
+) -> AppResult<InventoryItemRecord> {
+    let (d_str, d_ms) = parse_tx_date(input.date.as_deref())?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    assign_legacy_opening_cost_in_tx(&tx, &input.item_id, input.unit_cost_paise, &d_str, d_ms)?;
+    tx.commit()?;
+    get_inventory_item(conn, &input.item_id)
+}
+
+fn apply_stock_movement_v2(
+    conn: &mut Connection,
+    input: StockMovementV2Input,
     is_in: bool,
 ) -> AppResult<InventoryItemRecord> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let item = apply_stock_movement_in_tx(&tx, input, is_in)?;
+    let item = apply_stock_movement_v2_in_tx(&tx, input, is_in)?;
     tx.commit()?;
     Ok(item)
 }
 
-pub fn apply_stock_movement_in_tx(
-    conn: &Connection,
-    input: StockMovementInput,
+pub fn apply_stock_movement_v2_in_tx(
+    tx: &Connection,
+    input: StockMovementV2Input,
     is_in: bool,
 ) -> AppResult<InventoryItemRecord> {
     if input.quantity_milli <= 0 {
@@ -316,14 +476,15 @@ pub fn apply_stock_movement_in_tx(
         .take(500)
         .collect::<String>();
 
-    let row: Option<(i64, i64)> = conn
+    let row: Option<(i64, i64, i64)> = tx
         .query_row(
-            "SELECT current_stock_milli, version FROM inventory_items WHERE id = ?1 AND is_archived = 0",
+            "SELECT current_stock_milli, version, avg_cost_paise
+             FROM inventory_items WHERE id = ?1 AND is_archived = 0",
             [&input.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((prev_stock, cur_version)) = row else {
+    let Some((_, cur_version, cur_avg_cost)) = row else {
         return Err(AppError::NotFound("Inventory item not found".into()));
     };
 
@@ -336,81 +497,124 @@ pub fn apply_stock_movement_in_tx(
         }
     }
 
-    let new_stock = if is_in {
-        prev_stock
-            .checked_add(input.quantity_milli)
-            .ok_or_else(|| AppError::Validation("Stock quantity overflow".into()))?
+    let (mv_date, mv_epoch) = parse_tx_date(input.date.as_deref())?;
+    let prior_max: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(tx_date_epoch_ms), 0) FROM inventory_transactions WHERE item_id = ?1",
+            params![input.item_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let unit_cost = if is_in {
+        input.unit_cost_paise.unwrap_or(cur_avg_cost).max(0)
     } else {
-        if prev_stock < input.quantity_milli {
-            return Err(AppError::InsufficientStock(format!(
-                "Available stock ({:.3}) is less than requested ({:.3})",
-                prev_stock as f64 / 1000.0,
-                input.quantity_milli as f64 / 1000.0
-            )));
-        }
-        prev_stock - input.quantity_milli
+        0
     };
 
-    let now = Utc::now();
-    let now_str = now.to_rfc3339();
-    let now_ms = now.timestamp_millis();
-
-    let updated = conn.execute(
-        "UPDATE inventory_items
-         SET current_stock_milli = ?1, version = version + 1, updated_at = ?2
-         WHERE id = ?3 AND version = ?4 AND is_archived = 0",
-        params![new_stock, now_str, input.item_id, cur_version],
+    costing_apply_in_tx(
+        tx,
+        CostingMovementInput {
+            item_id: input.item_id.clone(),
+            qty_milli_delta: if is_in {
+                input.quantity_milli
+            } else {
+                -input.quantity_milli
+            },
+            unit_cost_paise: unit_cost,
+            exact_value_paise: None,
+            linked_tx_id: None,
+            reason,
+            movement_date: mv_date,
+            movement_date_epoch_ms: mv_epoch,
+            notes,
+        },
     )?;
-    if updated == 0 {
-        return Err(AppError::Conflict(
-            "Concurrent stock modification detected; please retry.".into(),
-        ));
+
+    if prior_max > mv_epoch {
+        replay_item_chronology_in_tx(tx, &input.item_id)?;
     }
 
-    let mv_id = uuid::Uuid::new_v4().to_string();
-    let txn_code = format!(
-        "{}-{}",
-        if is_in { "IN" } else { "OUT" },
-        &mv_id[..8].to_uppercase()
-    );
-    let action = if is_in { "STOCK_IN" } else { "STOCK_OUT" };
+    get_inventory_item(tx, &input.item_id)
+}
 
-    conn.execute(
-        "INSERT INTO inventory_transactions (
-            id, txn_code, item_id, action, reason, quantity_milli,
-            previous_stock_milli, new_stock_milli, notes, created_at, created_at_epoch_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            mv_id,
-            txn_code,
-            input.item_id,
-            action,
-            reason,
-            input.quantity_milli,
-            prev_stock,
-            new_stock,
-            notes,
-            now_str,
-            now_ms
-        ],
-    )?;
-
-    get_inventory_item(conn, &input.item_id)
+pub fn apply_stock_movement_in_tx(
+    conn: &Connection,
+    input: StockMovementInput,
+    is_in: bool,
+) -> AppResult<InventoryItemRecord> {
+    apply_stock_movement_v2_in_tx(
+        conn,
+        StockMovementV2Input {
+            item_id: input.item_id,
+            quantity_milli: input.quantity_milli,
+            unit_cost_paise: None,
+            reason: input.reason,
+            notes: input.notes,
+            date: None,
+            expected_version: input.expected_version,
+        },
+        is_in,
+    )
 }
 
 pub fn stock_in(conn: &mut Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
-    apply_stock_movement(conn, input, true)
+    apply_stock_movement_v2(
+        conn,
+        StockMovementV2Input {
+            item_id: input.item_id,
+            quantity_milli: input.quantity_milli,
+            unit_cost_paise: None,
+            reason: input.reason,
+            notes: input.notes,
+            date: None,
+            expected_version: input.expected_version,
+        },
+        true,
+    )
 }
 
 pub fn stock_out(conn: &mut Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
-    apply_stock_movement(conn, input, false)
+    apply_stock_movement_v2(
+        conn,
+        StockMovementV2Input {
+            item_id: input.item_id,
+            quantity_milli: input.quantity_milli,
+            unit_cost_paise: None,
+            reason: input.reason,
+            notes: input.notes,
+            date: None,
+            expected_version: input.expected_version,
+        },
+        false,
+    )
 }
 
-pub fn stock_in_in_tx(conn: &Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
+pub fn stock_in_v2(
+    conn: &mut Connection,
+    input: StockMovementV2Input,
+) -> AppResult<InventoryItemRecord> {
+    apply_stock_movement_v2(conn, input, true)
+}
+
+pub fn stock_out_v2(
+    conn: &mut Connection,
+    input: StockMovementV2Input,
+) -> AppResult<InventoryItemRecord> {
+    apply_stock_movement_v2(conn, input, false)
+}
+
+pub fn stock_in_in_tx(
+    conn: &Connection,
+    input: StockMovementInput,
+) -> AppResult<InventoryItemRecord> {
     apply_stock_movement_in_tx(conn, input, true)
 }
 
-pub fn stock_out_in_tx(conn: &Connection, input: StockMovementInput) -> AppResult<InventoryItemRecord> {
+pub fn stock_out_in_tx(
+    conn: &Connection,
+    input: StockMovementInput,
+) -> AppResult<InventoryItemRecord> {
     apply_stock_movement_in_tx(conn, input, false)
 }
 
@@ -450,7 +654,8 @@ pub fn get_movement_history(
     let sql = format!(
         "SELECT it.id, it.txn_code, it.item_id, ii.name, it.action, it.reason,
                 it.quantity_milli, it.previous_stock_milli, it.new_stock_milli,
-                it.notes, it.created_at
+                it.notes, it.created_at, it.tx_date, it.unit_cost_paise,
+                it.value_delta_paise, it.stock_value_after_paise, it.linked_transaction_id
          FROM inventory_transactions it
          JOIN inventory_items ii ON ii.id = it.item_id
          {where_sql}
@@ -473,6 +678,11 @@ pub fn get_movement_history(
                 new_stock_milli: r.get(8)?,
                 notes: r.get(9)?,
                 created_at: r.get(10)?,
+                tx_date: r.get(11)?,
+                unit_cost_paise: r.get(12)?,
+                value_delta_paise: r.get(13)?,
+                stock_value_after_paise: r.get(14)?,
+                linked_transaction_id: r.get(15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

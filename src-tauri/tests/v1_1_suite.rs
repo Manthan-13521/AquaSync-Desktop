@@ -30,7 +30,7 @@ fn setup_v1_1_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
@@ -927,33 +927,29 @@ fn test_v1_to_v1_1_schema_migration_preserves_data_and_creates_pre_backup() {
         .unwrap();
         tx.commit().unwrap();
         seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
-        let c = customers::create_customer(
-            &mut conn,
-            CreateCustomerInput {
-                name: "V1 Legacy Customer".into(),
-                phone: Some("9988776655".into()),
-                business_name: None,
-                gst_number: None,
-                address: None,
-            },
+        // Seed legacy V1.0 rows using raw V1.0 SQL (simulating an existing V1.0 database before upgrading)
+        conn.execute(
+            "INSERT INTO customers (
+                id, name, name_lower, phone, business_name, business_name_lower,
+                gst_number, address, total_purchase_paise, total_paid_paise, current_due_paise,
+                created_at, created_at_epoch_ms, updated_at
+             ) VALUES ('legacy_v1_cust', 'V1 Legacy Customer', 'v1 legacy customer', '9988776655', '', '', '', '', 50000, 10000, 40000, '2026-11-28T10:00:00Z', 1795860000000, '2026-11-28T10:00:00Z')",
+            [],
         )
         .unwrap();
-        ledger::create_sale(
-            &mut conn,
-            CreateSaleInput {
-                customer_id: c.id,
-                sale_type: "sent".into(),
-                items: vec![TransactionItemDto {
-                    name: "Legacy Item".into(),
-                    qty_milli: 2000,
-                    price_paise: 25000,
-                }],
-                transportation_cost_paise: 0,
-                paid_amount_paise: 10000,
-                date: Some("2026-11-28".into()),
-                receipt_attachment_id: None,
-                idempotency_key: "legacy_v1_sale_1".into(),
-            },
+        conn.execute(
+            "INSERT INTO transactions (
+                id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
+                amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
+                notes, receipt_attachment_id, idempotency_key, created_at, updated_at
+             ) VALUES ('legacy_v1_tx', 'legacy_v1_cust', '2026-11-28', 1795860000000, 'SALE', 'sent', 50000, 10000, 0, NULL, '', NULL, 'legacy_v1_sale_1', '2026-11-28T10:00:00Z', '2026-11-28T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transaction_items (transaction_id, line_order, name, qty_milli, price_paise)
+             VALUES ('legacy_v1_tx', 0, 'Legacy Item', 2000, 25000)",
+            [],
         )
         .unwrap();
     }
@@ -970,7 +966,7 @@ fn test_v1_to_v1_1_schema_migration_preserves_data_and_creates_pre_backup() {
     state
         .with_conn(|conn| {
             let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-            assert_eq!(ver, 4);
+            assert_eq!(ver, 5);
             let db_id = get_db_instance_id(conn)?;
             assert!(!db_id.is_empty());
             let due: i64 = conn.query_row(

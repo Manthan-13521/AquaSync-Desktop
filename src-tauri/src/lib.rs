@@ -12,7 +12,10 @@ pub mod state;
 pub mod storage;
 
 use crate::models::*;
-use crate::services::{analytics, business, customers, exports, inventory, labour, ledger};
+use crate::services::{
+    analytics, business, customers, engine, expenses, exports, inventory, labour, ledger,
+    parse_tx_date,
+};
 use crate::state::AppState;
 use std::path::PathBuf;
 use tauri::Manager;
@@ -1088,6 +1091,356 @@ fn cmd_get_db_instance_info(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// V1.2 CONNECTED BUSINESS ENGINE, PURCHASES, SUPPLIERS, RETURNS & EXPENSES
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_list_parties(
+    token: String,
+    filter: CustomerListFilter,
+    role_filter: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<PaginatedResponse<CustomerRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::list_parties(conn, &filter, role_filter.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_party(
+    token: String,
+    input: CreatePartyInput,
+    state: tauri::State<AppState>,
+) -> Result<CustomerRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::create_party(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_party_role(
+    token: String,
+    input: UpdatePartyRoleInput,
+    state: tauri::State<AppState>,
+) -> Result<CustomerRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customers::update_party_role(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_post_sale_v2(
+    token: String,
+    input: PostSaleV2Input,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::post_sale_v2(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_post_purchase(
+    token: String,
+    input: CreatePurchaseInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::post_purchase(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_post_sales_return(
+    token: String,
+    input: CreateSalesReturnInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::post_sales_return(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_post_purchase_return(
+    token: String,
+    input: CreatePurchaseReturnInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::post_purchase_return(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_pay_supplier(
+    token: String,
+    input: PaySupplierInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::pay_supplier(conn, input)?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reverse_transaction(
+    token: String,
+    input: ReverseTransactionInput,
+    state: tauri::State<AppState>,
+) -> Result<TransactionRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let res = engine::reverse_transaction(
+                conn,
+                &input.original_tx_id,
+                &input.reason,
+                input.date,
+                &input.idempotency_key,
+            )?;
+            ledger::get_transaction_by_id(conn, &res.tx_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_expense(
+    token: String,
+    expense_date: String,
+    category: String,
+    description: String,
+    amount_paise: i64,
+    payment_method: String,
+    vendor_name: Option<String>,
+    notes: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<expenses::ExpenseRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let (d, ms) = parse_tx_date(Some(&expense_date))?;
+            expenses::create_expense(
+                conn,
+                expenses::CreateExpenseInput {
+                    expense_date: d,
+                    expense_date_epoch_ms: ms,
+                    category: category.trim().to_uppercase(),
+                    description: description.trim().to_string(),
+                    amount_paise,
+                    payment_method: payment_method.trim().to_lowercase(),
+                    vendor_name: vendor_name.unwrap_or_default().trim().to_string(),
+                    receipt_attachment_id: None,
+                    notes: notes.unwrap_or_default().trim().to_string(),
+                },
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_expenses(
+    token: String,
+    category: Option<String>,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    page: Option<i64>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<expenses::ExpenseListResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let s_ms = match start_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(s) => Some(crate::services::ist_start_of_day_epoch_ms(s)?),
+                None => None,
+            };
+            let e_ms = match end_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(e) => Some(crate::services::ist_end_of_day_epoch_ms(e)?),
+                None => None,
+            };
+            expenses::list_expenses(
+                conn,
+                category.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                s_ms,
+                e_ms,
+                page.unwrap_or(1),
+                limit.unwrap_or(50),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_delete_expense(
+    token: String,
+    id: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            expenses::delete_expense(conn, &id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_inventory_item_v2(
+    token: String,
+    input: CreateStockItemV2Input,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::create_inventory_item_v2(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_inventory_item_v2(
+    token: String,
+    input: UpdateStockItemV2Input,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::update_inventory_item_v2(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_assign_legacy_opening_cost(
+    token: String,
+    input: AssignLegacyCostInput,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::assign_legacy_opening_cost(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_stock_in_v2(
+    token: String,
+    input: StockMovementV2Input,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::stock_in_v2(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_stock_out_v2(
+    token: String,
+    input: StockMovementV2Input,
+    state: tauri::State<AppState>,
+) -> Result<InventoryItemRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            inventory::stock_out_v2(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_add_labour_advance_entry(
+    token: String,
+    input: AddLabourAdvanceEntryInput,
+    state: tauri::State<AppState>,
+) -> Result<LabourAdvanceEntryRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::add_labour_advance_entry(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_labour_advance_entries(
+    token: String,
+    labour_id: Option<String>,
+    year_month: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<LabourAdvanceEntryRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            labour::list_labour_advance_entries(conn, labour_id.as_deref(), year_month.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_generate_linked_invoice_pdf(
+    token: String,
+    input: GenerateLinkedInvoiceInput,
+    state: tauri::State<AppState>,
+) -> Result<(ExportResult, InvoiceRecord), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::generate_linked_invoice_pdf(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_next_invoice_number(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            exports::get_next_invoice_number(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1199,6 +1552,28 @@ pub fn run() {
             cmd_save_shortcuts,
             cmd_reset_shortcuts,
             cmd_get_db_instance_info,
+            // V1.2 Connected Business Engine, Purchases, Suppliers, Returns & Expenses
+            cmd_list_parties,
+            cmd_create_party,
+            cmd_update_party_role,
+            cmd_post_sale_v2,
+            cmd_post_purchase,
+            cmd_post_sales_return,
+            cmd_post_purchase_return,
+            cmd_pay_supplier,
+            cmd_reverse_transaction,
+            cmd_create_expense,
+            cmd_list_expenses,
+            cmd_delete_expense,
+            cmd_create_inventory_item_v2,
+            cmd_update_inventory_item_v2,
+            cmd_assign_legacy_opening_cost,
+            cmd_stock_in_v2,
+            cmd_stock_out_v2,
+            cmd_add_labour_advance_entry,
+            cmd_list_labour_advance_entries,
+            cmd_generate_linked_invoice_pdf,
+            cmd_get_next_invoice_number,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AquaSync Business Desktop");

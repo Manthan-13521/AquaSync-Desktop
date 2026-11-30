@@ -11,13 +11,15 @@
 use crate::db::{get_db_instance_id, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AttachmentInfo, CreateCustomerInput, CreateLabourInput, CreatePaymentInput, CreateSaleInput,
-    CreateStockItemInput, CreateVehicleInput, MarkAttendanceInput, PaginatedResponse,
-    PayLabourInput, StockMovementInput, TransactionItemDto, TransactionRecord,
+    AttachmentInfo, CreateCustomerInput, CreateLabourInput, CreatePaymentInput,
+    CreatePurchaseInput, CreatePurchaseReturnInput, CreateSalesReturnInput, CreateStockItemInput,
+    CreateVehicleInput, MarkAttendanceInput, PaginatedResponse, PayLabourInput, PostSaleV2Input,
+    PurchaseItemInputDto, SaleItemV2Input, StockMovementInput,
     UpdateAdvanceInput, UpdateCustomerInput, UpdateLabourInput, UpdateStockItemInput,
 };
 use crate::services::{
-    calc_line_amount_paise, customers, inventory, labour, ledger, parse_tx_date,
+    calc_line_amount_paise, costing, customers, engine, expenses, inventory, labour, ledger,
+    parse_tx_date,
 };
 use crate::storage;
 use chrono::{DateTime, Duration, Utc};
@@ -52,6 +54,10 @@ pub const PERMITTED_OPERATION_TYPES: &[&str] = &[
     "create_customer",
     "update_customer",
     "create_sale",
+    "create_purchase",
+    "create_sales_return",
+    "create_purchase_return",
+    "create_expense",
     "create_payment",
     "attach_receipt",
     "create_inventory_item",
@@ -68,6 +74,20 @@ pub const PERMITTED_OPERATION_TYPES: &[&str] = &[
     "create_vehicle",
     "compensating_reversal",
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalSaleItemDto {
+    pub name: String,
+    pub qty_milli: i64,
+    pub price_paise: i64,
+    #[serde(default)]
+    pub item_id: Option<String>,
+    #[serde(default)]
+    pub discount_paise: i64,
+    #[serde(default)]
+    pub hsn_code: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -121,18 +141,76 @@ pub enum ProposalOperation {
         temp_customer_ref: Option<String>,
         #[serde(rename = "saleType")]
         sale_type: String,
-        items: Vec<TransactionItemDto>,
+        items: Vec<ProposalSaleItemDto>,
         #[serde(rename = "transportationCostPaise", default)]
         transportation_cost_paise: i64,
         #[serde(rename = "paidAmountPaise", default)]
         paid_amount_paise: i64,
+        #[serde(rename = "paymentMethod")]
+        payment_method: Option<String>,
         date: Option<String>,
+        notes: Option<String>,
         #[serde(rename = "sourceAttachmentPath")]
         source_attachment_path: Option<String>,
         #[serde(rename = "aiReportedTotalPaise")]
         ai_reported_total_paise: Option<i64>,
         #[serde(rename = "idempotencyKey")]
         idempotency_key: Option<String>,
+    },
+    CreatePurchase {
+        #[serde(rename = "supplierId")]
+        supplier_id: Option<String>,
+        #[serde(rename = "tempCustomerRef")]
+        temp_customer_ref: Option<String>,
+        items: Vec<PurchaseItemInputDto>,
+        #[serde(rename = "inwardFreightPaise", default)]
+        inward_freight_paise: i64,
+        #[serde(rename = "paidAmountPaise", default)]
+        paid_amount_paise: i64,
+        #[serde(rename = "paymentMethod")]
+        payment_method: Option<String>,
+        date: Option<String>,
+        notes: Option<String>,
+        #[serde(rename = "sourceAttachmentPath")]
+        source_attachment_path: Option<String>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+    },
+    CreateSalesReturn {
+        #[serde(rename = "originalTransactionId")]
+        original_transaction_id: String,
+        #[serde(rename = "returnItems")]
+        return_items: Vec<ProposalSaleItemDto>,
+        #[serde(rename = "isDamaged", default)]
+        is_damaged: bool,
+        date: Option<String>,
+        notes: Option<String>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+    },
+    CreatePurchaseReturn {
+        #[serde(rename = "supplierId")]
+        supplier_id: String,
+        items: Vec<PurchaseItemInputDto>,
+        #[serde(rename = "originalPurchaseTxId")]
+        original_purchase_tx_id: Option<String>,
+        date: Option<String>,
+        notes: Option<String>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+    },
+    CreateExpense {
+        #[serde(rename = "expenseDate")]
+        expense_date: String,
+        category: String,
+        description: String,
+        #[serde(rename = "amountPaise")]
+        amount_paise: i64,
+        #[serde(rename = "paymentMethod")]
+        payment_method: String,
+        #[serde(rename = "vendorName")]
+        vendor_name: Option<String>,
+        notes: Option<String>,
     },
     CreatePayment {
         #[serde(rename = "customerId")]
@@ -259,6 +337,10 @@ impl ProposalOperation {
             ProposalOperation::CreateCustomer { .. } => "create_customer",
             ProposalOperation::UpdateCustomer { .. } => "update_customer",
             ProposalOperation::CreateSale { .. } => "create_sale",
+            ProposalOperation::CreatePurchase { .. } => "create_purchase",
+            ProposalOperation::CreateSalesReturn { .. } => "create_sales_return",
+            ProposalOperation::CreatePurchaseReturn { .. } => "create_purchase_return",
+            ProposalOperation::CreateExpense { .. } => "create_expense",
             ProposalOperation::CreatePayment { .. } => "create_payment",
             ProposalOperation::AttachReceipt { .. } => "attach_receipt",
             ProposalOperation::CreateInventoryItem { .. } => "create_inventory_item",
@@ -736,13 +818,59 @@ fn evaluate_batch_items(
                     return Err(AppError::Validation("Transport/paid amount cannot be negative".into()));
                 }
                 let mut subtotal = 0i64;
+                let mut total_discount = 0i64;
+                let mut stock_impacts: Vec<serde_json::Value> = Vec::new();
+                let mut est_cogs = 0i64;
+                let mut linked_items = 0usize;
                 for li in line_items {
-                    if li.name.trim().is_empty() || li.qty_milli <= 0 || li.price_paise <= 0 {
+                    if li.name.trim().is_empty() || li.qty_milli <= 0 || li.price_paise <= 0 || li.discount_paise < 0 {
                         return Err(AppError::Validation("Each item needs non-empty name and positive qty/price".into()));
                     }
+                    let line_val = calc_line_amount_paise(li.qty_milli, li.price_paise)?;
                     subtotal = subtotal
-                        .checked_add(calc_line_amount_paise(li.qty_milli, li.price_paise)?)
+                        .checked_add(line_val - li.discount_paise)
                         .ok_or_else(|| AppError::Validation("Sale total overflow".into()))?;
+                    total_discount += li.discount_paise;
+                    if let Some(ref iid) = li.item_id {
+                        linked_items += 1;
+                        let item_rec = inventory::get_inventory_item(conn, iid)?;
+                        let cur_stock = running_stock
+                            .get(iid)
+                            .map(|(_, s, _)| *s)
+                            .unwrap_or(item_rec.current_stock_milli);
+                        preconditions.inventory.entry(iid.clone()).or_insert_with(|| InventoryPrecondition {
+                            item_id: iid.clone(),
+                            current_stock_milli: item_rec.current_stock_milli,
+                            version: item_rec.version,
+                        });
+                        if sale_type == "sent" {
+                            if cur_stock < li.qty_milli {
+                                return Err(AppError::InsufficientStock(format!(
+                                    "Insufficient stock for '{}': available {:.3}, requested {:.3}",
+                                    item_rec.name,
+                                    cur_stock as f64 / 1000.0,
+                                    li.qty_milli as f64 / 1000.0
+                                )));
+                            }
+                            let after_stock = cur_stock - li.qty_milli;
+                            running_stock.insert(iid.clone(), (item_rec.name.clone(), after_stock, item_rec.unit.clone()));
+                            let line_cogs = costing::compute_cogs_mwa(
+                                item_rec.total_stock_value_paise,
+                                item_rec.current_stock_milli,
+                                li.qty_milli,
+                            );
+                            est_cogs += line_cogs;
+                            stock_impacts.push(serde_json::json!({
+                                "itemId": iid,
+                                "itemName": item_rec.name,
+                                "unit": item_rec.unit,
+                                "beforeMilli": cur_stock,
+                                "deltaMilli": -li.qty_milli,
+                                "afterMilli": after_stock,
+                                "estimatedCogsPaise": line_cogs,
+                            }));
+                        }
+                    }
                 }
                 let total_paise = subtotal
                     .checked_add(*transportation_cost_paise)
@@ -788,7 +916,7 @@ fn evaluate_batch_items(
                 if let Some(ref cid) = resolved_cid {
                     running_cust_balances.insert(cid.clone(), (cust_name.clone(), after_bal));
                     let dup_tx: i64 = conn.query_row(
-                        "SELECT COUNT(*) FROM transactions WHERE customer_id = ?1 AND tx_date = ?2 AND category = 'SALE' AND amount_paise = ?3",
+                        "SELECT COUNT(*) FROM transactions WHERE customer_id = ?1 AND tx_date = ?2 AND category = 'SALE' AND amount_paise = ?3 AND is_reversed = 0",
                         params![cid, tx_date, total_paise],
                         |r| r.get(0),
                     )?;
@@ -812,21 +940,191 @@ fn evaluate_batch_items(
                     att_preview = serde_json::to_value(&insp).unwrap_or(serde_json::Value::Null);
                 }
 
+                let est_gp = if linked_items > 0 { subtotal - est_cogs } else { 0 };
+                let cost_status_preview = if linked_items == line_items.len() && linked_items > 0 {
+                    "COSTED"
+                } else if linked_items > 0 {
+                    "PARTIAL_COST"
+                } else {
+                    "MISSING_COST"
+                };
+
                 target_type = Some("transactions".into());
                 serde_json::json!({
-                    "summary": format!("{} ({}) for '{}' on {}: {} items, total {} paise, inline paid {} paise", if sale_type == "sent" { "Sale" } else { "Purchase/Received" }, sale_type, cust_name, tx_date, line_items.len(), total_paise, paid_amount_paise),
+                    "summary": format!("{} ({}) for '{}' on {}: {} items, total {} paise, inline paid {} paise", if sale_type == "sent" { "Sale" } else { "Return/Received" }, sale_type, cust_name, tx_date, line_items.len(), total_paise, paid_amount_paise),
                     "customerId": resolved_cid,
                     "tempCustomerRef": temp_customer_ref,
                     "customerName": cust_name,
                     "txDate": tx_date,
                     "saleType": sale_type,
                     "computedTotalPaise": total_paise,
+                    "subtotalPaise": subtotal,
+                    "discountPaise": total_discount,
                     "paidAmountPaise": paid_amount_paise,
                     "transportationCostPaise": transportation_cost_paise,
                     "beforeBalancePaise": before_bal,
                     "balanceDeltaPaise": signed_delta,
                     "afterBalancePaise": after_bal,
+                    "stockImpacts": stock_impacts,
+                    "estimatedCogsPaise": est_cogs,
+                    "estimatedGrossProfitPaise": est_gp,
+                    "costStatus": cost_status_preview,
                     "attachmentInspection": att_preview,
+                })
+            }
+            ProposalOperation::CreatePurchase {
+                supplier_id,
+                temp_customer_ref,
+                items: p_items,
+                inward_freight_paise,
+                paid_amount_paise,
+                date,
+                source_attachment_path,
+                ..
+            } => {
+                if p_items.is_empty() || p_items.len() > 100 {
+                    return Err(AppError::Validation("1-100 purchase items required".into()));
+                }
+                if *inward_freight_paise < 0 || *paid_amount_paise < 0 {
+                    return Err(AppError::Validation("Freight/paid amount cannot be negative".into()));
+                }
+                let mut subtotal = 0i64;
+                let mut stock_impacts = Vec::new();
+                for pi in p_items {
+                    if pi.qty_milli <= 0 || pi.unit_cost_paise < 0 {
+                        return Err(AppError::Validation("Positive qty and non-negative unit cost required".into()));
+                    }
+                    let line_net = calc_line_amount_paise(pi.qty_milli, pi.unit_cost_paise)? - pi.discount_paise;
+                    subtotal += line_net;
+                    let item_rec = inventory::get_inventory_item(conn, &pi.item_id)?;
+                    let cur_stock = running_stock.get(&pi.item_id).map(|(_, s, _)| *s).unwrap_or(item_rec.current_stock_milli);
+                    preconditions.inventory.entry(pi.item_id.clone()).or_insert_with(|| InventoryPrecondition {
+                        item_id: pi.item_id.clone(),
+                        current_stock_milli: item_rec.current_stock_milli,
+                        version: item_rec.version,
+                    });
+                    let after_stock = cur_stock + pi.qty_milli;
+                    running_stock.insert(pi.item_id.clone(), (item_rec.name.clone(), after_stock, item_rec.unit.clone()));
+                    stock_impacts.push(serde_json::json!({
+                        "itemId": pi.item_id,
+                        "itemName": item_rec.name,
+                        "beforeMilli": cur_stock,
+                        "deltaMilli": pi.qty_milli,
+                        "afterMilli": after_stock,
+                    }));
+                }
+                let grand_total = subtotal + *inward_freight_paise;
+                if *paid_amount_paise > grand_total {
+                    return Err(AppError::Validation("Paid amount cannot exceed purchase total".into()));
+                }
+                let (tx_date, _) = parse_tx_date(date.as_deref())?;
+                let sup_name = if let Some(sid) = supplier_id {
+                    let (n, _) = load_cust(sid, &mut running_cust_balances, &mut preconditions)?;
+                    target_id = Some(sid.clone());
+                    n
+                } else if let Some(tref) = temp_customer_ref {
+                    temp_cust_balances.get(tref).map(|(n, _)| n.clone()).unwrap_or_else(|| tref.clone())
+                } else {
+                    return Err(AppError::Validation("supplierId or tempCustomerRef is required".into()));
+                };
+                if let Some(ref path) = source_attachment_path {
+                    let _ = inspect_local_attachment(conn, path)?;
+                }
+                target_type = Some("transactions".into());
+                serde_json::json!({
+                    "summary": format!("Purchase from '{}' on {}: {} items, total {} paise (freight {} paise)", sup_name, tx_date, p_items.len(), grand_total, inward_freight_paise),
+                    "supplierId": supplier_id,
+                    "supplierName": sup_name,
+                    "txDate": tx_date,
+                    "computedTotalPaise": grand_total,
+                    "inwardFreightPaise": inward_freight_paise,
+                    "paidAmountPaise": paid_amount_paise,
+                    "supplierPayableDeltaPaise": grand_total - *paid_amount_paise,
+                    "stockImpacts": stock_impacts,
+                })
+            }
+            ProposalOperation::CreateSalesReturn {
+                original_transaction_id,
+                return_items,
+                is_damaged,
+                date,
+                ..
+            } => {
+                if return_items.is_empty() {
+                    return Err(AppError::Validation("At least one return item required".into()));
+                }
+                let orig = ledger::get_transaction_by_id(conn, original_transaction_id)?;
+                if orig.is_reversed {
+                    return Err(AppError::Conflict("Original sale is already reversed".into()));
+                }
+                let (tx_date, _) = parse_tx_date(date.as_deref())?;
+                let mut ret_total = 0i64;
+                for ri in return_items {
+                    ret_total += calc_line_amount_paise(ri.qty_milli, ri.price_paise)? - ri.discount_paise;
+                }
+                let (cust_name, before_bal) = load_cust(&orig.customer_id, &mut running_cust_balances, &mut preconditions)?;
+                let after_bal = before_bal - ret_total;
+                running_cust_balances.insert(orig.customer_id.clone(), (cust_name.clone(), after_bal));
+                target_type = Some("transactions".into());
+                target_id = Some(original_transaction_id.clone());
+                serde_json::json!({
+                    "summary": format!("Sales Return ({}) for '{}' on {}: {} paise", if *is_damaged { "Damaged Write-off" } else { "Usable Restock" }, cust_name, tx_date, ret_total),
+                    "customerId": orig.customer_id,
+                    "customerName": cust_name,
+                    "originalTransactionId": original_transaction_id,
+                    "isDamaged": is_damaged,
+                    "returnTotalPaise": ret_total,
+                    "beforeBalancePaise": before_bal,
+                    "balanceDeltaPaise": -ret_total,
+                    "afterBalancePaise": after_bal,
+                })
+            }
+            ProposalOperation::CreatePurchaseReturn {
+                supplier_id,
+                items: pr_items,
+                date,
+                ..
+            } => {
+                if pr_items.is_empty() {
+                    return Err(AppError::Validation("At least one return item required".into()));
+                }
+                let (sup_name, _) = load_cust(supplier_id, &mut running_cust_balances, &mut preconditions)?;
+                let (tx_date, _) = parse_tx_date(date.as_deref())?;
+                let mut total = 0i64;
+                for it in pr_items {
+                    total += calc_line_amount_paise(it.qty_milli, it.unit_cost_paise)? - it.discount_paise;
+                    let item_rec = inventory::get_inventory_item(conn, &it.item_id)?;
+                    preconditions.inventory.entry(it.item_id.clone()).or_insert_with(|| InventoryPrecondition {
+                        item_id: it.item_id.clone(),
+                        current_stock_milli: item_rec.current_stock_milli,
+                        version: item_rec.version,
+                    });
+                }
+                target_type = Some("transactions".into());
+                target_id = Some(supplier_id.clone());
+                serde_json::json!({
+                    "summary": format!("Purchase Return to '{}' on {}: {} paise", sup_name, tx_date, total),
+                    "supplierId": supplier_id,
+                    "supplierName": sup_name,
+                    "returnTotalPaise": total,
+                })
+            }
+            ProposalOperation::CreateExpense {
+                expense_date,
+                category,
+                description,
+                amount_paise,
+                payment_method,
+                ..
+            } => {
+                if *amount_paise <= 0 {
+                    return Err(AppError::Validation("Expense amount must be positive".into()));
+                }
+                target_type = Some("expenses".into());
+                serde_json::json!({
+                    "summary": format!("Expense ({}) on {} [{}]: {} paise via {}", category, expense_date, description, amount_paise, payment_method),
+                    "amountPaise": amount_paise,
+                    "category": category,
                 })
             }
             ProposalOperation::CreatePayment {
@@ -842,8 +1140,8 @@ fn evaluate_batch_items(
                 if *amount_paise <= 0 {
                     return Err(AppError::Validation("Payment amount must be positive".into()));
                 }
-                if !matches!(payment_method.as_str(), "cash" | "upi") {
-                    return Err(AppError::Validation("paymentMethod must be 'cash' or 'upi'".into()));
+                if !matches!(payment_method.as_str(), "cash" | "upi" | "bank") {
+                    return Err(AppError::Validation("paymentMethod must be 'cash', 'upi', or 'bank'".into()));
                 }
                 if !matches!(payment_type.as_str(), "received" | "paid" | "sent") {
                     return Err(AppError::Validation("paymentType must be 'received', 'paid', or 'sent'".into()));
@@ -1045,6 +1343,9 @@ fn evaluate_batch_items(
                     return Err(AppError::Validation("Reversal reason is required (min 3 chars)".into()));
                 }
                 let orig = ledger::get_transaction_by_id(conn, original_transaction_id)?;
+                if orig.is_reversed || orig.doc_kind == "REVERSAL" {
+                    return Err(AppError::Conflict("This transaction has already been reversed.".into()));
+                }
                 let (rev_name, before_bal) = load_cust(&orig.customer_id, &mut running_cust_balances, &mut preconditions)?;
                 let orig_effect = if orig.category == "SALE" {
                     let delta = orig.amount_paise - orig.paid_amount_paise;
@@ -2236,7 +2537,9 @@ pub fn apply_approved_batch(
                 items: line_items,
                 transportation_cost_paise,
                 paid_amount_paise,
+                payment_method,
                 date,
+                notes,
                 source_attachment_path,
                 idempotency_key,
                 ..
@@ -2263,25 +2566,205 @@ pub fn apply_approved_batch(
                     .customers
                     .get(&resolved_cid)
                     .map(|c| serde_json::json!({ "currentDuePaise": c.current_due_paise }));
-                let (rec, _) = ledger::create_sale_in_tx(
+                let eff_method = if paid_amount_paise > 0 {
+                    Some(payment_method.unwrap_or_else(|| "cash".to_string()))
+                } else {
+                    None
+                };
+                let eng_res = engine::post_sale_in_tx(
                     &tx,
-                    CreateSaleInput {
+                    PostSaleV2Input {
                         customer_id: resolved_cid,
                         sale_type,
-                        items: line_items,
-                        transportation_cost_paise,
+                        items: line_items
+                            .into_iter()
+                            .map(|li| SaleItemV2Input {
+                                item_id: li.item_id,
+                                name: li.name,
+                                qty_milli: li.qty_milli,
+                                price_paise: li.price_paise,
+                                discount_paise: li.discount_paise,
+                                hsn_code: li.hsn_code,
+                            })
+                            .collect(),
+                        outward_freight_paise: transportation_cost_paise,
                         paid_amount_paise,
+                        payment_method: eff_method,
                         date,
                         receipt_attachment_id: att_id,
                         idempotency_key: idem,
+                        notes: notes.unwrap_or_default(),
+                        doc_kind: None,
                     },
                 )?;
+                let rec = ledger::get_transaction_by_id(&tx, &eng_res.tx_id)?;
                 (
                     "transactions".into(),
                     rec.id.clone(),
                     before_due,
                     serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
                     refs,
+                    None,
+                )
+            }
+            ProposalOperation::CreatePurchase {
+                supplier_id,
+                temp_customer_ref,
+                items: p_items,
+                inward_freight_paise,
+                paid_amount_paise,
+                payment_method,
+                date,
+                notes,
+                source_attachment_path,
+                idempotency_key,
+            } => {
+                let resolved_sid = if let Some(sid) = supplier_id {
+                    sid
+                } else if let Some(ref tref) = temp_customer_ref {
+                    temp_ref_to_customer_id.get(tref).cloned().ok_or_else(|| {
+                        AppError::PreconditionFailed(format!("Unresolved tempCustomerRef '{}'", tref))
+                    })?
+                } else {
+                    return Err(AppError::Validation("Missing supplierId".into()));
+                };
+                let mut att_id: Option<String> = None;
+                let mut refs = Vec::new();
+                if let Some(ref path) = source_attachment_path {
+                    let info = ingest_approved_attachment(&tx, paths, path, expected_att_sha)?;
+                    att_id = Some(info.id.clone());
+                    refs.push(serde_json::to_value(&info).unwrap_or(serde_json::Value::Null));
+                }
+                let idem = idempotency_key.unwrap_or_else(|| format!("pur_{}_{}", it.id, approval_id));
+                let eff_method = if paid_amount_paise > 0 {
+                    Some(payment_method.unwrap_or_else(|| "cash".to_string()))
+                } else {
+                    None
+                };
+                let eng_res = engine::post_purchase_in_tx(
+                    &tx,
+                    CreatePurchaseInput {
+                        supplier_id: resolved_sid,
+                        items: p_items,
+                        inward_freight_paise,
+                        paid_amount_paise,
+                        payment_method: eff_method,
+                        date,
+                        receipt_attachment_id: att_id,
+                        idempotency_key: idem,
+                        notes: notes.unwrap_or_default(),
+                    },
+                )?;
+                let rec = ledger::get_transaction_by_id(&tx, &eng_res.tx_id)?;
+                (
+                    "transactions".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    refs,
+                    None,
+                )
+            }
+            ProposalOperation::CreateSalesReturn {
+                original_transaction_id,
+                return_items,
+                is_damaged,
+                date,
+                notes,
+                idempotency_key,
+            } => {
+                let idem = idempotency_key.unwrap_or_else(|| format!("sret_{}_{}", it.id, approval_id));
+                let eng_res = engine::post_sales_return_in_tx(
+                    &tx,
+                    CreateSalesReturnInput {
+                        original_tx_id: original_transaction_id,
+                        return_items: return_items
+                            .into_iter()
+                            .map(|li| SaleItemV2Input {
+                                item_id: li.item_id,
+                                name: li.name,
+                                qty_milli: li.qty_milli,
+                                price_paise: li.price_paise,
+                                discount_paise: li.discount_paise,
+                                hsn_code: li.hsn_code,
+                            })
+                            .collect(),
+                        is_damaged,
+                        date,
+                        notes: notes.unwrap_or_default(),
+                        idempotency_key: idem,
+                    },
+                )?;
+                let rec = ledger::get_transaction_by_id(&tx, &eng_res.tx_id)?;
+                (
+                    "transactions".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    vec![],
+                    None,
+                )
+            }
+            ProposalOperation::CreatePurchaseReturn {
+                supplier_id,
+                items: pr_items,
+                original_purchase_tx_id,
+                date,
+                notes,
+                idempotency_key,
+            } => {
+                let idem = idempotency_key.unwrap_or_else(|| format!("pret_{}_{}", it.id, approval_id));
+                let eng_res = engine::post_purchase_return_in_tx(
+                    &tx,
+                    CreatePurchaseReturnInput {
+                        supplier_id,
+                        items: pr_items,
+                        original_purchase_tx_id,
+                        date,
+                        notes: notes.unwrap_or_default(),
+                        idempotency_key: idem,
+                    },
+                )?;
+                let rec = ledger::get_transaction_by_id(&tx, &eng_res.tx_id)?;
+                (
+                    "transactions".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    vec![],
+                    None,
+                )
+            }
+            ProposalOperation::CreateExpense {
+                expense_date,
+                category,
+                description,
+                amount_paise,
+                payment_method,
+                vendor_name,
+                notes,
+            } => {
+                let (_, exp_ms) = parse_tx_date(Some(&expense_date))?;
+                let rec = expenses::create_expense(
+                    &tx,
+                    expenses::CreateExpenseInput {
+                        expense_date,
+                        expense_date_epoch_ms: exp_ms,
+                        category,
+                        description,
+                        amount_paise,
+                        payment_method,
+                        vendor_name: vendor_name.unwrap_or_default(),
+                        receipt_attachment_id: None,
+                        notes: notes.unwrap_or_default(),
+                    },
+                )?;
+                (
+                    "expenses".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    vec![],
                     None,
                 )
             }
@@ -2626,48 +3109,14 @@ pub fn apply_approved_batch(
             } => {
                 let orig = ledger::get_transaction_by_id(&tx, &original_transaction_id)?;
                 let idem = idempotency_key.unwrap_or_else(|| format!("rev_{}_{}", it.id, approval_id));
-                let rec: TransactionRecord = if orig.category == "SALE" {
-                    let rev_type = if orig.transaction_type == "sent" { "received" } else { "sent" };
-                    let rev_items = if orig.items.is_empty() {
-                        vec![TransactionItemDto {
-                            name: format!("Reversal: {}", reason.trim()),
-                            qty_milli: 1000,
-                            price_paise: orig.amount_paise.max(1),
-                        }]
-                    } else {
-                        orig.items.clone()
-                    };
-                    let (r, _) = ledger::create_sale_in_tx(
-                        &tx,
-                        CreateSaleInput {
-                            customer_id: orig.customer_id.clone(),
-                            sale_type: rev_type.into(),
-                            items: rev_items,
-                            transportation_cost_paise: orig.transportation_cost_paise,
-                            paid_amount_paise: orig.paid_amount_paise,
-                            date: date.or_else(|| Some(orig.tx_date.clone())),
-                            receipt_attachment_id: None,
-                            idempotency_key: idem,
-                        },
-                    )?;
-                    r
-                } else {
-                    let rev_type = if orig.transaction_type == "received" { "paid" } else { "received" };
-                    let (r, _) = ledger::create_payment_in_tx(
-                        &tx,
-                        CreatePaymentInput {
-                            customer_id: orig.customer_id.clone(),
-                            payment_type: rev_type.into(),
-                            payment_method: orig.payment_method.clone().unwrap_or_else(|| "cash".into()),
-                            amount_paise: orig.amount_paise,
-                            date: date.or_else(|| Some(orig.tx_date.clone())),
-                            notes: Some(format!("Compensating reversal of {}: {}", orig.id, reason.trim())),
-                            receipt_attachment_id: None,
-                            idempotency_key: idem,
-                        },
-                    )?;
-                    r
-                };
+                let eng_res = engine::reverse_transaction_in_tx(
+                    &tx,
+                    &original_transaction_id,
+                    &reason,
+                    date,
+                    &idem,
+                )?;
+                let rec = ledger::get_transaction_by_id(&tx, &eng_res.tx_id)?;
                 (
                     "transactions".into(),
                     rec.id.clone(),
@@ -2843,9 +3292,9 @@ pub fn list_ai_audit_events(
 /// Generates machine-readable CLI & JSON proposal operation schema directly from Rust implementation constants.
 pub fn generated_cli_schema_json() -> serde_json::Value {
     serde_json::json!({
-        "schemaVersion": "1.1.0",
-        "appVersion": "1.1.0",
-        "databaseTargetSchemaVersion": 4,
+        "schemaVersion": "1.2.0",
+        "appVersion": "1.2.0",
+        "databaseTargetSchemaVersion": 5,
         "permittedOperations": PERMITTED_OPERATION_TYPES,
         "prohibitedOperationPrefixes": PROHIBITED_OP_PREFIXES,
         "securityModel": {
@@ -2878,10 +3327,14 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
                 "customers search [--name <q>] [--phone <p>] [--has-due] [--page <n>] [--limit <n>]",
                 "customers get --id <CUSTOMER_ID>",
                 "customers ledger --id <CUSTOMER_ID> [--page <n>] [--limit <n>]",
+                "suppliers search [--name <q>] [--has-due] [--page <n>] [--limit <n>]",
                 "products search [--name <q>] [--page <n>] [--limit <n>]",
                 "stock movements [--item-id <ID>] [--page <n>] [--limit <n>]",
                 "sales list [--customer-id <ID>] [--page <n>] [--limit <n>]",
+                "purchases list [--supplier-id <ID>] [--page <n>] [--limit <n>]",
                 "payments list [--customer-id <ID>] [--page <n>] [--limit <n>]",
+                "expenses list [--category <CAT>] [--page <n>] [--limit <n>]",
+                "profit summary [--timeframe 7d|30d|yearly|fy]",
                 "labour list [--search <q>] [--page <n>] [--limit <n>]",
                 "vehicles list",
                 "dashboard",
@@ -2900,7 +3353,11 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
         "operationSchemas": {
             "create_customer": { "required": ["type", "name"], "optional": ["tempCustomerRef", "phone", "businessName", "gstNumber", "address"] },
             "update_customer": { "required": ["type", "id", "name"], "optional": ["phone", "businessName", "gstNumber", "address"] },
-            "create_sale": { "required": ["type", "saleType", "items"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["transportationCostPaise", "paidAmountPaise", "date", "sourceAttachmentPath", "aiReportedTotalPaise", "idempotencyKey"] },
+            "create_sale": { "required": ["type", "saleType", "items"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["transportationCostPaise", "paidAmountPaise", "paymentMethod", "date", "notes", "sourceAttachmentPath", "aiReportedTotalPaise", "idempotencyKey"] },
+            "create_purchase": { "required": ["type", "items"], "oneOf": ["supplierId", "tempCustomerRef"], "optional": ["inwardFreightPaise", "paidAmountPaise", "paymentMethod", "date", "notes", "sourceAttachmentPath", "idempotencyKey"] },
+            "create_sales_return": { "required": ["type", "originalTransactionId", "returnItems"], "optional": ["isDamaged", "date", "notes", "idempotencyKey"] },
+            "create_purchase_return": { "required": ["type", "supplierId", "items"], "optional": ["originalPurchaseTxId", "date", "notes", "idempotencyKey"] },
+            "create_expense": { "required": ["type", "expenseDate", "category", "description", "amountPaise", "paymentMethod"], "optional": ["vendorName", "notes"] },
             "create_payment": { "required": ["type", "paymentType", "paymentMethod", "amountPaise"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["date", "notes", "sourceAttachmentPath", "idempotencyKey"] },
             "attach_receipt": { "required": ["type", "transactionId", "sourceAttachmentPath"] },
             "create_inventory_item": { "required": ["type", "name", "sku", "unit"], "optional": ["category", "minimumStockMilli"] },

@@ -1,4 +1,4 @@
-//! All IPC data-transfer objects (DTOs) aligned strictly with 001_initial.sql and services.
+//! All IPC data-transfer objects (DTOs) aligned strictly with migrations 001–005 and services.
 //!
 //! Money in i64 paise (100 paise = ₹1). Quantities in i64 milli-units (1000 = 1 unit).
 //! Tax rates in i64 basis-points (100 bps = 1%). All serde fields: camelCase.
@@ -55,9 +55,17 @@ pub struct BusinessProfile {
     pub backup_dir: String,
     pub backup_retention_days: i64,
     pub last_auto_backup_at: Option<String>,
+    // V1.2 fields
+    pub inventory_valuation_method: String,
+    pub allow_negative_stock: bool,
+    pub gst_registration_type: String,
+    pub gst_price_mode: String,
+    pub financial_year_start_month: i64,
+    pub invoice_next_seq: i64,
+    pub invoice_prefix: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBusinessProfileInput {
     pub name: Option<String>,
@@ -76,10 +84,16 @@ pub struct UpdateBusinessProfileInput {
     pub auto_backup_enabled: Option<bool>,
     pub backup_dir: Option<String>,
     pub backup_retention_days: Option<i64>,
+    pub inventory_valuation_method: Option<String>,
+    pub allow_negative_stock: Option<bool>,
+    pub gst_registration_type: Option<String>,
+    pub gst_price_mode: Option<String>,
+    pub financial_year_start_month: Option<i64>,
+    pub invoice_prefix: Option<String>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// CUSTOMERS
+// CUSTOMERS & SUPPLIERS (PARTIES)
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +116,10 @@ pub struct CustomerRecord {
     pub total_purchase_paise: i64,
     pub total_paid_paise: i64,
     pub current_due_paise: i64,
+    pub party_role: String,
+    pub supplier_total_purchase_paise: i64,
+    pub supplier_total_paid_paise: i64,
+    pub supplier_payable_paise: i64,
     pub created_at: String,
     pub updated_at: String,
     pub last_sale: Option<CustomerActivitySummary>,
@@ -116,6 +134,11 @@ pub struct CustomerFinancials {
     pub payment_received_paise: i64,
     pub payment_given_paise: i64,
     pub current_balance_paise: i64,
+    pub sales_return_paise: i64,
+    pub supplier_purchase_paise: i64,
+    pub supplier_paid_paise: i64,
+    pub supplier_return_paise: i64,
+    pub supplier_payable_paise: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +160,17 @@ pub struct CreateCustomerInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreatePartyInput {
+    pub name: String,
+    pub phone: Option<String>,
+    pub business_name: Option<String>,
+    pub gst_number: Option<String>,
+    pub address: Option<String>,
+    pub party_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateCustomerInput {
     pub id: String,
     pub name: String,
@@ -144,6 +178,13 @@ pub struct UpdateCustomerInput {
     pub business_name: Option<String>,
     pub gst_number: Option<String>,
     pub address: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePartyRoleInput {
+    pub id: String,
+    pub party_role: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,7 +210,7 @@ pub struct PaginatedResponse<T> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// TRANSACTIONS & PAYMENTS
+// TRANSACTIONS, PURCHASES, RETURNS & PAYMENTS
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,6 +219,20 @@ pub struct TransactionItemDto {
     pub name: String,
     pub qty_milli: i64,
     pub price_paise: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransactionItemLinkInfo {
+    pub item_id: Option<String>,
+    pub name: String,
+    pub qty_milli: i64,
+    pub price_paise: i64,
+    pub hsn_code: String,
+    pub discount_paise: i64,
+    pub unit_cost_paise: Option<i64>,
+    pub cogs_paise: Option<i64>,
+    pub returned_qty_milli: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +252,19 @@ pub struct TransactionRecord {
     pub receipt_attachment_id: Option<String>,
     pub items: Vec<TransactionItemDto>,
     pub created_at: String,
+    // V1.2 extended document & costing fields
+    pub doc_kind: String,
+    pub is_reversed: bool,
+    pub reversal_of_tx_id: Option<String>,
+    pub linked_sale_tx_id: Option<String>,
+    pub subtotal_paise: i64,
+    pub discount_paise: i64,
+    pub outward_freight_paise: i64,
+    pub inward_freight_paise: i64,
+    pub total_cogs_paise: i64,
+    pub gross_profit_paise: i64,
+    pub cost_status: String,
+    pub item_links: Vec<TransactionItemLinkInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -209,6 +277,115 @@ pub struct CreateSaleInput {
     pub paid_amount_paise: i64,
     pub date: Option<String>,
     pub receipt_attachment_id: Option<String>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaleItemV2Input {
+    pub item_id: Option<String>,
+    pub name: String,
+    pub qty_milli: i64,
+    pub price_paise: i64,
+    #[serde(default)]
+    pub discount_paise: i64,
+    #[serde(default)]
+    pub hsn_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostSaleV2Input {
+    pub customer_id: String,
+    pub sale_type: String, // "sent" | "received"
+    pub items: Vec<SaleItemV2Input>,
+    #[serde(default)]
+    pub outward_freight_paise: i64,
+    #[serde(default)]
+    pub paid_amount_paise: i64,
+    pub payment_method: Option<String>,
+    pub date: Option<String>,
+    pub receipt_attachment_id: Option<String>,
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub doc_kind: Option<String>, // 'SALE' | 'FREE_SAMPLE' | 'REPAIR_OUT' | 'WARRANTY_SWAP'
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurchaseItemInputDto {
+    pub item_id: String,
+    pub name: String,
+    pub qty_milli: i64,
+    pub unit_cost_paise: i64,
+    #[serde(default)]
+    pub discount_paise: i64,
+    #[serde(default)]
+    pub hsn_code: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePurchaseInput {
+    pub supplier_id: String,
+    pub items: Vec<PurchaseItemInputDto>,
+    #[serde(default)]
+    pub inward_freight_paise: i64,
+    #[serde(default)]
+    pub paid_amount_paise: i64,
+    pub payment_method: Option<String>,
+    pub date: Option<String>,
+    pub receipt_attachment_id: Option<String>,
+    pub idempotency_key: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSalesReturnInput {
+    pub original_tx_id: String,
+    pub return_items: Vec<SaleItemV2Input>,
+    #[serde(default)]
+    pub is_damaged: bool,
+    pub date: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePurchaseReturnInput {
+    pub supplier_id: String,
+    pub items: Vec<PurchaseItemInputDto>,
+    pub original_purchase_tx_id: Option<String>,
+    pub date: Option<String>,
+    #[serde(default)]
+    pub notes: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaySupplierInput {
+    pub supplier_id: String,
+    pub payment_method: String,
+    pub amount_paise: i64,
+    pub date: Option<String>,
+    pub notes: Option<String>,
+    pub receipt_attachment_id: Option<String>,
+    pub idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReverseTransactionInput {
+    pub original_tx_id: String,
+    pub reason: String,
+    pub date: Option<String>,
     pub idempotency_key: String,
 }
 
@@ -270,6 +447,13 @@ pub struct DashboardStatsResponse {
     pub low_stock_alert_count: i64,
     pub recent_sales: Vec<TransactionRecord>,
     pub recent_payments: Vec<TransactionRecord>,
+    // V1.2 KPIs
+    pub total_cogs_paise: i64,
+    pub gross_profit_paise: i64,
+    pub total_stock_value_paise: i64,
+    pub total_supplier_payables_paise: i64,
+    pub monthly_expenses_paise: i64,
+    pub uncosted_sales_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -337,6 +521,15 @@ pub struct AdvancedAnalyticsResponse {
     pub profit_margin_pct: f64,
     pub receivable_ratio_pct: f64,
     pub cash_flow_status: String,
+    // V1.2 COGS / Profit & Integrity fields
+    pub total_cogs_paise: i64,
+    pub gross_profit_paise: i64,
+    pub gross_margin_pct: f64,
+    pub costed_revenue_paise: i64,
+    pub uncosted_revenue_paise: i64,
+    pub operating_expenses_paise: i64,
+    pub labour_advances_paise: i64,
+    pub supplier_payables_paise: i64,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -355,6 +548,13 @@ pub struct InventoryItemRecord {
     pub minimum_stock_milli: i64,
     pub version: i64,
     pub updated_at: String,
+    // V1.2 costing & catalogue fields
+    pub item_type: String,
+    pub hsn_code: String,
+    pub default_gst_bps: i64,
+    pub default_sell_price_paise: i64,
+    pub avg_cost_paise: i64,
+    pub total_stock_value_paise: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -366,6 +566,8 @@ pub struct InventoryKpis {
     pub low_stock: i64,
     pub out_of_stock: i64,
     pub todays_consumption_milli: i64,
+    pub total_stock_value_paise: i64,
+    pub uncosted_items_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -393,6 +595,11 @@ pub struct InventoryMovementRecord {
     pub new_stock_milli: i64,
     pub notes: String,
     pub created_at: String,
+    pub tx_date: String,
+    pub unit_cost_paise: i64,
+    pub value_delta_paise: i64,
+    pub stock_value_after_paise: i64,
+    pub linked_transaction_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -407,6 +614,22 @@ pub struct CreateStockItemInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CreateStockItemV2Input {
+    pub name: String,
+    pub sku: String,
+    pub category: Option<String>,
+    pub unit: String,
+    pub minimum_stock_milli: i64,
+    pub item_type: Option<String>,
+    pub hsn_code: Option<String>,
+    pub default_gst_bps: Option<i64>,
+    pub default_sell_price_paise: Option<i64>,
+    pub opening_stock_milli: Option<i64>,
+    pub opening_unit_cost_paise: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateStockItemInput {
     pub id: String,
     pub name: Option<String>,
@@ -417,11 +640,45 @@ pub struct UpdateStockItemInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateStockItemV2Input {
+    pub id: String,
+    pub name: Option<String>,
+    pub category: Option<String>,
+    pub unit: Option<String>,
+    pub minimum_stock_milli: Option<i64>,
+    pub item_type: Option<String>,
+    pub hsn_code: Option<String>,
+    pub default_gst_bps: Option<i64>,
+    pub default_sell_price_paise: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssignLegacyCostInput {
+    pub item_id: String,
+    pub unit_cost_paise: i64,
+    pub date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StockMovementInput {
     pub item_id: String,
     pub quantity_milli: i64,
     pub reason: String,
     pub notes: Option<String>,
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockMovementV2Input {
+    pub item_id: String,
+    pub quantity_milli: i64,
+    pub unit_cost_paise: Option<i64>,
+    pub reason: String,
+    pub notes: Option<String>,
+    pub date: Option<String>,
     pub expected_version: Option<i64>,
 }
 
@@ -491,6 +748,30 @@ pub struct LabourThreeMonthSummaryResponse {
     pub name: String,
     pub salary_per_day_paise: i64,
     pub months: Vec<LabourMonthSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LabourAdvanceEntryRecord {
+    pub id: String,
+    pub staff_id: String,
+    pub staff_name: String,
+    pub entry_date: String,
+    pub year_month: String,
+    pub amount_paise: i64,
+    pub payment_method: String,
+    pub notes: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddLabourAdvanceEntryInput {
+    pub labour_id: String,
+    pub amount_paise: i64,
+    pub entry_date: Option<String>,
+    pub payment_method: Option<String>,
+    pub notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -624,6 +905,20 @@ pub struct GenerateInvoiceInput {
     pub products: Vec<InvoiceProductLine>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateLinkedInvoiceInput {
+    pub invoice_number: Option<String>, // None = auto sequential prefix+next_seq
+    pub sale_transaction_id: String,
+    pub dc_number: String,
+    pub order_number: String,
+    pub vehicle_number: String,
+    pub waybill_number: String,
+    pub cgst_bps: i64,
+    pub sgst_bps: i64,
+    pub igst_bps: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvoiceRecord {
@@ -638,6 +933,8 @@ pub struct InvoiceRecord {
     pub igst_paise: i64,
     pub grand_total_paise: i64,
     pub created_at: String,
+    pub sale_transaction_id: Option<String>,
+    pub stock_handled_by_sale: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

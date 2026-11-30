@@ -10,7 +10,10 @@ pub fn get_business_profile(conn: &Connection) -> AppResult<BusinessProfile> {
                 invoice_description, cgst_bps, sgst_bps, igst_bps,
                 bank_name, bank_branch, bank_account, bank_ifsc,
                 theme, auto_backup_enabled, backup_dir, backup_retention_days,
-                last_auto_backup_at
+                last_auto_backup_at,
+                inventory_valuation_method, allow_negative_stock,
+                gst_registration_type, gst_price_mode,
+                financial_year_start_month, invoice_next_seq, invoice_prefix
          FROM business_profile WHERE id = 1",
         [],
         |r| {
@@ -34,6 +37,13 @@ pub fn get_business_profile(conn: &Connection) -> AppResult<BusinessProfile> {
                 backup_dir: r.get(16)?,
                 backup_retention_days: r.get(17)?,
                 last_auto_backup_at: r.get(18)?,
+                inventory_valuation_method: r.get(19)?,
+                allow_negative_stock: r.get::<_, i64>(20)? != 0,
+                gst_registration_type: r.get(21)?,
+                gst_price_mode: r.get(22)?,
+                financial_year_start_month: r.get(23)?,
+                invoice_next_seq: r.get(24)?,
+                invoice_prefix: r.get(25)?,
             })
         },
     )
@@ -157,6 +167,66 @@ pub fn update_business_profile(
         .unwrap_or(current.backup_retention_days)
         .clamp(1, 3650);
 
+    let inventory_valuation_method = match input.inventory_valuation_method {
+        Some(m) => {
+            let norm = m.trim().to_uppercase();
+            if !matches!(norm.as_str(), "WEIGHTED_AVG" | "FIFO") {
+                return Err(AppError::Validation(
+                    "Valuation method must be WEIGHTED_AVG or FIFO".into(),
+                ));
+            }
+            if norm != current.inventory_valuation_method {
+                changes += 1;
+            }
+            norm
+        }
+        None => current.inventory_valuation_method,
+    };
+    let allow_negative_stock = input
+        .allow_negative_stock
+        .unwrap_or(current.allow_negative_stock);
+    let gst_registration_type = match input.gst_registration_type {
+        Some(g) => {
+            let norm = g.trim().to_uppercase();
+            if !matches!(
+                norm.as_str(),
+                "PENDING_CONFIRMATION" | "REGULAR_ITC" | "COMPOSITION" | "UNREGISTERED"
+            ) {
+                return Err(AppError::Validation("Invalid GST registration type".into()));
+            }
+            if norm != current.gst_registration_type {
+                changes += 1;
+            }
+            norm
+        }
+        None => current.gst_registration_type,
+    };
+    let gst_price_mode = match input.gst_price_mode {
+        Some(p) => {
+            let norm = p.trim().to_uppercase();
+            if !matches!(
+                norm.as_str(),
+                "PENDING_CONFIRMATION" | "EXCLUSIVE" | "INCLUSIVE"
+            ) {
+                return Err(AppError::Validation("Invalid GST price mode".into()));
+            }
+            if norm != current.gst_price_mode {
+                changes += 1;
+            }
+            norm
+        }
+        None => current.gst_price_mode,
+    };
+    let financial_year_start_month = input
+        .financial_year_start_month
+        .unwrap_or(current.financial_year_start_month)
+        .clamp(1, 12);
+    let invoice_prefix = input
+        .invoice_prefix
+        .map(|s| s.trim().chars().take(16).collect())
+        .filter(|s: &String| !s.is_empty())
+        .unwrap_or(current.invoice_prefix);
+
     let now = Utc::now().to_rfc3339();
     let tx = conn.transaction()?;
     tx.execute(
@@ -165,7 +235,11 @@ pub fn update_business_profile(
             invoice_description = ?5, cgst_bps = ?6, sgst_bps = ?7, igst_bps = ?8,
             bank_name = ?9, bank_branch = ?10, bank_account = ?11, bank_ifsc = ?12,
             theme = ?13, auto_backup_enabled = ?14, backup_dir = ?15,
-            backup_retention_days = ?16, updated_at = ?17
+            backup_retention_days = ?16,
+            inventory_valuation_method = ?17, allow_negative_stock = ?18,
+            gst_registration_type = ?19, gst_price_mode = ?20,
+            financial_year_start_month = ?21, invoice_prefix = ?22,
+            updated_at = ?23
          WHERE id = 1",
         params![
             name,
@@ -184,6 +258,12 @@ pub fn update_business_profile(
             if auto_backup_enabled { 1 } else { 0 },
             backup_dir,
             backup_retention_days,
+            inventory_valuation_method,
+            if allow_negative_stock { 1 } else { 0 },
+            gst_registration_type,
+            gst_price_mode,
+            financial_year_start_month,
+            invoice_prefix,
             now
         ],
     )?;

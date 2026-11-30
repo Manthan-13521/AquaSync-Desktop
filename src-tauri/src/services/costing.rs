@@ -1,0 +1,701 @@
+// ============================================================
+// src-tauri/src/services/costing.rs
+// Moving Weighted Average (MWA) & FIFO inventory costing engine
+// All arithmetic is in integer paise (1 INR = 100 paise) and
+// milli-units (1000 milli = 1 unit). Half-up rounding throughout.
+// ============================================================
+
+use crate::error::{AppError, AppResult};
+use crate::services::{calc_line_amount_paise, calc_line_amount_paise_safe};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+// ── Types ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CostingResult {
+    pub cogs_paise: i64,
+    pub avg_cost_paise: i64,
+    pub stock_value_after_paise: i64,
+    pub lot_allocations_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockMovementInput {
+    pub item_id: String,
+    pub qty_milli_delta: i64,     // positive = in, negative = out
+    pub unit_cost_paise: i64,     // per unit (1000 milli); ignored for outgoing MWA/FIFO
+    pub exact_value_paise: Option<i64>, // override total incoming lot value (e.g. exact landed cost incl freight)
+    pub linked_tx_id: Option<String>,
+    pub reason: String,           // PURCHASE | SALE | OPENING_STOCK | PRODUCTION | ADJUSTMENT | SALES_RETURN | PURCHASE_RETURN | REVERSAL
+    pub movement_date: String,    // YYYY-MM-DD
+    pub movement_date_epoch_ms: i64,
+    pub notes: String,
+}
+
+// ── Paise arithmetic helpers ─────────────────────────────────
+
+/// Floor division — rounds toward negative infinity.
+#[inline]
+fn floor_div(num: i128, den: i128) -> i64 {
+    if den == 0 {
+        return 0;
+    }
+    let d = num / den;
+    let r = num % den;
+    let res = if r != 0 && (r < 0) != (den < 0) { d - 1 } else { d };
+    i64::try_from(res).unwrap_or(0)
+}
+
+/// Half-up rounding integer division using i128 to prevent overflow.
+#[inline]
+fn half_up_div(num: i128, den: i128) -> i64 {
+    if den <= 0 {
+        return 0;
+    }
+    let res = (num + den / 2) / den;
+    i64::try_from(res).unwrap_or(0)
+}
+
+/// Proportional allocation helper: (total_to_allocate * part / whole), half-up.
+pub fn allocate_proportional_paise(total_to_allocate: i64, part: i64, whole: i64) -> i64 {
+    if total_to_allocate == 0 || part <= 0 || whole <= 0 {
+        return 0;
+    }
+    if part >= whole {
+        return total_to_allocate;
+    }
+    half_up_div(
+        (total_to_allocate as i128) * (part as i128),
+        whole as i128,
+    )
+}
+
+/// Recompute MWA avg cost (paise per unit = 1000 milli) after adding stock.
+/// Returns floor(new_total_value_paise * 1000 / new_total_qty_milli).
+pub fn compute_mwa_avg_cost(
+    old_total_value_paise: i64,
+    old_qty_milli: i64,
+    added_value_paise: i64,
+    added_qty_milli: i64,
+) -> i64 {
+    let new_total_qty = old_qty_milli + added_qty_milli;
+    if new_total_qty <= 0 {
+        return 0;
+    }
+    let new_total_value = (old_total_value_paise as i128) + (added_value_paise as i128);
+    floor_div(new_total_value * 1000, new_total_qty as i128).max(0)
+}
+
+/// Compute COGS for a given qty_milli at current MWA state.
+/// If selling the ENTIRE remaining stock, returns total_stock_value_paise exactly
+/// (zero residual drift). Otherwise half-up rounds.
+pub fn compute_cogs_mwa(
+    total_stock_value_paise: i64,
+    total_qty_milli: i64,
+    selling_qty_milli: i64,
+) -> i64 {
+    if selling_qty_milli <= 0 || total_qty_milli <= 0 {
+        return 0;
+    }
+    if selling_qty_milli >= total_qty_milli {
+        return total_stock_value_paise;
+    }
+    half_up_div(
+        (total_stock_value_paise as i128) * (selling_qty_milli as i128),
+        total_qty_milli as i128,
+    )
+}
+
+// ── Core stock movement (called inside an existing BEGIN IMMEDIATE tx) ──
+
+/// Apply a single stock movement (in or out) inside an existing DB transaction.
+/// Updates `inventory_items` (`current_stock_milli`, `avg_cost_paise`, `total_stock_value_paise`, `version`),
+/// updates/creates `inventory_lots`, and writes an `inventory_transactions` row.
+pub fn apply_stock_movement_in_tx(
+    tx: &Connection,
+    input: StockMovementInput,
+) -> AppResult<CostingResult> {
+    if input.qty_milli_delta == 0 {
+        return Err(AppError::Validation(
+            "Movement quantity delta cannot be zero".into(),
+        ));
+    }
+
+    let row: Option<(i64, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT current_stock_milli, avg_cost_paise, total_stock_value_paise, version
+             FROM inventory_items WHERE id = ?1 AND is_archived = 0",
+            params![input.item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+
+    let Some((current_stock_milli, _avg_cost_paise, total_stock_value_paise, cur_version)) = row
+    else {
+        return Err(AppError::NotFound(
+            "Inventory item not found or is archived".into(),
+        ));
+    };
+
+    let valuation_method: String = tx
+        .query_row(
+            "SELECT inventory_valuation_method FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "WEIGHTED_AVG".to_string());
+
+    let is_incoming = input.qty_milli_delta > 0;
+    let abs_qty = input.qty_milli_delta.abs();
+
+    if !is_incoming && current_stock_milli < abs_qty {
+        return Err(AppError::InsufficientStock(format!(
+            "Insufficient stock for item. Available: {:.3}, Requested: {:.3}",
+            current_stock_milli as f64 / 1000.0,
+            abs_qty as f64 / 1000.0
+        )));
+    }
+
+    let now_dt = chrono::Utc::now();
+    let now = now_dt.to_rfc3339();
+    let now_ms = now_dt.timestamp_millis();
+
+    let (new_avg_cost, new_stock_value, cogs, effective_unit_cost, lot_allocations_json) =
+        if is_incoming {
+            let added_value = match input.exact_value_paise {
+                Some(v) if v >= 0 => v,
+                _ => calc_line_amount_paise(abs_qty, input.unit_cost_paise.max(0))?,
+            };
+            let new_avg = compute_mwa_avg_cost(
+                total_stock_value_paise,
+                current_stock_milli,
+                added_value,
+                abs_qty,
+            );
+            let new_value = total_stock_value_paise + added_value;
+
+            let source_type = match input.reason.as_str() {
+                "OPENING_STOCK" => "OPENING_STOCK",
+                "SALES_RETURN" => "SALES_RETURN",
+                "PRODUCTION" => "PRODUCTION",
+                "ADJUSTMENT" | "REVERSAL" | "RETURN" => "ADJUSTMENT",
+                _ => "PURCHASE",
+            };
+
+            let lot_id = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO inventory_lots (
+                    id, item_id, lot_date, lot_date_epoch_ms, source_tx_id, source_type,
+                    initial_qty_milli, remaining_qty_milli,
+                    unit_cost_paise, total_lot_value_paise, remaining_value_paise,
+                    reason, created_at, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?9,?10,?11,?11)",
+                params![
+                    lot_id,
+                    input.item_id,
+                    input.movement_date,
+                    input.movement_date_epoch_ms,
+                    input.linked_tx_id,
+                    source_type,
+                    abs_qty,
+                    input.unit_cost_paise.max(0),
+                    added_value,
+                    input.reason,
+                    now,
+                ],
+            )?;
+
+            let alloc = serde_json::json!([{
+                "lotId": lot_id,
+                "qtyMilli": abs_qty,
+                "unitCostPaise": input.unit_cost_paise.max(0),
+                "valuePaise": added_value
+            }]);
+            (
+                new_avg,
+                new_value,
+                0i64,
+                input.unit_cost_paise.max(0),
+                alloc.to_string(),
+            )
+        } else if valuation_method == "FIFO" {
+            // ── Outgoing FIFO lot consumption ────────────────
+            let mut stmt = tx.prepare(
+                "SELECT id, remaining_qty_milli, unit_cost_paise, remaining_value_paise
+                 FROM inventory_lots
+                 WHERE item_id = ?1 AND remaining_qty_milli > 0
+                 ORDER BY lot_date_epoch_ms ASC, created_at ASC, id ASC",
+            )?;
+            let lots = stmt
+                .query_map(params![input.item_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut remaining_needed = abs_qty;
+            let mut cogs_acc = 0i64;
+            let mut allocs = Vec::new();
+
+            for (lot_id, lot_rem_qty, lot_unit_cost, lot_rem_val) in lots {
+                if remaining_needed <= 0 {
+                    break;
+                }
+                let take_qty = remaining_needed.min(lot_rem_qty);
+                let take_val = if take_qty >= lot_rem_qty {
+                    lot_rem_val
+                } else {
+                    half_up_div((lot_rem_val as i128) * (take_qty as i128), lot_rem_qty as i128)
+                };
+
+                tx.execute(
+                    "UPDATE inventory_lots
+                     SET remaining_qty_milli = remaining_qty_milli - ?1,
+                         remaining_value_paise = remaining_value_paise - ?2,
+                         updated_at = ?3
+                     WHERE id = ?4",
+                    params![take_qty, take_val, now, lot_id],
+                )?;
+
+                cogs_acc += take_val;
+                remaining_needed -= take_qty;
+                allocs.push(serde_json::json!({
+                    "lotId": lot_id,
+                    "qtyMilli": take_qty,
+                    "unitCostPaise": lot_unit_cost,
+                    "valuePaise": take_val
+                }));
+            }
+
+            // Legacy/un-lotted stock fallback if physical stock existed without lots (cost 0)
+            let new_stock_qty = current_stock_milli - abs_qty;
+            let new_value = (total_stock_value_paise - cogs_acc).max(0);
+            let new_avg = if new_stock_qty > 0 {
+                floor_div((new_value as i128) * 1000, new_stock_qty as i128)
+            } else {
+                0
+            };
+            let eff_unit = if abs_qty > 0 {
+                half_up_div((cogs_acc as i128) * 1000, abs_qty as i128)
+            } else {
+                0
+            };
+            (
+                new_avg,
+                new_value,
+                cogs_acc,
+                eff_unit,
+                serde_json::Value::Array(allocs).to_string(),
+            )
+        } else {
+            // ── Outgoing MWA (Default) ────────────────────────
+            let cogs = compute_cogs_mwa(total_stock_value_paise, current_stock_milli, abs_qty);
+            let new_value = (total_stock_value_paise - cogs).max(0);
+            let new_stock_qty = current_stock_milli - abs_qty;
+            let new_avg = if new_stock_qty > 0 {
+                floor_div((new_value as i128) * 1000, new_stock_qty as i128)
+            } else {
+                0
+            };
+            let eff_unit = if abs_qty > 0 {
+                half_up_div((cogs as i128) * 1000, abs_qty as i128)
+            } else {
+                0
+            };
+            let alloc = serde_json::json!([{
+                "lotId": "MWA",
+                "qtyMilli": abs_qty,
+                "unitCostPaise": eff_unit,
+                "valuePaise": cogs
+            }]);
+            (new_avg, new_value, cogs, eff_unit, alloc.to_string())
+        };
+
+    let new_stock_milli = current_stock_milli + input.qty_milli_delta;
+
+    let updated = tx.execute(
+        "UPDATE inventory_items
+         SET current_stock_milli     = ?1,
+             avg_cost_paise          = ?2,
+             total_stock_value_paise = ?3,
+             version                 = version + 1,
+             updated_at              = ?4
+         WHERE id = ?5 AND version = ?6 AND is_archived = 0",
+        params![
+            new_stock_milli,
+            new_avg_cost,
+            new_stock_value,
+            now,
+            input.item_id,
+            cur_version,
+        ],
+    )?;
+    if updated == 0 {
+        return Err(AppError::Conflict(
+            "Concurrent stock modification detected; please retry.".into(),
+        ));
+    }
+
+    let inv_tx_id = Uuid::new_v4().to_string();
+    let txn_code = format!(
+        "{}-{}",
+        if is_incoming { "IN" } else { "OUT" },
+        &inv_tx_id[..8].to_uppercase()
+    );
+    let action = if is_incoming { "STOCK_IN" } else { "STOCK_OUT" };
+    let value_delta = if is_incoming {
+        new_stock_value - total_stock_value_paise
+    } else {
+        -cogs
+    };
+
+    tx.execute(
+        "INSERT INTO inventory_transactions (
+            id, txn_code, item_id, action, reason, quantity_milli,
+            previous_stock_milli, new_stock_milli, notes,
+            created_at, created_at_epoch_ms,
+            tx_date, tx_date_epoch_ms,
+            unit_cost_paise, value_delta_paise, stock_value_after_paise,
+            linked_transaction_id, lot_allocations_json
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+        params![
+            inv_tx_id,
+            txn_code,
+            input.item_id,
+            action,
+            input.reason,
+            abs_qty,
+            current_stock_milli,
+            new_stock_milli,
+            input.notes,
+            now,
+            now_ms,
+            input.movement_date,
+            input.movement_date_epoch_ms,
+            effective_unit_cost,
+            value_delta,
+            new_stock_value,
+            input.linked_tx_id,
+            lot_allocations_json,
+        ],
+    )?;
+
+    Ok(CostingResult {
+        cogs_paise: cogs,
+        avg_cost_paise: new_avg_cost,
+        stock_value_after_paise: new_stock_value,
+        lot_allocations_json,
+    })
+}
+
+/// Set opening stock (or assign cost basis for existing V1.1 uncosted stock when opening_cost > 0).
+pub fn record_opening_stock_in_tx(
+    tx: &Connection,
+    item_id: &str,
+    qty_milli: i64,
+    unit_cost_paise: i64,
+    movement_date: &str,
+    movement_date_epoch_ms: i64,
+) -> AppResult<CostingResult> {
+    if qty_milli <= 0 || unit_cost_paise < 0 {
+        return Err(AppError::Validation(
+            "Opening stock quantity must be positive and cost non-negative.".into(),
+        ));
+    }
+    let (current_stock_milli, current_val): (i64, i64) = tx.query_row(
+        "SELECT current_stock_milli, total_stock_value_paise FROM inventory_items WHERE id = ?1 AND is_archived = 0",
+        params![item_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    if current_stock_milli != 0 || current_val != 0 {
+        return Err(AppError::Validation(
+            "Opening stock can only be set when current stock is zero. \
+             Use stock adjustment or confirm opening cost for legacy stock instead.".into(),
+        ));
+    }
+
+    apply_stock_movement_in_tx(
+        tx,
+        StockMovementInput {
+            item_id: item_id.to_string(),
+            qty_milli_delta: qty_milli,
+            unit_cost_paise,
+            exact_value_paise: None,
+            linked_tx_id: None,
+            reason: "OPENING_STOCK".to_string(),
+            movement_date: movement_date.to_string(),
+            movement_date_epoch_ms,
+            notes: "Opening Stock".to_string(),
+        },
+    )
+}
+
+/// Explicitly confirms opening unit cost for legacy V1/V1.1 items that already had
+/// physical stock (`current_stock_milli > 0` and `total_stock_value_paise == 0`).
+pub fn assign_legacy_opening_cost_in_tx(
+    tx: &Connection,
+    item_id: &str,
+    unit_cost_paise: i64,
+    as_of_date: &str,
+    as_of_epoch_ms: i64,
+) -> AppResult<i64> {
+    if unit_cost_paise < 0 {
+        return Err(AppError::Validation("Unit cost cannot be negative".into()));
+    }
+    let (stock_milli, existing_val): (i64, i64) = tx.query_row(
+        "SELECT current_stock_milli, total_stock_value_paise FROM inventory_items WHERE id = ?1 AND is_archived = 0",
+        params![item_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if stock_milli <= 0 {
+        return Err(AppError::Validation(
+            "Item has no existing positive stock to value.".into(),
+        ));
+    }
+    if existing_val > 0 {
+        return Err(AppError::Validation(
+            "Item already has stock valuation assigned.".into(),
+        ));
+    }
+
+    let total_val = calc_line_amount_paise(stock_milli, unit_cost_paise)?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    tx.execute(
+        "UPDATE inventory_items
+         SET avg_cost_paise = ?1, total_stock_value_paise = ?2, version = version + 1, updated_at = ?3
+         WHERE id = ?4",
+        params![unit_cost_paise, total_val, now, item_id],
+    )?;
+
+    let lot_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO inventory_lots (
+            id, item_id, lot_date, lot_date_epoch_ms, source_tx_id, source_type,
+            initial_qty_milli, remaining_qty_milli, unit_cost_paise,
+            total_lot_value_paise, remaining_value_paise, reason, created_at, updated_at
+        ) VALUES (?1,?2,?3,?4,NULL,'OPENING_STOCK',?5,?5,?6,?7,?7,'OPENING_STOCK',?8,?8)",
+        params![lot_id, item_id, as_of_date, as_of_epoch_ms, stock_milli, unit_cost_paise, total_val, now],
+    )?;
+
+    Ok(total_val)
+}
+
+/// Chronological per-SKU replay when a backdated movement is inserted or edited.
+/// Replays all movements for `item_id` sorted by `(tx_date_epoch_ms ASC, created_at ASC, id ASC)`,
+/// failing cleanly if any historical point dips below zero physical stock.
+pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult<()> {
+    let valuation_method: String = tx
+        .query_row(
+            "SELECT inventory_valuation_method FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "WEIGHTED_AVG".to_string());
+
+    // Fetch all movements chronologically
+    let mut stmt = tx.prepare(
+        "SELECT id, action, reason, quantity_milli, unit_cost_paise, tx_date, tx_date_epoch_ms, linked_transaction_id
+         FROM inventory_transactions
+         WHERE item_id = ?1
+         ORDER BY tx_date_epoch_ms ASC, created_at ASC, id ASC",
+    )?;
+    let movements = stmt
+        .query_map(params![item_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    // Clear existing lots for this SKU and rebuild cleanly
+    tx.execute("DELETE FROM inventory_lots WHERE item_id = ?1", params![item_id])?;
+
+    let mut running_qty = 0i64;
+    let mut running_val = 0i64;
+    let mut running_avg = 0i64;
+    let mut fifo_lots: Vec<(String, i64, i64, i64)> = Vec::new(); // (id, rem_qty, unit_cost, rem_val)
+    let now = chrono::Utc::now().to_rfc3339();
+
+    for (mv_id, action, reason, qty, unit_cost, mv_date, mv_epoch, linked_tx) in movements {
+        let prev_qty = running_qty;
+        if action == "STOCK_IN" {
+            let added_val = calc_line_amount_paise_safe(qty, unit_cost.max(0));
+            running_avg = compute_mwa_avg_cost(running_val, running_qty, added_val, qty);
+            running_qty += qty;
+            running_val += added_val;
+
+            let lot_id = Uuid::new_v4().to_string();
+            let source_type = match reason.as_str() {
+                "OPENING_STOCK" => "OPENING_STOCK",
+                "SALES_RETURN" => "SALES_RETURN",
+                "PRODUCTION" => "PRODUCTION",
+                "ADJUSTMENT" | "REVERSAL" | "RETURN" => "ADJUSTMENT",
+                _ => "PURCHASE",
+            };
+            tx.execute(
+                "INSERT INTO inventory_lots (
+                    id, item_id, lot_date, lot_date_epoch_ms, source_tx_id, source_type,
+                    initial_qty_milli, remaining_qty_milli, unit_cost_paise,
+                    total_lot_value_paise, remaining_value_paise, reason, created_at, updated_at
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?9,?10,?11,?11)",
+                params![lot_id, item_id, mv_date, mv_epoch, linked_tx, source_type, qty, unit_cost.max(0), added_val, reason, now],
+            )?;
+            fifo_lots.push((lot_id.clone(), qty, unit_cost.max(0), added_val));
+
+            tx.execute(
+                "UPDATE inventory_transactions
+                 SET previous_stock_milli = ?1, new_stock_milli = ?2,
+                     value_delta_paise = ?3, stock_value_after_paise = ?4
+                 WHERE id = ?5",
+                params![prev_qty, running_qty, added_val, running_val, mv_id],
+            )?;
+        } else {
+            // STOCK_OUT
+            if running_qty < qty {
+                return Err(AppError::InsufficientStock(format!(
+                    "Historical stock on {} cannot go negative during chronological replay (available {:.3}, needed {:.3})",
+                    mv_date,
+                    running_qty as f64 / 1000.0,
+                    qty as f64 / 1000.0
+                )));
+            }
+
+            let cogs = if valuation_method == "FIFO" {
+                let mut need = qty;
+                let mut acc = 0i64;
+                for lot in &mut fifo_lots {
+                    if need <= 0 {
+                        break;
+                    }
+                    if lot.1 <= 0 {
+                        continue;
+                    }
+                    let take = need.min(lot.1);
+                    let take_val = if take >= lot.1 {
+                        lot.3
+                    } else {
+                        half_up_div((lot.3 as i128) * (take as i128), lot.1 as i128)
+                    };
+                    lot.1 -= take;
+                    lot.3 -= take_val;
+                    acc += take_val;
+                    need -= take;
+                    tx.execute(
+                        "UPDATE inventory_lots SET remaining_qty_milli = ?1, remaining_value_paise = ?2 WHERE id = ?3",
+                        params![lot.1, lot.3, lot.0],
+                    )?;
+                }
+                acc
+            } else {
+                compute_cogs_mwa(running_val, running_qty, qty)
+            };
+
+            running_qty -= qty;
+            running_val = (running_val - cogs).max(0);
+            running_avg = if running_qty > 0 {
+                floor_div((running_val as i128) * 1000, running_qty as i128)
+            } else {
+                0
+            };
+            let eff_unit = if qty > 0 {
+                half_up_div((cogs as i128) * 1000, qty as i128)
+            } else {
+                0
+            };
+
+            tx.execute(
+                "UPDATE inventory_transactions
+                 SET previous_stock_milli = ?1, new_stock_milli = ?2,
+                     unit_cost_paise = ?3, value_delta_paise = ?4, stock_value_after_paise = ?5
+                 WHERE id = ?6",
+                params![prev_qty, running_qty, eff_unit, -cogs, running_val, mv_id],
+            )?;
+
+            // Update linked sale transaction COGS + GP if linked
+            if let Some(ref tx_id) = linked_tx {
+                tx.execute(
+                    "UPDATE transaction_items
+                     SET cogs_paise = ?1, unit_cost_paise = ?2
+                     WHERE transaction_id = ?3 AND item_id = ?4",
+                    params![cogs, eff_unit, tx_id, item_id],
+                )?;
+                // Recompute parent transaction total_cogs_paise and gross_profit_paise
+                tx.execute(
+                    "UPDATE transactions
+                     SET total_cogs_paise = COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
+                         gross_profit_paise = subtotal_paise - COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![tx_id, now],
+                )?;
+            }
+        }
+    }
+
+    // Update SKU master state
+    tx.execute(
+        "UPDATE inventory_items
+         SET current_stock_milli = ?1, avg_cost_paise = ?2, total_stock_value_paise = ?3,
+             version = version + 1, updated_at = ?4
+         WHERE id = ?5",
+        params![running_qty, running_avg, running_val, now, item_id],
+    )?;
+
+    Ok(())
+}
+
+// ── Unit tests ───────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mwa_basic() {
+        // 100 fans @ ₹700 (70,000 paise) -> asset ₹70,000 (7,000,000 paise)
+        // Purchase 50 fans @ ₹800 (80,000 paise) -> added ₹40,000 (4,000,000 paise)
+        // New total = ₹110,000 for 150 fans -> ₹733.33 / fan (73,333 paise)
+        let new_avg = compute_mwa_avg_cost(7_000_000, 100_000, 4_000_000, 50_000);
+        assert_eq!(new_avg, 73_333);
+    }
+
+    #[test]
+    fn test_cogs_full_sellout_zero_drift() {
+        let cogs = compute_cogs_mwa(7_000_000, 100_000, 100_000);
+        assert_eq!(cogs, 7_000_000);
+    }
+
+    #[test]
+    fn test_cogs_partial() {
+        let cogs = compute_cogs_mwa(7_000_000, 100_000, 60_000);
+        assert_eq!(cogs, 4_200_000);
+    }
+
+    #[test]
+    fn test_cogs_odd_paise_half_up() {
+        let cogs = compute_cogs_mwa(100, 3_000, 2_000);
+        assert_eq!(cogs, 67);
+    }
+
+    #[test]
+    fn test_cogs_zero_stock() {
+        assert_eq!(compute_cogs_mwa(0, 0, 1_000), 0);
+    }
+}

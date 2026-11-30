@@ -1,13 +1,13 @@
 {
   "ok": true,
   "command": "schema",
-  "appVersion": "1.1.0",
-  "schemaVersion": 4,
+  "appVersion": "1.2.0",
+  "schemaVersion": 5,
   "dbInstanceId": null,
   "dataDir": null,
-  "timestamp": "2026-11-29T18:31:51.118706+00:00",
+  "timestamp": "2026-11-30T14:16:37.863700+00:00",
   "data": {
-    "appVersion": "1.1.0",
+    "appVersion": "1.2.0",
     "cliCommands": {
       "auth": [
         "auth login --username <id> --password-stdin [--scope read|propose] [--agent-source <name>]",
@@ -33,10 +33,14 @@
         "customers search [--name <q>] [--phone <p>] [--has-due] [--page <n>] [--limit <n>]",
         "customers get --id <CUSTOMER_ID>",
         "customers ledger --id <CUSTOMER_ID> [--page <n>] [--limit <n>]",
+        "suppliers search [--name <q>] [--has-due] [--page <n>] [--limit <n>]",
         "products search [--name <q>] [--page <n>] [--limit <n>]",
         "stock movements [--item-id <ID>] [--page <n>] [--limit <n>]",
         "sales list [--customer-id <ID>] [--page <n>] [--limit <n>]",
+        "purchases list [--supplier-id <ID>] [--page <n>] [--limit <n>]",
         "payments list [--customer-id <ID>] [--page <n>] [--limit <n>]",
+        "expenses list [--category <CAT>] [--page <n>] [--limit <n>]",
+        "profit summary [--timeframe 7d|30d|yearly|fy]",
         "labour list [--search <q>] [--page <n>] [--limit <n>]",
         "vehicles list",
         "dashboard",
@@ -44,7 +48,7 @@
         "audit list [--batch-id <ID>] [--page <n>] [--limit <n>]"
       ]
     },
-    "databaseTargetSchemaVersion": 4,
+    "databaseTargetSchemaVersion": 5,
     "operationSchemas": {
       "archive_inventory_item": {
         "required": [
@@ -89,6 +93,20 @@
           "name"
         ]
       },
+      "create_expense": {
+        "optional": [
+          "vendorName",
+          "notes"
+        ],
+        "required": [
+          "type",
+          "expenseDate",
+          "category",
+          "description",
+          "amountPaise",
+          "paymentMethod"
+        ]
+      },
       "create_inventory_item": {
         "optional": [
           "category",
@@ -130,6 +148,38 @@
           "amountPaise"
         ]
       },
+      "create_purchase": {
+        "oneOf": [
+          "supplierId",
+          "tempCustomerRef"
+        ],
+        "optional": [
+          "inwardFreightPaise",
+          "paidAmountPaise",
+          "paymentMethod",
+          "date",
+          "notes",
+          "sourceAttachmentPath",
+          "idempotencyKey"
+        ],
+        "required": [
+          "type",
+          "items"
+        ]
+      },
+      "create_purchase_return": {
+        "optional": [
+          "originalPurchaseTxId",
+          "date",
+          "notes",
+          "idempotencyKey"
+        ],
+        "required": [
+          "type",
+          "supplierId",
+          "items"
+        ]
+      },
       "create_sale": {
         "oneOf": [
           "customerId",
@@ -138,7 +188,9 @@
         "optional": [
           "transportationCostPaise",
           "paidAmountPaise",
+          "paymentMethod",
           "date",
+          "notes",
           "sourceAttachmentPath",
           "aiReportedTotalPaise",
           "idempotencyKey"
@@ -147,6 +199,19 @@
           "type",
           "saleType",
           "items"
+        ]
+      },
+      "create_sales_return": {
+        "optional": [
+          "isDamaged",
+          "date",
+          "notes",
+          "idempotencyKey"
+        ],
+        "required": [
+          "type",
+          "originalTransactionId",
+          "returnItems"
         ]
       },
       "create_vehicle": {
@@ -248,6 +313,10 @@
       "create_customer",
       "update_customer",
       "create_sale",
+      "create_purchase",
+      "create_sales_return",
+      "create_purchase_return",
+      "create_expense",
       "create_payment",
       "attach_receipt",
       "create_inventory_item",
@@ -283,7 +352,7 @@
       "merge_customers",
       "disable_"
     ],
-    "schemaVersion": "1.1.0",
+    "schemaVersion": "1.2.0",
     "securityModel": {
       "agentScopes": [
         "read",

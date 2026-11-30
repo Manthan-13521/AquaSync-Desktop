@@ -5,11 +5,12 @@
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    CustomerListFilter, ExportResult, GenerateInvoiceInput, InvoiceRecord, TransactionFilter,
+    CustomerListFilter, ExportResult, GenerateInvoiceInput, GenerateLinkedInvoiceInput,
+    InvoiceProductLine, InvoiceRecord, TransactionFilter,
 };
 use crate::services::business::get_business_profile;
 use crate::services::customers::build_customer_where_clause;
-use crate::services::ledger::build_transaction_where_clause;
+use crate::services::ledger::{build_transaction_where_clause, get_transaction_by_id};
 use crate::services::{
     calc_line_amount_paise, calc_tax_paise, format_indian_integer, format_inr_plain,
     number_to_words_indian,
@@ -408,9 +409,122 @@ pub fn export_transactions_pdf(
     ))
 }
 
+pub fn get_next_invoice_number(conn: &Connection) -> AppResult<String> {
+    let biz = get_business_profile(conn)?;
+    Ok(format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq))
+}
+
 pub fn generate_invoice_pdf(
     conn: &mut Connection,
     input: GenerateInvoiceInput,
+) -> AppResult<(ExportResult, InvoiceRecord)> {
+    generate_invoice_pdf_internal(conn, input, None, false)
+}
+
+pub fn generate_linked_invoice_pdf(
+    conn: &mut Connection,
+    input: GenerateLinkedInvoiceInput,
+) -> AppResult<(ExportResult, InvoiceRecord)> {
+    // Check if an invoice is already linked 1:1 to this sale
+    let existing_inv: Option<String> = conn
+        .query_row(
+            "SELECT invoice_number FROM invoices WHERE sale_transaction_id = ?1",
+            params![input.sale_transaction_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(inv_no) = existing_inv {
+        return Err(AppError::Conflict(format!(
+            "An invoice ({}) is already linked to this sale transaction.",
+            inv_no
+        )));
+    }
+
+    let sale = get_transaction_by_id(conn, &input.sale_transaction_id)?;
+    if sale.category != "SALE" || sale.transaction_type != "sent" {
+        return Err(AppError::Validation(
+            "Only outgoing SALE transactions can be linked to a Tax Invoice.".into(),
+        ));
+    }
+    if sale.is_reversed {
+        return Err(AppError::Conflict(
+            "Cannot generate an invoice for a reversed sale.".into(),
+        ));
+    }
+
+    let biz = get_business_profile(conn)?;
+    let cust = crate::services::customers::get_customer_detail(conn, &sale.customer_id)?.customer;
+
+    let inv_num = match input
+        .invoice_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(n) => n.to_string(),
+        None => format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq),
+    };
+
+    let mut products: Vec<InvoiceProductLine> = sale
+        .item_links
+        .iter()
+        .map(|it| {
+            let eff_rate = if it.qty_milli > 0 && it.discount_paise > 0 {
+                let net_line = (it.qty_milli * it.price_paise / 1000) - it.discount_paise;
+                (net_line * 1000 / it.qty_milli).max(0)
+            } else {
+                it.price_paise
+            };
+            InvoiceProductLine {
+                desc: it.name.clone(),
+                hsn: it.hsn_code.clone(),
+                qty_milli: it.qty_milli,
+                rate_paise: eff_rate,
+            }
+        })
+        .collect();
+
+    if sale.outward_freight_paise > 0 {
+        products.push(InvoiceProductLine {
+            desc: "Freight / Transportation Charges".to_string(),
+            hsn: "9965".to_string(),
+            qty_milli: 1000,
+            rate_paise: sale.outward_freight_paise,
+        });
+    }
+
+    let gen_input = GenerateInvoiceInput {
+        invoice_number: inv_num,
+        invoice_date: sale.tx_date,
+        dc_number: input.dc_number,
+        order_number: input.order_number,
+        vehicle_number: input.vehicle_number,
+        waybill_number: input.waybill_number,
+        customer_id: Some(cust.id),
+        customer_name: cust.name,
+        customer_business_name: cust.business_name,
+        customer_addr1: cust.address,
+        customer_addr2: cust.phone,
+        customer_gst: cust.gst_number,
+        bdesc: biz.invoice_description.clone(),
+        cgst_bps: input.cgst_bps,
+        sgst_bps: input.sgst_bps,
+        igst_bps: input.igst_bps,
+        bank_name: biz.bank_name.clone(),
+        bank_branch: biz.bank_branch.clone(),
+        bank_account: biz.bank_account.clone(),
+        bank_ifsc: biz.bank_ifsc.clone(),
+        products,
+    };
+
+    generate_invoice_pdf_internal(conn, gen_input, Some(sale.id), true)
+}
+
+fn generate_invoice_pdf_internal(
+    conn: &mut Connection,
+    input: GenerateInvoiceInput,
+    sale_transaction_id: Option<String>,
+    stock_handled_by_sale: bool,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     if input.invoice_number.trim().is_empty() {
         return Err(AppError::Validation("Invoice number is required".into()));
@@ -421,6 +535,12 @@ pub fn generate_invoice_pdf(
     if input.products.is_empty() {
         return Err(AppError::Validation(
             "At least one product line is required".into(),
+        ));
+    }
+    // Mutual exclusion: intra-state (CGST+SGST) OR inter-state (IGST), never both!
+    if (input.cgst_bps > 0 || input.sgst_bps > 0) && input.igst_bps > 0 {
+        return Err(AppError::Validation(
+            "CGST/SGST (intra-state) and IGST (inter-state) are mutually exclusive on the same invoice.".into(),
         ));
     }
 
@@ -447,7 +567,7 @@ pub fn generate_invoice_pdf(
         Mm(297.0),
         "Invoice",
     );
-    let layer = doc.get_page(page1).get_layer(layer1);
+    let mut layer = doc.get_page(page1).get_layer(layer1);
     let font_reg = doc
         .add_builtin_font(printpdf::BuiltinFont::Helvetica)
         .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
@@ -532,19 +652,28 @@ pub fn generate_invoice_pdf(
         );
     }
 
-    // Table header
+    let draw_table_hdr = |l: &PdfLayerReference, hdr_top: f32| {
+        draw_line(l, 12.0, hdr_top, 198.0, hdr_top);
+        write_text(l, &font_bold, 8.5, 14.0, hdr_top - 5.0, "#");
+        write_text(l, &font_bold, 8.5, 22.0, hdr_top - 5.0, "Description");
+        write_text(l, &font_bold, 8.5, 98.0, hdr_top - 5.0, "HSN");
+        write_text(l, &font_bold, 8.5, 120.0, hdr_top - 5.0, "Qty");
+        write_text(l, &font_bold, 8.5, 142.0, hdr_top - 5.0, "Rate");
+        write_text(l, &font_bold, 8.5, 168.0, hdr_top - 5.0, "Amount");
+        draw_line(l, 12.0, hdr_top - 7.5, 198.0, hdr_top - 7.5);
+    };
+
     let top = 219.0f32;
-    draw_line(&layer, 12.0, top, 198.0, top);
-    write_text(&layer, &font_bold, 8.5, 14.0, top - 5.0, "#");
-    write_text(&layer, &font_bold, 8.5, 22.0, top - 5.0, "Description");
-    write_text(&layer, &font_bold, 8.5, 98.0, top - 5.0, "HSN");
-    write_text(&layer, &font_bold, 8.5, 120.0, top - 5.0, "Qty");
-    write_text(&layer, &font_bold, 8.5, 142.0, top - 5.0, "Rate");
-    write_text(&layer, &font_bold, 8.5, 168.0, top - 5.0, "Amount");
-    draw_line(&layer, 12.0, top - 7.5, 198.0, top - 7.5);
+    draw_table_hdr(&layer, top);
 
     let mut y = top - 13.0;
     for (idx, (line, amt)) in input.products.iter().zip(line_subtotals.iter()).enumerate() {
+        if y < 52.0 {
+            let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Invoice Cont.");
+            layer = doc.get_page(new_p).get_layer(new_l);
+            draw_table_hdr(&layer, 280.0);
+            y = 267.0;
+        }
         write_text(&layer, &font_reg, 8.5, 14.0, y, &format!("{}", idx + 1));
         write_text(
             &layer,
@@ -584,6 +713,12 @@ pub fn generate_invoice_pdf(
             ),
         );
         y -= 6.0;
+    }
+
+    if y < 78.0 {
+        let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Invoice Summary");
+        layer = doc.get_page(new_p).get_layer(new_l);
+        y = 270.0;
     }
 
     draw_line(&layer, 12.0, y, 198.0, y);
@@ -678,7 +813,7 @@ pub fn generate_invoice_pdf(
         .save_to_bytes()
         .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
 
-    // Persist invoice record
+    // Persist invoice record + increment sequence atomically
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
     let payload_json = serde_json::to_string(&input)
@@ -694,8 +829,9 @@ pub fn generate_invoice_pdf(
     conn.execute(
         "INSERT INTO invoices (
             id, invoice_number, invoice_date, customer_id, customer_name, payload_json,
-            subtotal_paise, cgst_paise, sgst_paise, igst_paise, grand_total_paise, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            subtotal_paise, cgst_paise, sgst_paise, igst_paise, grand_total_paise,
+            sale_transaction_id, stock_handled_by_sale, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id,
             input.invoice_number,
@@ -708,9 +844,16 @@ pub fn generate_invoice_pdf(
             sgst_paise,
             igst_paise,
             grand_total_paise,
+            sale_transaction_id,
+            if stock_handled_by_sale { 1 } else { 0 },
             now_str
         ],
     )?;
+
+    let _ = conn.execute(
+        "UPDATE business_profile SET invoice_next_seq = invoice_next_seq + 1 WHERE id = 1",
+        [],
+    );
 
     let safe_num: String = input
         .invoice_number
@@ -730,6 +873,8 @@ pub fn generate_invoice_pdf(
         igst_paise,
         grand_total_paise,
         created_at: now_str,
+        sale_transaction_id,
+        stock_handled_by_sale,
     };
 
     Ok((
@@ -745,7 +890,8 @@ pub fn generate_invoice_pdf(
 pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, invoice_number, invoice_date, customer_id, customer_name,
-                subtotal_paise, cgst_paise, sgst_paise, igst_paise, grand_total_paise, created_at
+                subtotal_paise, cgst_paise, sgst_paise, igst_paise, grand_total_paise,
+                created_at, sale_transaction_id, stock_handled_by_sale
          FROM invoices ORDER BY created_at DESC LIMIT ?1",
     )?;
     let rows = stmt
@@ -762,6 +908,8 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
                 igst_paise: r.get(8)?,
                 grand_total_paise: r.get(9)?,
                 created_at: r.get(10)?,
+                sale_transaction_id: r.get(11)?,
+                stock_handled_by_sale: r.get::<_, i64>(12).unwrap_or(0) != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -1,7 +1,8 @@
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CreatePaymentInput, CreateSaleInput, PaginatedResponse, PaymentSummaryStats,
-    PaymentsPageResponse, TransactionFilter, TransactionItemDto, TransactionRecord,
+    PaymentsPageResponse, TransactionFilter, TransactionItemDto, TransactionItemLinkInfo,
+    TransactionRecord,
 };
 use crate::services::{
     calc_line_amount_paise, ist_end_exclusive_epoch_ms, ist_start_of_day_epoch_ms, parse_tx_date,
@@ -9,21 +10,53 @@ use crate::services::{
 use chrono::Utc;
 use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 
-fn load_transaction_items(conn: &Connection, tx_id: &str) -> AppResult<Vec<TransactionItemDto>> {
+fn load_transaction_items(
+    conn: &Connection,
+    tx_id: &str,
+) -> AppResult<(Vec<TransactionItemDto>, Vec<TransactionItemLinkInfo>)> {
     let mut stmt = conn.prepare(
-        "SELECT name, qty_milli, price_paise FROM transaction_items
+        "SELECT name, qty_milli, price_paise, item_id, hsn_code, discount_paise,
+                unit_cost_paise, cogs_paise, returned_qty_milli
+         FROM transaction_items
          WHERE transaction_id = ?1 ORDER BY line_order ASC",
     )?;
-    let items = stmt
+    let mut items = Vec::new();
+    let mut links = Vec::new();
+    let rows = stmt
         .query_map([tx_id], |r| {
-            Ok(TransactionItemDto {
-                name: r.get(0)?,
-                qty_milli: r.get(1)?,
-                price_paise: r.get(2)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(items)
+
+    for (name, qty_milli, price_paise, item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise, returned_qty_milli) in rows {
+        items.push(TransactionItemDto {
+            name: name.clone(),
+            qty_milli,
+            price_paise,
+        });
+        links.push(TransactionItemLinkInfo {
+            item_id,
+            name,
+            qty_milli,
+            price_paise,
+            hsn_code,
+            discount_paise,
+            unit_cost_paise,
+            cogs_paise,
+            returned_qty_milli,
+        });
+    }
+    Ok((items, links))
 }
 
 pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<TransactionRecord> {
@@ -31,7 +64,10 @@ pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<Transa
         .query_row(
             "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
                     t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                    t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+                    t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
+                    t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
+                    t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
+                    t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
              FROM transactions t
              JOIN customers c ON c.id = t.customer_id
              WHERE t.id = ?1",
@@ -52,6 +88,18 @@ pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<Transa
                     receipt_attachment_id: r.get(11)?,
                     items: Vec::new(),
                     created_at: r.get(12)?,
+                    doc_kind: r.get(13)?,
+                    is_reversed: r.get::<_, i64>(14)? != 0,
+                    reversal_of_tx_id: r.get(15)?,
+                    linked_sale_tx_id: r.get(16)?,
+                    subtotal_paise: r.get(17)?,
+                    discount_paise: r.get(18)?,
+                    outward_freight_paise: r.get(19)?,
+                    inward_freight_paise: r.get(20)?,
+                    total_cogs_paise: r.get(21)?,
+                    gross_profit_paise: r.get(22)?,
+                    cost_status: r.get(23)?,
+                    item_links: Vec::new(),
                 })
             },
         )
@@ -60,8 +108,10 @@ pub fn get_transaction_by_id(conn: &Connection, tx_id: &str) -> AppResult<Transa
     let Some(mut tx) = row else {
         return Err(AppError::NotFound("Transaction not found".into()));
     };
-    if tx.category == "SALE" {
-        tx.items = load_transaction_items(conn, &tx.id)?;
+    if tx.category != "PAYMENT" {
+        let (items, links) = load_transaction_items(conn, &tx.id)?;
+        tx.items = items;
+        tx.item_links = links;
     }
     Ok(tx)
 }
@@ -169,13 +219,19 @@ pub fn create_sale_in_tx(
 
     let tx_id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
+    let payment_method = if input.paid_amount_paise > 0 {
+        Some("cash")
+    } else {
+        None
+    };
 
     conn.execute(
         "INSERT INTO transactions (
             id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
-            amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
-            notes, receipt_attachment_id, idempotency_key, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 'SALE', ?5, ?6, ?7, ?8, NULL, '', ?9, ?10, ?11, ?11)",
+            amount_paise, paid_amount_paise, transportation_cost_paise, outward_freight_paise,
+            subtotal_paise, payment_method, notes, receipt_attachment_id, idempotency_key,
+            doc_kind, cost_status, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'SALE', ?5, ?6, ?7, ?8, ?8, ?9, ?10, '', ?11, ?12, 'SALE', 'MISSING_COST', ?13, ?13)",
         params![
             tx_id,
             input.customer_id,
@@ -185,6 +241,8 @@ pub fn create_sale_in_tx(
             total_paise,
             input.paid_amount_paise,
             input.transportation_cost_paise,
+            subtotal_paise,
+            payment_method,
             input.receipt_attachment_id,
             idem_key,
             now_str
@@ -260,9 +318,9 @@ pub fn create_payment_in_tx(
             "Payment amount must be positive".into(),
         ));
     }
-    if !matches!(input.payment_method.as_str(), "cash" | "upi") {
+    if !matches!(input.payment_method.as_str(), "cash" | "upi" | "bank") {
         return Err(AppError::Validation(
-            "Payment method must be 'cash' or 'upi'".into(),
+            "Payment method must be 'cash', 'upi', or 'bank'".into(),
         ));
     }
     if !matches!(input.payment_type.as_str(), "received" | "paid" | "sent") {
@@ -315,13 +373,19 @@ pub fn create_payment_in_tx(
 
     let tx_id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
+    let doc_kind = if input.payment_type == "received" {
+        "PAYMENT_RECEIVED"
+    } else {
+        "PAYMENT_MADE"
+    };
 
     conn.execute(
         "INSERT INTO transactions (
             id, customer_id, tx_date, tx_date_epoch_ms, category, transaction_type,
             amount_paise, paid_amount_paise, transportation_cost_paise, payment_method,
-            notes, receipt_attachment_id, idempotency_key, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, 'PAYMENT', ?5, ?6, 0, 0, ?7, ?8, ?9, ?10, ?11, ?11)",
+            notes, receipt_attachment_id, idempotency_key,
+            doc_kind, cost_status, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, 'PAYMENT', ?5, ?6, 0, 0, ?7, ?8, ?9, ?10, ?11, 'NOT_APPLICABLE', ?12, ?12)",
         params![
             tx_id,
             input.customer_id,
@@ -333,6 +397,7 @@ pub fn create_payment_in_tx(
             notes,
             input.receipt_attachment_id,
             idem_key,
+            doc_kind,
             now_str
         ],
     )?;
@@ -412,10 +477,19 @@ pub fn build_transaction_where_clause(filter: &TransactionFilter) -> AppResult<(
     if filter.only_payments.unwrap_or(false) {
         clauses.push("t.category = 'PAYMENT'".to_string());
     } else if let Some(ref cat) = filter.category {
-        if cat == "SALE" {
-            clauses.push("t.category = 'SALE'".to_string());
-        } else if cat == "PAYMENT_OR_SPLIT" {
-            clauses.push("(t.category = 'PAYMENT' OR (t.category = 'SALE' AND t.paid_amount_paise > 0))".to_string());
+        match cat.as_str() {
+            "SALE" => clauses.push("t.category = 'SALE'".to_string()),
+            "PURCHASE" => clauses.push("t.category = 'PURCHASE'".to_string()),
+            "SALES_RETURN" => clauses.push("t.category = 'SALES_RETURN'".to_string()),
+            "PURCHASE_RETURN" => clauses.push("t.category = 'PURCHASE_RETURN'".to_string()),
+            "PAYMENT" => clauses.push("t.category = 'PAYMENT'".to_string()),
+            "PAYMENT_OR_SPLIT" => {
+                clauses.push(
+                    "(t.category = 'PAYMENT' OR (t.category IN ('SALE','PURCHASE') AND t.paid_amount_paise > 0))"
+                        .to_string(),
+                );
+            }
+            _ => {}
         }
     }
 
@@ -483,7 +557,10 @@ pub fn list_transactions(
     let query_sql = format!(
         "SELECT t.id, t.customer_id, c.name, t.tx_date, t.category, t.transaction_type,
                 t.amount_paise, t.paid_amount_paise, t.transportation_cost_paise,
-                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at
+                t.payment_method, t.notes, t.receipt_attachment_id, t.created_at,
+                t.doc_kind, t.is_reversed, t.reversal_of_tx_id, t.linked_sale_tx_id,
+                t.subtotal_paise, t.discount_paise, t.outward_freight_paise,
+                t.inward_freight_paise, t.total_cogs_paise, t.gross_profit_paise, t.cost_status
          FROM transactions t
          JOIN customers c ON c.id = t.customer_id
          {where_sql}
@@ -509,13 +586,27 @@ pub fn list_transactions(
                 receipt_attachment_id: r.get(11)?,
                 items: Vec::new(),
                 created_at: r.get(12)?,
+                doc_kind: r.get(13)?,
+                is_reversed: r.get::<_, i64>(14)? != 0,
+                reversal_of_tx_id: r.get(15)?,
+                linked_sale_tx_id: r.get(16)?,
+                subtotal_paise: r.get(17)?,
+                discount_paise: r.get(18)?,
+                outward_freight_paise: r.get(19)?,
+                inward_freight_paise: r.get(20)?,
+                total_cogs_paise: r.get(21)?,
+                gross_profit_paise: r.get(22)?,
+                cost_status: r.get(23)?,
+                item_links: Vec::new(),
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     for rec in &mut records {
-        if rec.category == "SALE" {
-            rec.items = load_transaction_items(conn, &rec.id)?;
+        if rec.category != "PAYMENT" {
+            let (items, links) = load_transaction_items(conn, &rec.id)?;
+            rec.items = items;
+            rec.item_links = links;
         }
     }
 
@@ -551,29 +642,33 @@ pub fn list_payments_with_summary(
     };
     let paginated = list_transactions(conn, &filter)?;
 
-    // Canonical cashflow summary computed in SQL across ALL matching records
-    let (receipts_paise, disbursements_paise): (i64, i64) = match customer_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cid) => conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0)
-             FROM transactions WHERE customer_id = ?1",
-            [cid],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?,
-        None => conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
-                                  WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise ELSE 0 END), 0)
-             FROM transactions",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?,
-    };
+    let (receipts_paise, disbursements_paise): (i64, i64) =
+        match customer_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cid) => conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
+                                      WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
+                                      WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
+                                      WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
+                                      WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
+                 FROM transactions WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind != 'REVERSAL'",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?,
+            None => conn.query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type='received' THEN amount_paise
+                                      WHEN category='SALE' AND transaction_type='sent' THEN paid_amount_paise ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN category='PAYMENT' AND transaction_type IN ('paid','sent') THEN amount_paise
+                                      WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
+                                      WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
+                                      WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
+                 FROM transactions WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?,
+        };
 
     Ok(PaymentsPageResponse {
         data: paginated.data,
