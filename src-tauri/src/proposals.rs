@@ -11,7 +11,7 @@
 use crate::db::{get_db_instance_id, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    AttachmentInfo, CreateCustomerInput, CreateLabourInput, CreatePaymentInput,
+    AttachmentInfo, CreateLabourInput, CreatePartyInput, CreatePaymentInput,
     CreatePurchaseInput, CreatePurchaseReturnInput, CreateSalesReturnInput, CreateStockItemInput,
     CreateVehicleInput, MarkAttendanceInput, PaginatedResponse, PayLabourInput, PostSaleV2Input,
     PurchaseItemInputDto, SaleItemV2Input, StockMovementInput,
@@ -123,6 +123,8 @@ pub enum ProposalOperation {
         #[serde(rename = "gstNumber")]
         gst_number: Option<String>,
         address: Option<String>,
+        #[serde(rename = "partyRole")]
+        party_role: Option<String>,
     },
     UpdateCustomer {
         id: String,
@@ -744,6 +746,7 @@ fn evaluate_batch_items(
                 name,
                 phone,
                 gst_number,
+                party_role,
                 ..
             } => {
                 let clean_name = name.trim();
@@ -770,10 +773,12 @@ fn evaluate_batch_items(
                 if let Some(ref tref) = temp_customer_ref {
                     temp_cust_balances.insert(tref.clone(), (clean_name.to_string(), 0));
                 }
+                let role_label = party_role.as_deref().unwrap_or("CUSTOMER");
                 target_type = Some("customers".into());
                 serde_json::json!({
-                    "summary": format!("Create new customer '{}'", clean_name),
+                    "summary": format!("Create new {} '{}'", role_label.to_lowercase(), clean_name),
                     "customerName": clean_name,
+                    "partyRole": role_label,
                     "tempCustomerRef": temp_customer_ref,
                     "beforeBalancePaise": 0,
                     "afterBalancePaise": 0,
@@ -2476,15 +2481,17 @@ pub fn apply_approved_batch(
                 business_name,
                 gst_number,
                 address,
+                party_role,
             } => {
-                let rec = customers::create_customer_in_tx(
+                let rec = customers::create_party_in_tx(
                     &tx,
-                    CreateCustomerInput {
+                    CreatePartyInput {
                         name,
                         phone,
                         business_name,
                         gst_number,
                         address,
+                        party_role,
                     },
                 )?;
                 if let Some(tref) = temp_customer_ref {
@@ -3351,7 +3358,7 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
             ]
         },
         "operationSchemas": {
-            "create_customer": { "required": ["type", "name"], "optional": ["tempCustomerRef", "phone", "businessName", "gstNumber", "address"] },
+            "create_customer": { "required": ["type", "name"], "optional": ["tempCustomerRef", "phone", "businessName", "gstNumber", "address", "partyRole"] },
             "update_customer": { "required": ["type", "id", "name"], "optional": ["phone", "businessName", "gstNumber", "address"] },
             "create_sale": { "required": ["type", "saleType", "items"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["transportationCostPaise", "paidAmountPaise", "paymentMethod", "date", "notes", "sourceAttachmentPath", "aiReportedTotalPaise", "idempotencyKey"] },
             "create_purchase": { "required": ["type", "items"], "oneOf": ["supplierId", "tempCustomerRef"], "optional": ["inwardFreightPaise", "paidAmountPaise", "paymentMethod", "date", "notes", "sourceAttachmentPath", "idempotencyKey"] },
