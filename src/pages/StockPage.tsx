@@ -17,9 +17,12 @@ import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
 import {
   formatMilli,
+  formatRupees,
   ipc,
   parseIpcError,
   parseQtyMilli,
+  rupeesToPaise,
+  todayIST,
   type InventoryItemRecord,
 } from "../lib/ipc";
 import { useShortcutListener } from "../lib/shortcuts";
@@ -65,19 +68,34 @@ export function StockPage() {
   const [newCat, setNewCat] = useState("General");
   const [newUnit, setNewUnit] = useState("Pcs");
   const [newMin, setNewMin] = useState("10");
+  const [newItemType, setNewItemType] = useState("FINISHED_GOOD");
+  const [newHsn, setNewHsn] = useState("");
+  const [newSellPrice, setNewSellPrice] = useState("");
+  const [newOpenStock, setNewOpenStock] = useState("");
+  const [newOpenCost, setNewOpenCost] = useState("");
 
   const [editItem, setEditItem] = useState<InventoryItemRecord | null>(null);
   const [editName, setEditName] = useState("");
   const [editCat, setEditCat] = useState("");
   const [editUnit, setEditUnit] = useState("");
   const [editMin, setEditMin] = useState("");
+  const [editItemType, setEditItemType] = useState("FINISHED_GOOD");
+  const [editHsn, setEditHsn] = useState("");
+  const [editSellPrice, setEditSellPrice] = useState("");
 
   const [moveModal, setMoveModal] = useState<{ item: InventoryItemRecord; mode: "in" | "out" } | null>(
     null,
   );
   const [moveQty, setMoveQty] = useState("");
+  const [moveUnitCost, setMoveUnitCost] = useState("");
+  const [moveDate, setMoveDate] = useState(todayIST());
   const [moveReason, setMoveReason] = useState("PURCHASE");
   const [moveNotes, setMoveNotes] = useState("");
+
+  const [costModal, setCostModal] = useState<InventoryItemRecord | null>(null);
+  const [assignCostRupees, setAssignCostRupees] = useState("");
+  const [assignCostDate, setAssignCostDate] = useState(todayIST());
+  const [archiveConfirm, setArchiveConfirm] = useState<InventoryItemRecord | null>(null);
 
   const invQuery = useQuery({
     queryKey: ["inventory", search, page],
@@ -90,22 +108,38 @@ export function StockPage() {
     enabled: tab === "history",
   });
 
+  const invalidateInventoryAll = () => {
+    void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-history"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+  };
+
   const createMut = useMutation({
     mutationFn: () =>
-      ipc.createInventoryItem({
+      ipc.createInventoryItemV2({
         name: newName,
         sku: newSku,
         category: newCat,
         unit: newUnit,
         minimumStockMilli: parseQtyMilli(newMin),
+        itemType: newItemType,
+        hsnCode: newHsn.trim() || undefined,
+        defaultSellPricePaise: newSellPrice ? rupeesToPaise(newSellPrice) : undefined,
+        openingStockMilli: newOpenStock ? parseQtyMilli(newOpenStock) : undefined,
+        openingUnitCostPaise: newOpenCost ? rupeesToPaise(newOpenCost) : undefined,
       }),
     onSuccess: () => {
       toast.success("Product created");
       setShowAdd(false);
       setNewName("");
       setNewSku("");
-      void qc.invalidateQueries({ queryKey: ["inventory"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      setNewHsn("");
+      setNewSellPrice("");
+      setNewOpenStock("");
+      setNewOpenCost("");
+      invalidateInventoryAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -113,19 +147,21 @@ export function StockPage() {
   const updateMut = useMutation({
     mutationFn: () => {
       if (!editItem) throw new Error("No item");
-      return ipc.updateInventoryItem({
+      return ipc.updateInventoryItemV2({
         id: editItem.id,
         name: editName,
         category: editCat,
         unit: editUnit,
         minimumStockMilli: parseQtyMilli(editMin),
+        itemType: editItemType,
+        hsnCode: editHsn.trim(),
+        defaultSellPricePaise: editSellPrice ? rupeesToPaise(editSellPrice) : 0,
       });
     },
     onSuccess: () => {
       toast.success("Product updated");
       setEditItem(null);
-      void qc.invalidateQueries({ queryKey: ["inventory"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      invalidateInventoryAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -133,23 +169,51 @@ export function StockPage() {
   const moveMut = useMutation({
     mutationFn: () => {
       if (!moveModal) throw new Error("No item selected");
-      const payload = {
-        itemId: moveModal.item.id,
-        quantityMilli: parseQtyMilli(moveQty),
-        reason: moveReason,
-        notes: moveNotes,
-        expectedVersion: moveModal.item.version,
-      };
-      return moveModal.mode === "in" ? ipc.stockIn(payload) : ipc.stockOut(payload);
+      const qtyMilli = parseQtyMilli(moveQty);
+      return moveModal.mode === "in"
+        ? ipc.stockInV2({
+            itemId: moveModal.item.id,
+            quantityMilli: qtyMilli,
+            unitCostPaise: moveUnitCost ? rupeesToPaise(moveUnitCost) : undefined,
+            reason: moveReason,
+            notes: moveNotes,
+            date: moveDate,
+            expectedVersion: moveModal.item.version,
+          })
+        : ipc.stockOutV2({
+            itemId: moveModal.item.id,
+            quantityMilli: qtyMilli,
+            reason: moveReason,
+            notes: moveNotes,
+            date: moveDate,
+            expectedVersion: moveModal.item.version,
+          });
     },
     onSuccess: () => {
       toast.success("Stock updated");
       setMoveModal(null);
       setMoveQty("");
+      setMoveUnitCost("");
       setMoveNotes("");
-      void qc.invalidateQueries({ queryKey: ["inventory"] });
-      void qc.invalidateQueries({ queryKey: ["inventory-history"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      invalidateInventoryAll();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const assignCostMut = useMutation({
+    mutationFn: () => {
+      if (!costModal) throw new Error("No product selected");
+      return ipc.assignLegacyOpeningCost({
+        itemId: costModal.id,
+        unitCostPaise: rupeesToPaise(assignCostRupees),
+        date: assignCostDate,
+      });
+    },
+    onSuccess: () => {
+      toast.success("Opening cost saved & inventory value updated");
+      setCostModal(null);
+      setAssignCostRupees("");
+      invalidateInventoryAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -158,8 +222,8 @@ export function StockPage() {
     mutationFn: (id: string) => ipc.archiveInventoryItem(id),
     onSuccess: () => {
       toast.success("Item archived");
-      void qc.invalidateQueries({ queryKey: ["inventory"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      setArchiveConfirm(null);
+      invalidateInventoryAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -206,12 +270,24 @@ export function StockPage() {
           <div className="text-2xl font-bold text-rose-400 mt-1">{kpis?.outOfStock ?? 0}</div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Today's Consumption</div>
-          <div className="text-2xl font-bold font-mono text-brand mt-1">
-            {formatMilli(kpis?.todaysConsumptionMilli ?? 0)}
+          <div className="text-xs text-muted">Stock Value (Cost)</div>
+          <div className="text-xl font-bold font-mono text-brand mt-1">
+            {formatRupees(kpis?.totalStockValuePaise ?? 0)}
+          </div>
+          <div className="text-[11px] text-muted mt-0.5">
+            Today Out: {formatMilli(kpis?.todaysConsumptionMilli ?? 0)}
           </div>
         </div>
       </div>
+
+      {(kpis?.uncostedItemsCount ?? 0) > 0 && (
+        <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-300">
+          <span>
+            {kpis?.uncostedItemsCount} product(s) have stock on hand without a unit cost. Click{" "}
+            <strong>Set Cost</strong> on any flagged card so sales calculate accurate profit.
+          </span>
+        </div>
+      )}
 
       {/* Tabs & Search */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-surface p-3.5 rounded-2xl border border-border">
@@ -271,16 +347,46 @@ export function StockPage() {
                     </span>
                   </div>
 
-                  <div className="flex items-baseline justify-between bg-background/60 p-3 rounded-xl border border-border">
-                    <div>
-                      <div className="text-[11px] text-muted">Current Stock</div>
-                      <div className="text-2xl font-bold font-mono">
-                        {formatMilli(item.currentStockMilli)}{" "}
-                        <span className="text-xs font-normal text-muted">{item.unit}</span>
+                  <div className="bg-background/60 p-3 rounded-xl border border-border space-y-2">
+                    <div className="flex items-baseline justify-between">
+                      <div>
+                        <div className="text-[11px] text-muted">Current Stock</div>
+                        <div className="text-2xl font-bold font-mono">
+                          {formatMilli(item.currentStockMilli)}{" "}
+                          <span className="text-xs font-normal text-muted">{item.unit}</span>
+                        </div>
+                      </div>
+                      <div className="text-right text-xs text-muted">
+                        Min: {formatMilli(item.minimumStockMilli)} {item.unit}
                       </div>
                     </div>
-                    <div className="text-right text-xs text-muted">
-                      Min: {formatMilli(item.minimumStockMilli)} {item.unit}
+                    <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-border/60">
+                      {item.currentStockMilli > 0 && (item.avgCostPaise ?? 0) === 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCostModal(item);
+                            setAssignCostRupees("");
+                            setAssignCostDate(todayIST());
+                          }}
+                          className="text-amber-400 hover:underline font-medium"
+                        >
+                          Needs Opening Cost · Set Cost
+                        </button>
+                      ) : (
+                        <span className="text-muted">
+                          Avg Cost:{" "}
+                          <strong className="font-mono text-foreground">
+                            {formatRupees(item.avgCostPaise ?? 0)}
+                          </strong>
+                        </span>
+                      )}
+                      <span className="text-muted">
+                        Value:{" "}
+                        <strong className="font-mono text-foreground">
+                          {formatRupees(item.totalStockValuePaise ?? 0)}
+                        </strong>
+                      </span>
                     </div>
                   </div>
 
@@ -288,6 +394,10 @@ export function StockPage() {
                     <button
                       onClick={() => {
                         setMoveReason("PURCHASE");
+                        setMoveUnitCost(
+                          (item.avgCostPaise ?? 0) > 0 ? ((item.avgCostPaise ?? 0) / 100).toFixed(2) : "",
+                        );
+                        setMoveDate(todayIST());
                         setMoveModal({ item, mode: "in" });
                       }}
                       className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-emerald-600/15 text-emerald-400 hover:bg-emerald-600/25 text-xs font-semibold"
@@ -297,6 +407,8 @@ export function StockPage() {
                     <button
                       onClick={() => {
                         setMoveReason("SALE");
+                        setMoveUnitCost("");
+                        setMoveDate(todayIST());
                         setMoveModal({ item, mode: "out" });
                       }}
                       className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-rose-600/15 text-rose-400 hover:bg-rose-600/25 text-xs font-semibold"
@@ -310,6 +422,13 @@ export function StockPage() {
                         setEditCat(item.category);
                         setEditUnit(item.unit);
                         setEditMin(formatMilli(item.minimumStockMilli));
+                        setEditItemType(item.itemType || "FINISHED_GOOD");
+                        setEditHsn(item.hsnCode || "");
+                        setEditSellPrice(
+                          (item.defaultSellPricePaise ?? 0) > 0
+                            ? ((item.defaultSellPricePaise ?? 0) / 100).toFixed(2)
+                            : "",
+                        );
                       }}
                       title="Edit product"
                       className="p-2 rounded-xl bg-surface-hover text-muted hover:text-brand"
@@ -317,11 +436,7 @@ export function StockPage() {
                       <Edit3 className="w-4 h-4" />
                     </button>
                     <button
-                      onClick={() => {
-                        if (window.confirm(`Archive product "${item.name}"?`)) {
-                          archiveMut.mutate(item.id);
-                        }
-                      }}
+                      onClick={() => setArchiveConfirm(item)}
                       title="Archive item"
                       className="p-2 rounded-xl bg-surface-hover text-muted hover:text-rose-400"
                     >
@@ -363,18 +478,23 @@ export function StockPage() {
             <table className="w-full text-sm">
               <thead className="bg-background/60 text-xs text-muted uppercase border-b border-border">
                 <tr>
-                  <th className="text-left px-4 py-3">Txn Code</th>
+                  <th className="text-left px-4 py-3">Date / Code</th>
                   <th className="text-left px-4 py-3">Item</th>
                   <th className="text-left px-4 py-3">Action / Reason</th>
                   <th className="text-right px-4 py-3">Quantity</th>
+                  <th className="text-right px-4 py-3">Unit Cost</th>
                   <th className="text-right px-4 py-3">Before → After</th>
+                  <th className="text-right px-4 py-3">Stock Value</th>
                   <th className="text-left px-4 py-3">Notes</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {(histQuery.data?.data ?? []).map((m) => (
                   <tr key={m.id} className="hover:bg-surface-hover/50">
-                    <td className="px-4 py-3 font-mono text-xs">{m.txnCode}</td>
+                    <td className="px-4 py-3 font-mono text-xs">
+                      <div>{m.txDate || m.createdAt.slice(0, 10)}</div>
+                      <div className="text-[11px] text-muted">{m.txnCode}</div>
+                    </td>
                     <td className="px-4 py-3 font-medium">{m.itemName}</td>
                     <td className="px-4 py-3 text-xs">
                       <span
@@ -391,8 +511,14 @@ export function StockPage() {
                     <td className="px-4 py-3 text-right font-mono font-semibold">
                       {formatMilli(m.quantityMilli)}
                     </td>
+                    <td className="px-4 py-3 text-right font-mono text-xs">
+                      {m.unitCostPaise ? formatRupees(m.unitCostPaise) : "—"}
+                    </td>
                     <td className="px-4 py-3 text-right font-mono text-xs text-muted">
                       {formatMilli(m.previousStockMilli)} → {formatMilli(m.newStockMilli)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono text-xs">
+                      {m.stockValueAfterPaise !== undefined ? formatRupees(m.stockValueAfterPaise) : "—"}
                     </td>
                     <td className="px-4 py-3 text-xs text-muted">{m.notes || "—"}</td>
                   </tr>
@@ -493,6 +619,67 @@ export function StockPage() {
               />
             </div>
           </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Type</label>
+              <select
+                value={newItemType}
+                onChange={(e) => setNewItemType(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="FINISHED_GOOD">Finished Product</option>
+                <option value="TRADED_GOOD">Traded Good</option>
+                <option value="RAW_MATERIAL">Raw Material / Part</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">HSN Code</label>
+              <input
+                placeholder="8414"
+                value={newHsn}
+                onChange={(e) => setNewHsn(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Default Sell Price (₹)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="0.00"
+                value={newSellPrice}
+                onChange={(e) => setNewSellPrice(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3 p-3 rounded-xl bg-background/50 border border-border">
+            <div>
+              <label className="block text-xs text-muted mb-1">Opening Stock (optional)</label>
+              <input
+                type="number"
+                step="0.001"
+                min="0"
+                placeholder="0"
+                value={newOpenStock}
+                onChange={(e) => setNewOpenStock(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Opening Cost / Unit (₹)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="0.00"
+                value={newOpenCost}
+                onChange={(e) => setNewOpenCost(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -566,6 +753,39 @@ export function StockPage() {
               />
             </div>
           </div>
+          <div className="grid grid-cols-3 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Type</label>
+              <select
+                value={editItemType}
+                onChange={(e) => setEditItemType(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="FINISHED_GOOD">Finished Product</option>
+                <option value="TRADED_GOOD">Traded Good</option>
+                <option value="RAW_MATERIAL">Raw Material / Part</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">HSN Code</label>
+              <input
+                value={editHsn}
+                onChange={(e) => setEditHsn(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Default Sell Price (₹)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                value={editSellPrice}
+                onChange={(e) => setEditSellPrice(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -626,6 +846,31 @@ export function StockPage() {
               </select>
             </div>
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Date (IST)</label>
+              <input
+                type="date"
+                value={moveDate}
+                onChange={(e) => setMoveDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            {moveModal?.mode === "in" && (
+              <div>
+                <label className="block text-xs text-muted mb-1">Unit Cost / Production Cost (₹)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="Optional for cost tracking"
+                  value={moveUnitCost}
+                  onChange={(e) => setMoveUnitCost(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                />
+              </div>
+            )}
+          </div>
           <div>
             <label className="block text-xs text-muted mb-1">Notes</label>
             <input
@@ -653,6 +898,99 @@ export function StockPage() {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Assign Legacy Opening Cost Modal */}
+      <Modal
+        open={Boolean(costModal)}
+        onClose={() => setCostModal(null)}
+        title={`Set Opening Unit Cost — ${costModal?.name || ""}`}
+      >
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            assignCostMut.mutate();
+          }}
+          className="space-y-3 text-sm"
+        >
+          <p className="text-xs text-muted">
+            Current stock:{" "}
+            <strong className="text-foreground">
+              {formatMilli(costModal?.currentStockMilli ?? 0)} {costModal?.unit}
+            </strong>
+            . Assigning this unit cost values your existing stock for accurate profit calculations on new sales.
+          </p>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Cost per {costModal?.unit} (₹) *</label>
+              <input
+                required
+                type="number"
+                step="0.01"
+                min="0.01"
+                value={assignCostRupees}
+                onChange={(e) => setAssignCostRupees(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Effective Date</label>
+              <input
+                type="date"
+                value={assignCostDate}
+                onChange={(e) => setAssignCostDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setCostModal(null)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={assignCostMut.isPending}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              {assignCostMut.isPending ? "Saving..." : "Save Opening Cost"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Non-blocking Archive Confirmation Modal */}
+      <Modal
+        open={Boolean(archiveConfirm)}
+        onClose={() => setArchiveConfirm(null)}
+        title="Archive Product"
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            Archive product <strong className="text-foreground">{archiveConfirm?.name}</strong>? Historical sales
+            and stock movements will be preserved.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setArchiveConfirm(null)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={archiveMut.isPending}
+              onClick={() => archiveConfirm && archiveMut.mutate(archiveConfirm.id)}
+              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-medium"
+            >
+              {archiveMut.isPending ? "Archiving..." : "Archive Product"}
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

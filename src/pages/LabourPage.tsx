@@ -51,6 +51,13 @@ function LabourRow({
   const [payAmount, setPayAmount] = useState("");
   const [advAmount, setAdvAmount] = useState((staff.monthAdvancePaise / 100).toString());
   const [showAdvModal, setShowAdvModal] = useState(false);
+  const [newAdvAmount, setNewAdvAmount] = useState("");
+  const [newAdvMethod, setNewAdvMethod] = useState<"cash" | "upi" | "bank">("cash");
+  const [newAdvNotes, setNewAdvNotes] = useState("");
+
+  useEffect(() => {
+    setAdvAmount((staff.monthAdvancePaise / 100).toString());
+  }, [staff.monthAdvancePaise, month]);
 
   const summaryQuery = useQuery({
     queryKey: ["labour-summary", staff.id],
@@ -58,9 +65,18 @@ function LabourRow({
     enabled: expanded,
   });
 
+  const advanceEntriesQuery = useQuery({
+    queryKey: ["labour-advance-entries", staff.id, month],
+    queryFn: () => ipc.listLabourAdvanceEntries(staff.id, month),
+    enabled: expanded || showAdvModal,
+  });
+
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["labour-list"] });
     void qc.invalidateQueries({ queryKey: ["labour-summary", staff.id] });
+    void qc.invalidateQueries({ queryKey: ["labour-advance-entries", staff.id] });
+    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
   };
 
   const attMut = useMutation({
@@ -89,6 +105,24 @@ function LabourRow({
     onSuccess: () => {
       toast.success("Advance updated");
       setShowAdvModal(false);
+      invalidateAll();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const addAdvEntryMut = useMutation({
+    mutationFn: () =>
+      ipc.addLabourAdvanceEntry({
+        labourId: staff.id,
+        amountPaise: rupeesToPaise(newAdvAmount),
+        entryDate: todayIST(),
+        paymentMethod: newAdvMethod,
+        notes: newAdvNotes.trim() || undefined,
+      }),
+    onSuccess: () => {
+      toast.success("Advance disbursement recorded");
+      setNewAdvAmount("");
+      setNewAdvNotes("");
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
@@ -246,42 +280,107 @@ function LabourRow({
       )}
 
       <Modal open={showAdvModal} onClose={() => setShowAdvModal(false)} title={`Monthly Advance — ${staff.name}`}>
-        <form
-          onSubmit={(e: FormEvent) => {
-            e.preventDefault();
-            advMut.mutate();
-          }}
-          className="space-y-3"
-        >
-          <div>
-            <label className="block text-xs text-muted mb-1">Month ({month}) Advance (₹)</label>
-            <input
-              type="number"
-              step="0.01"
-              min="0"
-              required
-              value={advAmount}
-              onChange={(e) => setAdvAmount(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-            />
-          </div>
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setShowAdvModal(false)}
-              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={advMut.isPending}
-              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
-            >
-              Update
-            </button>
-          </div>
-        </form>
+        <div className="space-y-4">
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              addAdvEntryMut.mutate();
+            }}
+            className="space-y-2.5 p-3 rounded-xl bg-background/60 border border-border"
+          >
+            <div className="text-xs font-semibold">Give New Advance (Append-Only Audit Entry)</div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                step="0.01"
+                min="1"
+                required
+                placeholder="Amount (₹)"
+                value={newAdvAmount}
+                onChange={(e) => setNewAdvAmount(e.target.value)}
+                className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+              />
+              <select
+                value={newAdvMethod}
+                onChange={(e) => setNewAdvMethod(e.target.value as "cash" | "upi" | "bank")}
+                className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="cash">Cash</option>
+                <option value="upi">UPI</option>
+                <option value="bank">Bank</option>
+              </select>
+            </div>
+            <div className="flex gap-2">
+              <input
+                placeholder="Notes (optional)"
+                value={newAdvNotes}
+                onChange={(e) => setNewAdvNotes(e.target.value)}
+                className="flex-1 px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+              />
+              <button
+                type="submit"
+                disabled={addAdvEntryMut.isPending}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium"
+              >
+                + Record Advance
+              </button>
+            </div>
+          </form>
+
+          {(advanceEntriesQuery.data?.length ?? 0) > 0 && (
+            <div className="space-y-1.5 max-h-32 overflow-y-auto text-xs border-t border-border pt-2">
+              <div className="text-[11px] text-muted font-semibold">Advance Entries ({month})</div>
+              {advanceEntriesQuery.data?.map((ent) => (
+                <div key={ent.id} className="flex justify-between py-1 border-b border-border/50 last:border-0">
+                  <span>
+                    {ent.entryDate} · {ent.paymentMethod.toUpperCase()} {ent.notes ? `— ${ent.notes}` : ""}
+                  </span>
+                  <span className="font-mono font-semibold">{formatRupees(ent.amountPaise)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              advMut.mutate();
+            }}
+            className="space-y-3 border-t border-border pt-3"
+          >
+            <div>
+              <label className="block text-xs text-muted mb-1">Month ({month}) Total Advance Override (₹)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                required
+                value={advAmount}
+                onChange={(e) => setAdvAmount(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+              <p className="text-[11px] text-muted mt-1">
+                Daily wage changes apply only to future attendance — past days preserve their rate snapshot.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAdvModal(false)}
+                className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={advMut.isPending}
+                className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+              >
+                Update
+              </button>
+            </div>
+          </form>
+        </div>
       </Modal>
     </div>
   );
@@ -319,6 +418,7 @@ export function LabourPage() {
   const [editRole, setEditRole] = useState("");
   const [editSalary, setEditSalary] = useState("");
   const [editPhone, setEditPhone] = useState("");
+  const [archiveConfirm, setArchiveConfirm] = useState<LabourStaffView | null>(null);
 
   const [vehOwner, setVehOwner] = useState("");
   const [vehPlate, setVehPlate] = useState("");
@@ -598,11 +698,7 @@ export function LabourPage() {
                 setEditSalary((s.salaryPaise / 100).toString());
                 setEditPhone(s.phone);
               }}
-              onArchive={(s) => {
-                if (window.confirm(`Archive staff member "${s.name}"? Their attendance & payroll history will be preserved.`)) {
-                  archiveMut.mutate(s.id);
-                }
-              }}
+              onArchive={(s) => setArchiveConfirm(s)}
               attDate={attDate}
               month={month}
             />
@@ -771,6 +867,9 @@ export function LabourPage() {
               className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
             />
           </div>
+          <p className="text-[11px] text-muted">
+            Changing the daily wage applies only to future attendance; past days keep their recorded rate snapshot.
+          </p>
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -788,6 +887,42 @@ export function LabourPage() {
             </button>
           </div>
         </form>
+      </Modal>
+
+      {/* Non-blocking Archive Staff Confirmation */}
+      <Modal
+        open={Boolean(archiveConfirm)}
+        onClose={() => setArchiveConfirm(null)}
+        title="Archive Staff Member"
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            Archive staff member <strong className="text-foreground">{archiveConfirm?.name}</strong>? Their
+            attendance and payroll history will be preserved.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setArchiveConfirm(null)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={archiveMut.isPending}
+              onClick={() => {
+                if (archiveConfirm) {
+                  archiveMut.mutate(archiveConfirm.id);
+                  setArchiveConfirm(null);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-medium"
+            >
+              Archive Staff
+            </button>
+          </div>
+        </div>
       </Modal>
     </div>
   );

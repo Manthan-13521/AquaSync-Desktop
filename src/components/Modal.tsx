@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 interface ModalProps {
@@ -12,23 +12,25 @@ interface ModalProps {
 export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", children }: ModalProps) {
   const boxRef = useRef<HTMLDivElement>(null);
   const dirtyRef = useRef(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
 
   const attemptClose = () => {
-    if (dirtyRef.current) {
-      const ok = window.confirm("Discard unsaved changes in this form?");
-      if (!ok) return;
+    if (dirtyRef.current && !confirmDiscard) {
+      setConfirmDiscard(true);
+      return;
     }
     dirtyRef.current = false;
+    setConfirmDiscard(false);
     onClose();
   };
 
   useEffect(() => {
     if (!open) {
       dirtyRef.current = false;
+      setConfirmDiscard(false);
       return;
     }
 
-    // Focus primary input inside modal automatically for fast keyboard entry
     const focusTimer = window.setTimeout(() => {
       const el = boxRef.current;
       if (!el) return;
@@ -66,9 +68,11 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
         ref={boxRef}
         onInput={() => {
           dirtyRef.current = true;
+          setConfirmDiscard(false);
         }}
         onSubmit={() => {
           dirtyRef.current = false;
+          setConfirmDiscard(false);
         }}
         className={`w-full ${maxWidthClass} bg-surface border border-border rounded-2xl shadow-2xl overflow-hidden max-h-[90vh] flex flex-col`}
       >
@@ -84,6 +88,31 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
             <X className="w-4 h-4" />
           </button>
         </div>
+        {confirmDiscard && (
+          <div className="px-5 py-2.5 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-between gap-2 text-xs">
+            <span className="text-amber-300 font-medium">Unsaved changes — close without saving?</span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDiscard(false)}
+                className="px-2.5 py-1 rounded-lg bg-surface border border-border text-foreground"
+              >
+                Keep Editing
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  dirtyRef.current = false;
+                  setConfirmDiscard(false);
+                  onClose();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-medium"
+              >
+                Discard
+              </button>
+            </div>
+          </div>
+        )}
         <div className="p-5 overflow-y-auto custom-scrollbar">{children}</div>
       </div>
     </div>

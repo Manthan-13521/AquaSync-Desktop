@@ -14,13 +14,16 @@ Preserve all V1 calculations in integer `i64` paise (`₹1 = 100`) and milli-uni
    - `PAYMENT received` (Payment Received from Customer): adds `-amount` to receivable.
    - `PAYMENT paid` or `sent` (Payment Given to Party): adds `+amount` to balance.
    Positive balance = amount owed **to** the business (Receivable); negative = amount owed **by** the business (Payable/Credit).
-4. **Stock Movements:**
-   - Do **not** assume `SALE` or `PAYMENT` auto-adjusts `inventory_items` unless an explicit `stock_in` or `stock_out` operation is included (matching V1 manual stock model).
-   - Valid `reason` values: `OPENING_STOCK`, `PURCHASE`, `SALE`, `CONSUMPTION`, `DAMAGE`, `WASTAGE`, `RETURN`, `ADJUSTMENT`.
-   - `stock_out` fails cleanly if `quantityMilli > currentStockMilli` (no negative stock).
-5. **Labour Wages:**
-   - Monthly earned = `((present_days * 2 + half_days) * daily_salary_paise) / 2`.
+4. **Connected Stock & Valuation Rules (V1.2):**
+   - Linked sales (`create_sale` with `itemId`) automatically deduct `inventory_items` on save, record COGS using the active policy (`WEIGHTED_AVG` or `FIFO`), and block negative physical stock (`allow_negative_stock = 0`).
+   - Purchases (`create_purchase`) add stock, capitalize `inwardFreightPaise` proportionally into unit landed cost, and update `supplier_payable_paise` (never mixed into customer AR).
+   - Valid manual stock `reason` values: `OPENING_STOCK`, `PURCHASE`, `SALE`, `CONSUMPTION`, `DAMAGE`, `WASTAGE`, `RETURN`, `ADJUSTMENT`.
+   - `gross_profit_paise = items_subtotal_after_discount - total_cogs_paise`; outward freight is pass-through in `amount_paise` and excluded from product gross profit.
+   - `sales_return` credits customer AR and restores stock only when `isDamaged == false`. `purchase_return` reduces sellable stock and supplier AP.
+   - Linked GST Tax Invoices (`saleTransactionId`) bind 1:1 without duplicating stock deduction or receivable balances; CGST+SGST vs IGST are mutually exclusive.
+5. **Labour Wages & Advances:**
+   - Attendance snapshots `daily_rate_snapshot_paise` per day so future salary edits do not rewrite past payroll. Half-day rounding uses `(rate + 1) / 2`.
 6. **GST Tax Rates:**
    - Stored in integer basis points (`9% = 900`, `18% = 1800`): `tax_paise = (taxable_paise * rate_bps + 5000) / 10000`.
 7. **Corrections:**
-   - Never hard-delete committed transactions. Use `compensating_reversal` pointing to `originalTransactionId`, plus a new corrected entry if needed.
+   - Never hard-delete committed transactions. Use `compensating_reversal` pointing to `originalTransactionId` (duplicate reversals are blocked and reversed rows are excluded from revenue/profit analytics).

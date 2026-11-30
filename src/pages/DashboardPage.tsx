@@ -11,6 +11,10 @@ import {
   CreditCard,
   Loader2,
   ShieldCheck,
+  Package,
+  Truck,
+  Receipt,
+  PieChart,
 } from "lucide-react";
 import { formatRupees, ipc } from "../lib/ipc";
 
@@ -81,13 +85,25 @@ export function DashboardPage() {
           <h1 className="text-2xl font-bold text-foreground">Business Command Center</h1>
           <p className="text-sm text-muted">Real-time IST financial overview & ledger activity</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Link
             to="/sales?shortcut=new&type=sent"
             title="New Sale (F4)"
             className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
           >
             + New Sale
+          </Link>
+          <Link
+            to="/purchases?shortcut=new"
+            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
+          >
+            + Purchase
+          </Link>
+          <Link
+            to="/expenses?shortcut=new"
+            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
+          >
+            + Expense
           </Link>
           <Link
             to="/payments?shortcut=new"
@@ -135,6 +151,69 @@ export function DashboardPage() {
           </div>
         ))}
       </div>
+
+      {/* V1.2 Profit, Stock Value, Payables & Expenses */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-muted">
+            <span>Monthly Gross Profit</span>
+            <PieChart className="w-4 h-4 text-emerald-400" />
+          </div>
+          <div className="text-xl font-bold font-mono text-emerald-400">
+            {formatRupees(data.grossProfitPaise ?? 0)}
+          </div>
+          <div className="text-[11px] text-muted">
+            Product Cost (COGS): {formatRupees(data.totalCogsPaise ?? 0)}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-muted">
+            <span>Stock Value (At Cost)</span>
+            <Package className="w-4 h-4 text-brand" />
+          </div>
+          <div className="text-xl font-bold font-mono text-foreground">
+            {formatRupees(data.totalStockValuePaise ?? 0)}
+          </div>
+          <div className="text-[11px] text-muted">Active valuation basis</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-muted">
+            <span>Money to Pay Suppliers</span>
+            <Truck className="w-4 h-4 text-rose-400" />
+          </div>
+          <div className="text-xl font-bold font-mono text-rose-400">
+            {formatRupees(data.totalSupplierPayablesPaise ?? 0)}
+          </div>
+          <Link to="/suppliers" className="text-[11px] text-brand hover:underline inline-block">
+            View Suppliers →
+          </Link>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-muted">
+            <span>Monthly Expenses</span>
+            <Receipt className="w-4 h-4 text-amber-400" />
+          </div>
+          <div className="text-xl font-bold font-mono text-amber-400">
+            {formatRupees(data.monthlyExpensesPaise ?? 0)}
+          </div>
+          <Link to="/expenses" className="text-[11px] text-brand hover:underline inline-block">
+            Open Expenses →
+          </Link>
+        </div>
+      </div>
+
+      {(data.uncostedSalesCount ?? 0) > 0 && (
+        <Link
+          to="/stock"
+          className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-between text-xs text-amber-300 hover:bg-amber-500/15"
+        >
+          <span>
+            {data.uncostedSalesCount} sale(s) lack full item cost data — set product opening costs in Stock for
+            complete profit reporting.
+          </span>
+          <span className="font-medium shrink-0 ml-2">Set Costs →</span>
+        </Link>
+      )}
 
       {/* Live Low-Stock Alert */}
       <div

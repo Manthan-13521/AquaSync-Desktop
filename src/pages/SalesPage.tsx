@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  RotateCcw,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
@@ -27,15 +28,20 @@ import {
   parseQtyMilli,
   rupeesToPaise,
   todayIST,
+  type InventoryItemRecord,
   type TransactionRecord,
 } from "../lib/ipc";
 import { useShortcutListener } from "../lib/shortcuts";
 
 interface SaleDraftItem {
+  itemId: string;
   name: string;
   qty: string;
   price: string;
+  hsnCode?: string;
 }
+
+const emptyDraftItem = (): SaleDraftItem => ({ itemId: "", name: "", qty: "1", price: "" });
 
 export function SalesPage() {
   const qc = useQueryClient();
@@ -47,33 +53,38 @@ export function SalesPage() {
   const [showModal, setShowModal] = useState(false);
   const [detailSale, setDetailSale] = useState<TransactionRecord | null>(null);
   const [viewAttId, setViewAttId] = useState<string | null>(null);
+  const [showReverseConfirm, setShowReverseConfirm] = useState(false);
+  const [reverseReason, setReverseReason] = useState("");
 
   const [customerId, setCustomerId] = useState("");
   const [saleType, setSaleType] = useState<"sent" | "received">("sent");
 
+  const [saleDate, setSaleDate] = useState(todayIST());
+  const [items, setItems] = useState<SaleDraftItem[]>([emptyDraftItem()]);
+  const [transportCost, setTransportCost] = useState("0");
+  const [paidAmt, setPaidAmt] = useState("0");
+  const [paymentMethod, setPaymentMethod] = useState<"cash" | "upi" | "bank">("cash");
+  const [notes, setNotes] = useState("");
+  const [attId, setAttId] = useState<string | undefined>();
+  const [draftIdemKey, setDraftIdemKey] = useState(() => generateIdempotencyKey());
+
+  const openNewSaleModal = (type: "sent" | "received" = "sent") => {
+    setSaleType(type);
+    setDraftIdemKey(generateIdempotencyKey());
+    setShowModal(true);
+  };
+
   useEffect(() => {
     if (searchParams.get("shortcut") === "new") {
       const t = searchParams.get("type") === "received" ? "received" : "sent";
-      setSaleType(t);
-      setShowModal(true);
+      openNewSaleModal(t);
       setSearchParams({}, { replace: true });
     }
   }, [searchParams, setSearchParams]);
 
-  useShortcutListener("new_sale", () => {
-    setSaleType("sent");
-    setShowModal(true);
-  });
-  useShortcutListener("new_purchase", () => {
-    setSaleType("received");
-    setShowModal(true);
-  });
-  useShortcutListener("new_record", () => setShowModal(true));
-  const [saleDate, setSaleDate] = useState(todayIST());
-  const [items, setItems] = useState<SaleDraftItem[]>([{ name: "", qty: "1", price: "" }]);
-  const [transportCost, setTransportCost] = useState("0");
-  const [paidAmt, setPaidAmt] = useState("0");
-  const [attId, setAttId] = useState<string | undefined>();
+  useShortcutListener("new_sale", () => openNewSaleModal("sent"));
+  useShortcutListener("new_purchase", () => openNewSaleModal("received"));
+  useShortcutListener("new_record", () => openNewSaleModal("sent"));
 
   const filter = {
     category: "SALE",
@@ -89,33 +100,74 @@ export function SalesPage() {
     queryFn: () => ipc.listTransactions(filter),
   });
 
+  const stockQuery = useQuery({
+    queryKey: ["inventory-selector"],
+    queryFn: () => ipc.getInventory(undefined, 1, 200),
+  });
+
+  const invalidateAll = () => {
+    void qc.invalidateQueries({ queryKey: ["sales-list"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["customers"] });
+    void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-history"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+    void qc.invalidateQueries({ queryKey: ["payments-list"] });
+  };
+
   const createMut = useMutation({
     mutationFn: () =>
-      ipc.createSale({
+      ipc.postSaleV2({
         customerId,
         saleType,
         items: items.map((it) => ({
-          name: it.name,
+          itemId: it.itemId || undefined,
+          name: it.name.trim(),
           qtyMilli: parseQtyMilli(it.qty),
           pricePaise: rupeesToPaise(it.price),
+          hsnCode: it.hsnCode || undefined,
         })),
-        transportationCostPaise: rupeesToPaise(transportCost),
+        outwardFreightPaise: rupeesToPaise(transportCost),
         paidAmountPaise: rupeesToPaise(paidAmt),
+        paymentMethod: rupeesToPaise(paidAmt) > 0 ? paymentMethod : undefined,
         date: saleDate,
         receiptAttachmentId: attId,
-        idempotencyKey: generateIdempotencyKey(),
+        notes: notes.trim() || undefined,
+        docKind: "SALE",
+        idempotencyKey: draftIdemKey,
       }),
     onSuccess: () => {
-      toast.success("Sale recorded");
+      toast.success("Sale recorded — stock, balance & profit updated");
       setShowModal(false);
       setCustomerId("");
-      setItems([{ name: "", qty: "1", price: "" }]);
+      setItems([emptyDraftItem()]);
       setTransportCost("0");
       setPaidAmt("0");
+      setPaymentMethod("cash");
+      setNotes("");
       setAttId(undefined);
-      void qc.invalidateQueries({ queryKey: ["sales-list"] });
-      void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
-      void qc.invalidateQueries({ queryKey: ["customers"] });
+      setDraftIdemKey(generateIdempotencyKey());
+      invalidateAll();
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const reverseMut = useMutation({
+    mutationFn: () => {
+      if (!detailSale) throw new Error("No sale selected");
+      return ipc.reverseTransaction({
+        originalTxId: detailSale.id,
+        reason: reverseReason.trim() || "Owner reversed sale entry",
+        idempotencyKey: generateIdempotencyKey(),
+      });
+    },
+    onSuccess: () => {
+      toast.success("Sale reversed & stock/balance restored");
+      setShowReverseConfirm(false);
+      setDetailSale(null);
+      setReverseReason("");
+      invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -134,9 +186,32 @@ export function SalesPage() {
     }
   };
 
-  const draftTotal =
-    items.reduce((s, it) => s + calcLineAmountPaise(parseQtyMilli(it.qty), rupeesToPaise(it.price)), 0) +
-    rupeesToPaise(transportCost);
+  const invItems: InventoryItemRecord[] = stockQuery.data?.items ?? [];
+  const itemsSubtotalPaise = items.reduce(
+    (s, it) => s + calcLineAmountPaise(parseQtyMilli(it.qty), rupeesToPaise(it.price)),
+    0
+  );
+  const draftTotal = itemsSubtotalPaise + rupeesToPaise(transportCost);
+  const paidPaise = rupeesToPaise(paidAmt);
+  const paidExceedsTotal = paidPaise > draftTotal;
+
+  let estCogsPaise = 0;
+  let costedLines = 0;
+  let stockShortfallMsg = "";
+  for (const it of items) {
+    const inv = it.itemId ? invItems.find((x) => x.id === it.itemId) : undefined;
+    if (inv) {
+      const qtyMilli = parseQtyMilli(it.qty);
+      if (saleType === "sent" && qtyMilli > inv.currentStockMilli) {
+        stockShortfallMsg = `Only ${formatMilli(inv.currentStockMilli)} ${inv.unit} of ${inv.name} in stock`;
+      }
+      if ((inv.avgCostPaise ?? 0) > 0) {
+        estCogsPaise += Math.round(((inv.avgCostPaise ?? 0) * qtyMilli) / 1000);
+        costedLines += 1;
+      }
+    }
+  }
+  const estGrossProfitPaise = itemsSubtotalPaise - estCogsPaise;
 
   return (
     <div className="space-y-5 max-w-7xl mx-auto">
@@ -168,7 +243,7 @@ export function SalesPage() {
             }}
           />
           <button
-            onClick={() => setShowModal(true)}
+            onClick={() => openNewSaleModal("sent")}
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
           >
             <Plus className="w-4 h-4" /> New Sale Entry
@@ -224,6 +299,11 @@ export function SalesPage() {
                       >
                         {tx.transactionType === "sent" ? "Sent" : "Received"}
                       </span>
+                      {tx.isReversed && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-rose-500/15 text-rose-400">
+                          Reversed
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-semibold">
                       {formatRupees(tx.amountPaise)}
@@ -334,7 +414,10 @@ export function SalesPage() {
               </div>
               <div className="flex justify-between text-emerald-400">
                 <span>Paid Inline</span>
-                <span className="font-mono">{formatRupees(detailSale.paidAmountPaise)}</span>
+                <span className="font-mono">
+                  {formatRupees(detailSale.paidAmountPaise)}
+                  {detailSale.paymentMethod ? ` (${detailSale.paymentMethod.toUpperCase()})` : ""}
+                </span>
               </div>
               <div className="flex justify-between text-amber-400 font-semibold">
                 <span>Balance Impact</span>
@@ -342,8 +425,29 @@ export function SalesPage() {
                   {formatRupees(detailSale.amountPaise - detailSale.paidAmountPaise)}
                 </span>
               </div>
+              {detailSale.totalCogsPaise !== undefined && (
+                <>
+                  <div className="flex justify-between pt-1 border-t border-border/60">
+                    <span className="text-muted">Product Cost (COGS)</span>
+                    <span className="font-mono">{formatRupees(detailSale.totalCogsPaise)}</span>
+                  </div>
+                  <div className="flex justify-between font-semibold">
+                    <span className="text-muted">Gross Profit ({detailSale.costStatus || "LEGACY"})</span>
+                    <span
+                      className={`font-mono ${
+                        (detailSale.grossProfitPaise ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                      }`}
+                    >
+                      {formatRupees(detailSale.grossProfitPaise ?? 0)}
+                    </span>
+                  </div>
+                </>
+              )}
+              {detailSale.notes && (
+                <div className="text-muted pt-1">Note: {detailSale.notes}</div>
+              )}
             </div>
-            <div className="flex justify-between items-center pt-2">
+            <div className="flex flex-wrap justify-between items-center gap-2 pt-2">
               {detailSale.receiptAttachmentId ? (
                 <button
                   onClick={() => setViewAttId(detailSale.receiptAttachmentId!)}
@@ -354,19 +458,85 @@ export function SalesPage() {
               ) : (
                 <span className="text-xs text-muted">No receipt attached</span>
               )}
-              <Link
-                to={`/customers/${detailSale.customerId}`}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-brand text-white text-xs font-medium"
-              >
-                Open Customer Ledger <ExternalLink className="w-3.5 h-3.5" />
-              </Link>
+              <div className="flex items-center gap-2">
+                {!detailSale.isReversed && !detailSale.reversalOfTxId && (
+                  <button
+                    type="button"
+                    onClick={() => setShowReverseConfirm(true)}
+                    className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 hover:bg-rose-500/25 text-xs font-medium"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" /> Reverse Sale
+                  </button>
+                )}
+                <Link
+                  to={`/customers/${detailSale.customerId}`}
+                  className="flex items-center gap-1 px-3 py-1.5 rounded-xl bg-brand text-white text-xs font-medium"
+                >
+                  Open Customer Ledger <ExternalLink className="w-3.5 h-3.5" />
+                </Link>
+              </div>
             </div>
           </div>
         )}
       </Modal>
 
+      <Modal
+        open={showReverseConfirm}
+        onClose={() => setShowReverseConfirm(false)}
+        title="Confirm Sale Reversal"
+      >
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            reverseMut.mutate();
+          }}
+          className="space-y-4 text-sm"
+        >
+          <p className="text-muted text-xs">
+            This restores deducted stock back into inventory and cancels this sale's balance impact without
+            deleting audit history.
+          </p>
+          <div>
+            <label className="block text-xs text-muted mb-1">Reason for reversal *</label>
+            <input
+              required
+              placeholder="e.g., Duplicate entry / order cancelled"
+              value={reverseReason}
+              onChange={(e) => setReverseReason(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowReverseConfirm(false)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={reverseMut.isPending}
+              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-medium"
+            >
+              {reverseMut.isPending ? "Reversing..." : "Confirm Reverse"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
       <Modal open={showModal} onClose={() => setShowModal(false)} title="New Sale Entry" maxWidthClass="max-w-2xl">
-        <form onSubmit={(e: FormEvent) => { e.preventDefault(); createMut.mutate(); }} className="space-y-4">
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault();
+            if (paidExceedsTotal) {
+              toast.error("Paid amount cannot exceed total sale amount");
+              return;
+            }
+            createMut.mutate();
+          }}
+          className="space-y-4"
+        >
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs text-muted mb-1">Customer *</label>
@@ -402,65 +572,120 @@ export function SalesPage() {
 
           <div className="space-y-2">
             <div className="flex justify-between items-center">
-              <span className="text-xs font-semibold text-muted">Items</span>
+              <span className="text-xs font-semibold text-muted">Items (Pick product from stock or enter custom item)</span>
               <button
                 type="button"
-                onClick={() => setItems((p) => [...p, { name: "", qty: "1", price: "" }])}
+                onClick={() => setItems((p) => [...p, emptyDraftItem()])}
                 className="text-xs text-brand hover:underline"
               >
                 + Add Item
               </button>
             </div>
-            {items.map((it, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                <input
-                  required
-                  placeholder="Product"
-                  value={it.name}
-                  onChange={(e) =>
-                    setItems((p) => p.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
-                  }
-                  className="col-span-5 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  required
-                  type="number"
-                  step="0.001"
-                  min="0.001"
-                  placeholder="Qty"
-                  value={it.qty}
-                  onChange={(e) =>
-                    setItems((p) => p.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
-                  }
-                  className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  required
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  placeholder="Rate ₹"
-                  value={it.price}
-                  onChange={(e) =>
-                    setItems((p) => p.map((r, i) => (i === idx ? { ...r, price: e.target.value } : r)))
-                  }
-                  className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <button
-                  type="button"
-                  disabled={items.length <= 1}
-                  onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
-                  className="col-span-1 p-2 text-rose-400 disabled:opacity-30"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+            {items.map((it, idx) => {
+              const linkedInv = it.itemId ? invItems.find((x) => x.id === it.itemId) : undefined;
+              return (
+                <div key={idx} className="space-y-1.5">
+                  <div className="grid grid-cols-12 gap-2 items-center">
+                    <div className="col-span-5 space-y-1">
+                      <select
+                        aria-label={`Select inventory product ${idx + 1}`}
+                        value={it.itemId}
+                        onChange={(e) => {
+                          const pickedId = e.target.value;
+                          if (!pickedId) {
+                            setItems((p) =>
+                              p.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r))
+                            );
+                            return;
+                          }
+                          const found = invItems.find((x) => x.id === pickedId);
+                          if (found) {
+                            setItems((p) =>
+                              p.map((r, i) =>
+                                i === idx
+                                  ? {
+                                      ...r,
+                                      itemId: found.id,
+                                      name: found.name,
+                                      hsnCode: found.hsnCode,
+                                      price:
+                                        (found.defaultSellPricePaise ?? 0) > 0
+                                          ? ((found.defaultSellPricePaise ?? 0) / 100).toFixed(2)
+                                          : r.price,
+                                    }
+                                  : r
+                              )
+                            );
+                          }
+                        }}
+                        className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
+                      >
+                        <option value="">Custom / Service Item</option>
+                        {invItems.map((inv) => (
+                          <option key={inv.id} value={inv.id}>
+                            {inv.name} ({formatMilli(inv.currentStockMilli)} {inv.unit})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        required
+                        placeholder="Product"
+                        value={it.name}
+                        onChange={(e) =>
+                          setItems((p) => p.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+                      />
+                    </div>
+                    <input
+                      required
+                      type="number"
+                      step="0.001"
+                      min="0.001"
+                      placeholder="Qty"
+                      value={it.qty}
+                      onChange={(e) =>
+                        setItems((p) => p.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
+                      }
+                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                    />
+                    <input
+                      required
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      placeholder="Rate ₹"
+                      value={it.price}
+                      onChange={(e) =>
+                        setItems((p) => p.map((r, i) => (i === idx ? { ...r, price: e.target.value } : r)))
+                      }
+                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                    />
+                    <button
+                      type="button"
+                      disabled={items.length <= 1}
+                      onClick={() => setItems((p) => p.filter((_, i) => i !== idx))}
+                      className="col-span-1 p-2 text-rose-400 disabled:opacity-30"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {linkedInv && (
+                    <div className="text-[11px] text-muted pl-1">
+                      In Stock: <span className="font-mono text-foreground">{formatMilli(linkedInv.currentStockMilli)} {linkedInv.unit}</span>
+                      {(linkedInv.avgCostPaise ?? 0) > 0 && (
+                        <> · Avg Cost: <span className="font-mono">{formatRupees(linkedInv.avgCostPaise ?? 0)}</span></>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className={`grid gap-3 ${paidPaise > 0 ? "grid-cols-3" : "grid-cols-2"}`}>
             <div>
-              <label className="block text-xs text-muted mb-1">Transport Cost (₹)</label>
+              <label className="block text-xs text-muted mb-1">Transport Charged (₹)</label>
               <input
                 type="number"
                 step="0.01"
@@ -481,20 +706,71 @@ export function SalesPage() {
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>
+            {paidPaise > 0 && (
+              <div>
+                <label className="block text-xs text-muted mb-1">Payment Method</label>
+                <select
+                  aria-label="Payment method"
+                  value={paymentMethod}
+                  onChange={(e) => setPaymentMethod(e.target.value as "cash" | "upi" | "bank")}
+                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                >
+                  <option value="cash">Cash</option>
+                  <option value="upi">UPI</option>
+                  <option value="bank">Bank Transfer</option>
+                </select>
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center justify-between bg-background/60 p-3 rounded-xl border border-border">
-            <label className="flex items-center gap-2 text-xs cursor-pointer">
-              <Paperclip className="w-4 h-4 text-brand" />
-              <span>{attId ? "Receipt attached ✓" : "Attach Receipt (optional)"}</span>
-              <input
-                type="file"
-                accept="image/*,application/pdf"
-                className="hidden"
-                onChange={(e) => void handleReceiptSelect(e)}
-              />
-            </label>
-            <div className="font-mono font-bold text-sm">Total: {formatRupees(draftTotal)}</div>
+          <div>
+            <label className="block text-xs text-muted mb-1">Notes (optional)</label>
+            <input
+              placeholder="Order ref, transport details..."
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+
+          {stockShortfallMsg && (
+            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs">
+              {stockShortfallMsg}. AquaSync blocks negative stock.
+            </div>
+          )}
+          {paidExceedsTotal && (
+            <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 text-xs">
+              Paid inline ({formatRupees(paidPaise)}) exceeds total sale ({formatRupees(draftTotal)}).
+            </div>
+          )}
+
+          <div className="bg-background/60 p-3 rounded-xl border border-border space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <Paperclip className="w-4 h-4 text-brand" />
+                <span>{attId ? "Receipt attached ✓" : "Attach Receipt (optional)"}</span>
+                <input
+                  type="file"
+                  accept="image/*,application/pdf"
+                  className="hidden"
+                  onChange={(e) => void handleReceiptSelect(e)}
+                />
+              </label>
+              <div className="font-mono font-bold text-sm">Total: {formatRupees(draftTotal)}</div>
+            </div>
+            {costedLines > 0 && (
+              <div className="flex flex-wrap justify-between gap-2 pt-2 border-t border-border/60 text-xs">
+                <span className="text-muted">
+                  Est. Product Cost (COGS): <strong className="font-mono text-foreground">{formatRupees(estCogsPaise)}</strong>
+                </span>
+                <span className="text-muted">
+                  Est. Gross Profit:{" "}
+                  <strong className={`font-mono ${estGrossProfitPaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    {formatRupees(estGrossProfitPaise)}
+                  </strong>
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex justify-end gap-2">
@@ -507,8 +783,8 @@ export function SalesPage() {
             </button>
             <button
               type="submit"
-              disabled={createMut.isPending}
-              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+              disabled={createMut.isPending || paidExceedsTotal}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium disabled:opacity-50"
             >
               {createMut.isPending ? "Recording..." : "Save Sale"}
             </button>

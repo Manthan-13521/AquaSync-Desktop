@@ -1,21 +1,22 @@
-# Database Data Dictionary (Schema v4)
+# Database Data Dictionary (Schema v5)
 
 All monetary columns ending in `_paise` store `INTEGER` paise (`₹1.00 = 100`).
 All quantity columns ending in `_milli` store `INTEGER` milli-units (`1.000 = 1000`).
 All tax rates ending in `_bps` store `INTEGER` basis points (`1% = 100 bps`).
 
-## Core V1 Business Tables (`001`–`003`)
+## Core V1 & V1.2 Business Tables (`001`–`005`)
 - `auth_account`: Single local owner account (`username = 'business'`). Stores Argon2id `password_hash`, `must_change_password`, lockout counters.
-- `business_profile` (`id = 1`): Business name, GSTIN, default tax basis points, theme, backup schedule settings.
-- `customers` (`id` UUID): `name`, `phone`, `business_name`, `gst_number`, `address`, cached `total_purchase_paise`, `total_paid_paise`, `current_due_paise`, `updated_at`.
+- `business_profile` (`id = 1`): Business name, GSTIN, default tax basis points, theme, backup schedule, plus V1.2 `inventory_valuation_method` (`'WEIGHTED_AVG' | 'FIFO'`), `allow_negative_stock`, `gst_registration_type` (defaults `'PENDING_CONFIRMATION'`), `gst_price_mode` (defaults `'PENDING_CONFIRMATION'`), `financial_year_start_month`, `invoice_prefix`, `invoice_next_seq`.
+- `customers` (`id` UUID): Parties ledger supporting `'CUSTOMER' | 'SUPPLIER' | 'BOTH'` (`party_role`), isolated Customer AR (`total_purchase_paise`, `total_paid_paise`, `current_due_paise`) and Supplier AP (`supplier_total_purchase_paise`, `supplier_total_paid_paise`, `supplier_payable_paise`).
 - `transactions` (`id` UUID):
-  - `category`: `'SALE' | 'PAYMENT'`
-  - `transaction_type`: `'sent' | 'received' | 'paid'`
-  - `amount_paise`, `paid_amount_paise` (inline sale receipt), `transportation_cost_paise`, `payment_method` (`'cash' | 'upi' | NULL`), `tx_date` (`YYYY-MM-DD` IST), `tx_date_epoch_ms`, `receipt_attachment_id`, `idempotency_key` (unique).
-- `transaction_items`: Line items (`name`, `qty_milli`, `price_paise`) for `SALE` transactions.
-- `inventory_items` (`id` UUID): `name`, `sku` (unique), `category`, `unit`, `current_stock_milli`, `minimum_stock_milli`, `version` (optimistic concurrency), `is_archived`.
-- `inventory_transactions` (`id` UUID): `txn_code`, `item_id`, `action` (`'STOCK_IN' | 'STOCK_OUT'`), `reason`, `quantity_milli`, `previous_stock_milli`, `new_stock_milli`.
-- `labour_staff`, `labour_attendance`, `labour_payments`, `labour_advances`, `vehicles`, `invoices`, `attachments`, `audit_log`.
+  - `category`: `'SALE' | 'PAYMENT' | 'PURCHASE' | 'SALES_RETURN' | 'PURCHASE_RETURN'`
+  - `transaction_type`: `'sent' | 'received' | 'paid' | 'purchase_in' | 'purchase_out' | 'return_in' | 'return_out'`
+  - `amount_paise` (grand total), `paid_amount_paise`, `outward_freight_paise`, `inward_freight_paise`, `total_cogs_paise`, `gross_profit_paise`, `cost_status` (`'COSTED' | 'PARTIAL_COST' | 'MISSING_COST' | 'LEGACY_UNTRACKED' | 'NOT_APPLICABLE'`), `doc_kind`, `is_reversed`, `reversal_of_tx_id`, `linked_sale_tx_id`, `payment_method` (`'cash' | 'upi' | 'bank' | NULL`), IST date + epoch ms, `idempotency_key`.
+- `transaction_items`: Line items (`item_id` FK -> `inventory_items`, `name`, `qty_milli`, `price_paise`, `discount_paise`, `unit_cost_paise`, `cogs_paise`, `hsn_code`).
+- `inventory_items` (`id` UUID): `name`, `sku`, `category`, `unit`, `current_stock_milli`, `minimum_stock_milli`, `item_type`, `hsn_code`, `default_gst_bps`, `default_sell_price_paise`, `avg_cost_paise`, `total_stock_value_paise`, `version`, `is_archived`.
+- `inventory_lots` & `inventory_transactions`: Cost layers and chronological movement ledger (`tx_date`, `unit_cost_paise`, `value_delta_paise`, `stock_value_after_paise`, `linked_transaction_id`).
+- `expenses`: Operating expenses (`RENT`, `ELECTRICITY`, `TRANSPORT`, `MAINTENANCE`, `WAGES`, `MARKETING`, `BANK_CHARGES`, `OTHER`).
+- `labour_staff`, `labour_attendance` (includes `daily_rate_snapshot_paise`), `labour_payments`, `labour_advances`, `labour_advance_entries` (append-only audit entries), `vehicles`, `invoices` (`sale_transaction_id` unique 1:1 link), `attachments`, `audit_log`.
 
 ## V1.1 Tables (`004_v1_1_ai_automation.sql`)
 - `app_metadata`: `db_instance_id` (UUID binding proposals/approvals strictly to this DB), `app_version`, `initialized_at`.

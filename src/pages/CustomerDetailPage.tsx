@@ -29,12 +29,15 @@ import {
   parseQtyMilli,
   rupeesToPaise,
   todayIST,
+  type InventoryItemRecord,
 } from "../lib/ipc";
 
 interface SaleDraftItem {
+  itemId: string;
   name: string;
   qty: string;
   price: string;
+  hsnCode?: string;
 }
 
 export function CustomerDetailPage() {
@@ -61,15 +64,16 @@ export function CustomerDetailPage() {
   const [showSaleModal, setShowSaleModal] = useState(false);
   const [saleType, setSaleType] = useState<"sent" | "received">("sent");
   const [saleDate, setSaleDate] = useState(todayIST());
-  const [saleItems, setSaleItems] = useState<SaleDraftItem[]>([{ name: "", qty: "1", price: "" }]);
+  const [saleItems, setSaleItems] = useState<SaleDraftItem[]>([{ itemId: "", name: "", qty: "1", price: "" }]);
   const [transportCost, setTransportCost] = useState("0");
   const [salePaidAmt, setSalePaidAmt] = useState("0");
+  const [salePayMethod, setSalePayMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [saleAttId, setSaleAttId] = useState<string | undefined>();
 
   // Payment modal
   const [showPayModal, setShowPayModal] = useState(false);
   const [payType, setPayType] = useState<"received" | "paid">("received");
-  const [payMethod, setPayMethod] = useState<"cash" | "upi">("cash");
+  const [payMethod, setPayMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [payAmount, setPayAmount] = useState("");
   const [payDate, setPayDate] = useState(todayIST());
   const [payNotes, setPayNotes] = useState("");
@@ -79,6 +83,11 @@ export function CustomerDetailPage() {
     queryKey: ["customer-detail", customerId],
     queryFn: () => ipc.getCustomerDetail(customerId),
     enabled: Boolean(customerId),
+  });
+
+  const stockQuery = useQuery({
+    queryKey: ["inventory-selector"],
+    queryFn: () => ipc.getInventory(undefined, 1, 200),
   });
 
   const txFilter = {
@@ -128,30 +137,37 @@ export function CustomerDetailPage() {
 
   const saleMut = useMutation({
     mutationFn: () =>
-      ipc.createSale({
+      ipc.postSaleV2({
         customerId,
         saleType,
         items: saleItems.map((it) => ({
+          itemId: it.itemId || undefined,
           name: it.name,
           qtyMilli: parseQtyMilli(it.qty),
           pricePaise: rupeesToPaise(it.price),
+          hsnCode: it.hsnCode || undefined,
         })),
-        transportationCostPaise: rupeesToPaise(transportCost),
+        outwardFreightPaise: rupeesToPaise(transportCost),
         paidAmountPaise: rupeesToPaise(salePaidAmt),
+        paymentMethod: rupeesToPaise(salePaidAmt) > 0 ? salePayMethod : undefined,
         date: saleDate,
         receiptAttachmentId: saleAttId,
         idempotencyKey: generateIdempotencyKey(),
       }),
     onSuccess: () => {
-      toast.success("Sale recorded in ledger");
+      toast.success("Sale recorded — stock & ledger updated");
       setShowSaleModal(false);
-      setSaleItems([{ name: "", qty: "1", price: "" }]);
+      setSaleItems([{ itemId: "", name: "", qty: "1", price: "" }]);
       setTransportCost("0");
       setSalePaidAmt("0");
+      setSalePayMethod("cash");
       setSaleAttId(undefined);
       void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
       void qc.invalidateQueries({ queryKey: ["customer-transactions"] });
+      void qc.invalidateQueries({ queryKey: ["inventory"] });
+      void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -225,12 +241,14 @@ export function CustomerDetailPage() {
   if (!detail) return <div className="p-8 text-rose-400">Customer not found.</div>;
 
   const { customer, financials } = detail;
+  const invItems: InventoryItemRecord[] = stockQuery.data?.items ?? [];
 
   const draftSaleTotalPaise =
     saleItems.reduce(
       (sum, it) => sum + calcLineAmountPaise(parseQtyMilli(it.qty), rupeesToPaise(it.price)),
       0,
     ) + rupeesToPaise(transportCost);
+  const salePaidPaise = rupeesToPaise(salePaidAmt);
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -242,6 +260,11 @@ export function CustomerDetailPage() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-2xl font-bold">{customer.name}</h1>
+              {customer.partyRole && (
+                <span className="px-2 py-0.5 rounded-lg bg-brand/15 text-brand text-[10px] font-semibold uppercase">
+                  {customer.partyRole}
+                </span>
+              )}
               <button onClick={openEditModal} className="p-1.5 rounded-lg text-muted hover:text-brand hover:bg-surface-hover">
                 <Edit3 className="w-4 h-4" />
               </button>
@@ -249,6 +272,9 @@ export function CustomerDetailPage() {
             <p className="text-xs text-muted">
               {customer.businessName || "Individual"} • {customer.phone || "No phone"}
               {customer.gstNumber ? ` • GSTIN: ${customer.gstNumber}` : ""}
+              {(financials.supplierPayablePaise ?? 0) !== 0
+                ? ` • Supplier Payable: ${formatRupees(financials.supplierPayablePaise ?? 0)}`
+                : ""}
             </p>
           </div>
         </div>
@@ -500,10 +526,10 @@ export function CustomerDetailPage() {
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-muted">Line Items</span>
+              <span className="text-xs font-semibold text-muted">Line Items (Pick stock item or custom)</span>
               <button
                 type="button"
-                onClick={() => setSaleItems((prev) => [...prev, { name: "", qty: "1", price: "" }])}
+                onClick={() => setSaleItems((prev) => [...prev, { itemId: "", name: "", qty: "1", price: "" }])}
                 className="text-xs text-brand hover:underline"
               >
                 + Add Item Row
@@ -511,15 +537,57 @@ export function CustomerDetailPage() {
             </div>
             {saleItems.map((it, idx) => (
               <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                <input
-                  required
-                  placeholder="Product name"
-                  value={it.name}
-                  onChange={(e) =>
-                    setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
-                  }
-                  className="col-span-5 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
+                <div className="col-span-5 space-y-1">
+                  <select
+                    aria-label={`Select inventory product ${idx + 1}`}
+                    value={it.itemId}
+                    onChange={(e) => {
+                      const pickedId = e.target.value;
+                      if (!pickedId) {
+                        setSaleItems((prev) =>
+                          prev.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r)),
+                        );
+                        return;
+                      }
+                      const found = invItems.find((x) => x.id === pickedId);
+                      if (found) {
+                        setSaleItems((prev) =>
+                          prev.map((r, i) =>
+                            i === idx
+                              ? {
+                                  ...r,
+                                  itemId: found.id,
+                                  name: found.name,
+                                  hsnCode: found.hsnCode,
+                                  price:
+                                    (found.defaultSellPricePaise ?? 0) > 0
+                                      ? ((found.defaultSellPricePaise ?? 0) / 100).toFixed(2)
+                                      : r.price,
+                                }
+                              : r,
+                          ),
+                        );
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                  >
+                    <option value="">Custom / Service Item</option>
+                    {invItems.map((inv) => (
+                      <option key={inv.id} value={inv.id}>
+                        {inv.name} ({formatMilli(inv.currentStockMilli)} {inv.unit})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    required
+                    placeholder="Product name"
+                    value={it.name}
+                    onChange={(e) =>
+                      setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
+                    }
+                    className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                  />
+                </div>
                 <input
                   required
                   type="number"
@@ -556,7 +624,7 @@ export function CustomerDetailPage() {
             ))}
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className={`grid gap-3 ${salePaidPaise > 0 ? "grid-cols-3" : "grid-cols-2"}`}>
             <div>
               <label className="block text-xs text-muted mb-1">Transport Cost (₹)</label>
               <input type="number" step="0.01" min="0" value={transportCost} onChange={(e) => setTransportCost(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
@@ -565,6 +633,16 @@ export function CustomerDetailPage() {
               <label className="block text-xs text-muted mb-1">Paid Inline (₹)</label>
               <input type="number" step="0.01" min="0" value={salePaidAmt} onChange={(e) => setSalePaidAmt(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
             </div>
+            {salePaidPaise > 0 && (
+              <div>
+                <label className="block text-xs text-muted mb-1">Payment Method</label>
+                <select value={salePayMethod} onChange={(e) => setSalePayMethod(e.target.value as "cash" | "upi" | "bank")} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
+                  <option value="cash">Cash</option>
+                  <option value="upi">UPI</option>
+                  <option value="bank">Bank Transfer</option>
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center justify-between bg-background/60 p-3 rounded-xl border border-border">
@@ -598,9 +676,10 @@ export function CustomerDetailPage() {
             </div>
             <div>
               <label className="block text-xs text-muted mb-1">Method</label>
-              <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as "cash" | "upi")} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
+              <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as "cash" | "upi" | "bank")} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm">
                 <option value="cash">Cash</option>
                 <option value="upi">UPI</option>
+                <option value="bank">Bank Transfer</option>
               </select>
             </div>
           </div>

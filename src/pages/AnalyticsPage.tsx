@@ -20,7 +20,7 @@ import { formatMilli, formatRupees, ipc } from "../lib/ipc";
 const PIE_COLORS = ["#8b5cf6", "#22c55e", "#0ea5e9", "#f59e0b", "#ef4444", "#ec4899"];
 
 export function AnalyticsPage() {
-  const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly">("30d");
+  const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly" | "fy">("30d");
 
   const { data, isLoading } = useQuery({
     queryKey: ["advanced-analytics", timeframe],
@@ -64,7 +64,7 @@ export function AnalyticsPage() {
         </div>
 
         <div className="flex gap-1.5 bg-surface p-1 rounded-xl border border-border">
-          {(["7d", "30d", "yearly"] as const).map((tf) => (
+          {(["7d", "30d", "yearly", "fy"] as const).map((tf) => (
             <button
               key={tf}
               onClick={() => setTimeframe(tf)}
@@ -72,11 +72,54 @@ export function AnalyticsPage() {
                 timeframe === tf ? "bg-brand text-white" : "text-muted hover:text-foreground"
               }`}
             >
-              {tf === "yearly" ? "This Year" : tf}
+              {tf === "yearly" ? "This Year" : tf === "fy" ? "This FY" : tf}
             </button>
           ))}
         </div>
       </div>
+
+      {/* V1.2 Profit & Cost Breakdown Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Sales Revenue</div>
+          <div className="text-xl font-bold font-mono mt-1">{formatRupees(data.totalRevenuePaise)}</div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Product Cost (COGS)</div>
+          <div className="text-xl font-bold font-mono text-amber-400 mt-1">
+            {formatRupees(data.totalCogsPaise ?? 0)}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Gross Profit ({(data.grossMarginPct ?? 0).toFixed(1)}%)</div>
+          <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
+            {formatRupees(data.grossProfitPaise ?? 0)}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Operating Expenses</div>
+          <div className="text-xl font-bold font-mono text-rose-400 mt-1">
+            {formatRupees(data.totalExpensesPaise)}
+          </div>
+        </div>
+        <div className="p-4 rounded-2xl bg-surface border border-border">
+          <div className="text-xs text-muted">Net Profit ({data.profitMarginPct.toFixed(1)}%)</div>
+          <div
+            className={`text-xl font-bold font-mono mt-1 ${
+              data.netProfitPaise >= 0 ? "text-emerald-400" : "text-rose-400"
+            }`}
+          >
+            {formatRupees(data.netProfitPaise)}
+          </div>
+        </div>
+      </div>
+
+      {(data.uncostedRevenuePaise ?? 0) > 0 && (
+        <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300">
+          Uncosted Revenue: <strong className="font-mono">{formatRupees(data.uncostedRevenuePaise ?? 0)}</strong> — assign
+          opening unit costs in Inventory for 100% COGS coverage.
+        </div>
+      )}
 
       {/* 6 Metric Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-6 gap-3.5">
@@ -125,6 +168,7 @@ export function AnalyticsPage() {
                 <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
                 <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
                 <Area type="monotone" dataKey="Revenue" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.2} />
+                <Area type="monotone" dataKey="Expenses" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.12} />
                 <Area type="monotone" dataKey="Profit" stroke="#22c55e" fill="#22c55e" fillOpacity={0.15} />
               </AreaChart>
             </ResponsiveContainer>

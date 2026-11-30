@@ -164,7 +164,7 @@ export function ShortcutsProvider({
           dispatchPageEvent("new_sale");
           break;
         case "new_purchase":
-          navigate("/sales?shortcut=new&type=received");
+          navigate("/purchases?shortcut=new");
           dispatchPageEvent("new_purchase");
           break;
         case "new_payment":

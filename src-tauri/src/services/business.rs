@@ -130,6 +130,11 @@ pub fn update_business_profile(
     let cgst_bps = input.cgst_bps.unwrap_or(current.cgst_bps).clamp(0, 10_000);
     let sgst_bps = input.sgst_bps.unwrap_or(current.sgst_bps).clamp(0, 10_000);
     let igst_bps = input.igst_bps.unwrap_or(current.igst_bps).clamp(0, 10_000);
+    if (cgst_bps > 0 || sgst_bps > 0) && igst_bps > 0 {
+        return Err(AppError::Validation(
+            "CGST/SGST and IGST cannot both be non-zero at the same time".into(),
+        ));
+    }
     let bank_name = input
         .bank_name
         .map(|s| s.trim().chars().take(120).collect())

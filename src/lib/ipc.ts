@@ -1,6 +1,6 @@
 /**
  * Typed Tauri invoke() wrappers and integer-precision currency/quantity helpers
- * for AquaSync Business Desktop V1.
+ * for AquaSync Business Desktop V1.2.
  */
 import { invoke } from "@tauri-apps/api/core";
 
@@ -70,6 +70,14 @@ export interface BusinessProfile {
   backupDir: string;
   backupRetentionDays: number;
   lastAutoBackupAt?: string;
+  // V1.2 fields
+  inventoryValuationMethod?: "WEIGHTED_AVG" | "FIFO";
+  allowNegativeStock?: boolean;
+  gstRegistrationType?: "PENDING_CONFIRMATION" | "REGULAR_ITC" | "COMPOSITION" | "UNREGISTERED";
+  gstPriceMode?: "PENDING_CONFIRMATION" | "EXCLUSIVE" | "INCLUSIVE";
+  financialYearStartMonth?: number;
+  invoiceNextSeq?: number;
+  invoicePrefix?: string;
 }
 
 export interface CustomerActivitySummary {
@@ -88,6 +96,10 @@ export interface CustomerRecord {
   totalPurchasePaise: number;
   totalPaidPaise: number;
   currentDuePaise: number;
+  partyRole?: "CUSTOMER" | "SUPPLIER" | "BOTH";
+  supplierTotalPurchasePaise?: number;
+  supplierTotalPaidPaise?: number;
+  supplierPayablePaise?: number;
   createdAt: string;
   updatedAt: string;
   lastSale?: CustomerActivitySummary;
@@ -100,6 +112,11 @@ export interface CustomerFinancials {
   paymentReceivedPaise: number;
   paymentGivenPaise: number;
   currentBalancePaise: number;
+  salesReturnPaise?: number;
+  supplierPurchasePaise?: number;
+  supplierPaidPaise?: number;
+  supplierReturnPaise?: number;
+  supplierPayablePaise?: number;
 }
 
 export interface CustomerDetailResponse {
@@ -131,21 +148,52 @@ export interface TransactionItemDto {
   pricePaise: number;
 }
 
+export interface TransactionItemLinkInfo {
+  itemId?: string;
+  name: string;
+  qtyMilli: number;
+  pricePaise: number;
+  hsnCode: string;
+  discountPaise: number;
+  unitCostPaise?: number;
+  cogsPaise?: number;
+  returnedQtyMilli: number;
+}
+
 export interface TransactionRecord {
   id: string;
   customerId: string;
   customerName: string;
   txDate: string;
-  category: "SALE" | "PAYMENT";
-  transactionType: "sent" | "received" | "paid";
+  category: "SALE" | "PAYMENT" | "PURCHASE" | "SALES_RETURN" | "PURCHASE_RETURN";
+  transactionType:
+    | "sent"
+    | "received"
+    | "paid"
+    | "purchase_in"
+    | "purchase_out"
+    | "return_in"
+    | "return_out";
   amountPaise: number;
   paidAmountPaise: number;
   transportationCostPaise: number;
-  paymentMethod?: "cash" | "upi";
+  paymentMethod?: "cash" | "upi" | "bank";
   notes: string;
   receiptAttachmentId?: string;
   items: TransactionItemDto[];
   createdAt: string;
+  docKind?: string;
+  isReversed?: boolean;
+  reversalOfTxId?: string;
+  linkedSaleTxId?: string;
+  subtotalPaise?: number;
+  discountPaise?: number;
+  outwardFreightPaise?: number;
+  inwardFreightPaise?: number;
+  totalCogsPaise?: number;
+  grossProfitPaise?: number;
+  costStatus?: "COSTED" | "PARTIAL_COST" | "MISSING_COST" | "LEGACY_UNTRACKED" | "NOT_APPLICABLE";
+  itemLinks?: TransactionItemLinkInfo[];
 }
 
 export interface CreateSaleInput {
@@ -159,10 +207,89 @@ export interface CreateSaleInput {
   idempotencyKey: string;
 }
 
+export interface SaleItemV2Input {
+  itemId?: string;
+  name: string;
+  qtyMilli: number;
+  pricePaise: number;
+  discountPaise?: number;
+  hsnCode?: string;
+}
+
+export interface PostSaleV2Input {
+  customerId: string;
+  saleType: "sent" | "received";
+  items: SaleItemV2Input[];
+  outwardFreightPaise: number;
+  paidAmountPaise: number;
+  paymentMethod?: "cash" | "upi" | "bank";
+  date?: string;
+  receiptAttachmentId?: string;
+  idempotencyKey: string;
+  notes?: string;
+  docKind?: "SALE" | "FREE_SAMPLE" | "REPAIR_OUT" | "WARRANTY_SWAP";
+}
+
+export interface PurchaseItemInputDto {
+  itemId: string;
+  name: string;
+  qtyMilli: number;
+  unitCostPaise: number;
+  discountPaise?: number;
+  hsnCode?: string;
+}
+
+export interface CreatePurchaseInput {
+  supplierId: string;
+  items: PurchaseItemInputDto[];
+  inwardFreightPaise: number;
+  paidAmountPaise: number;
+  paymentMethod?: "cash" | "upi" | "bank";
+  date?: string;
+  receiptAttachmentId?: string;
+  idempotencyKey: string;
+  notes?: string;
+}
+
+export interface CreateSalesReturnInput {
+  originalTxId: string;
+  returnItems: SaleItemV2Input[];
+  isDamaged: boolean;
+  date?: string;
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface CreatePurchaseReturnInput {
+  supplierId: string;
+  items: PurchaseItemInputDto[];
+  originalPurchaseTxId?: string;
+  date?: string;
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface PaySupplierInput {
+  supplierId: string;
+  paymentMethod: "cash" | "upi" | "bank";
+  amountPaise: number;
+  date?: string;
+  notes?: string;
+  receiptAttachmentId?: string;
+  idempotencyKey: string;
+}
+
+export interface ReverseTransactionInput {
+  originalTxId: string;
+  reason: string;
+  date?: string;
+  idempotencyKey: string;
+}
+
 export interface CreatePaymentInput {
   customerId: string;
   paymentType: "received" | "paid" | "sent";
-  paymentMethod: "cash" | "upi";
+  paymentMethod: "cash" | "upi" | "bank";
   amountPaise: number;
   date?: string;
   notes?: string;
@@ -203,6 +330,12 @@ export interface DashboardStatsResponse {
   lowStockAlertCount: number;
   recentSales: TransactionRecord[];
   recentPayments: TransactionRecord[];
+  totalCogsPaise?: number;
+  grossProfitPaise?: number;
+  totalStockValuePaise?: number;
+  totalSupplierPayablesPaise?: number;
+  monthlyExpensesPaise?: number;
+  uncostedSalesCount?: number;
 }
 
 export interface TrendPoint {
@@ -258,6 +391,14 @@ export interface AdvancedAnalyticsResponse {
   profitMarginPct: number;
   receivableRatioPct: number;
   cashFlowStatus: string;
+  totalCogsPaise?: number;
+  grossProfitPaise?: number;
+  grossMarginPct?: number;
+  costedRevenuePaise?: number;
+  uncostedRevenuePaise?: number;
+  operatingExpensesPaise?: number;
+  labourAdvancesPaise?: number;
+  supplierPayablesPaise?: number;
 }
 
 export interface InventoryItemRecord {
@@ -270,6 +411,12 @@ export interface InventoryItemRecord {
   minimumStockMilli: number;
   version: number;
   updatedAt: string;
+  itemType?: string;
+  hsnCode?: string;
+  defaultGstBps?: number;
+  defaultSellPricePaise?: number;
+  avgCostPaise?: number;
+  totalStockValuePaise?: number;
 }
 
 export interface InventoryKpis {
@@ -279,6 +426,8 @@ export interface InventoryKpis {
   lowStock: number;
   outOfStock: number;
   todaysConsumptionMilli: number;
+  totalStockValuePaise?: number;
+  uncostedItemsCount?: number;
 }
 
 export interface InventoryPageResponse {
@@ -302,6 +451,32 @@ export interface InventoryMovementRecord {
   newStockMilli: number;
   notes: string;
   createdAt: string;
+  txDate?: string;
+  unitCostPaise?: number;
+  valueDeltaPaise?: number;
+  stockValueAfterPaise?: number;
+  linkedTransactionId?: string;
+}
+
+export interface ExpenseRecord {
+  id: string;
+  expenseDate: string;
+  expenseDateEpochMs: number;
+  category: string;
+  description: string;
+  amountPaise: number;
+  paymentMethod: string;
+  vendorName: string;
+  receiptAttachmentId?: string;
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ExpenseListResponse {
+  expenses: ExpenseRecord[];
+  totalCount: number;
+  totalAmountPaise: number;
 }
 
 export interface LabourStaffView {
@@ -320,6 +495,18 @@ export interface LabourStaffView {
   advancePaise: number;
   monthAdvancePaise: number;
   statusLabel: string;
+}
+
+export interface LabourAdvanceEntryRecord {
+  id: string;
+  staffId: string;
+  staffName: string;
+  entryDate: string;
+  yearMonth: string;
+  amountPaise: number;
+  paymentMethod: string;
+  notes: string;
+  createdAt: string;
 }
 
 export interface LabourPageSummary {
@@ -414,6 +601,18 @@ export interface GenerateInvoiceInput {
   products: InvoiceProductLine[];
 }
 
+export interface GenerateLinkedInvoiceInput {
+  invoiceNumber?: string;
+  saleTransactionId: string;
+  dcNumber: string;
+  orderNumber: string;
+  vehicleNumber: string;
+  waybillNumber: string;
+  cgstBps: number;
+  sgstBps: number;
+  igstBps: number;
+}
+
 export interface InvoiceRecord {
   id: string;
   invoiceNumber: string;
@@ -426,6 +625,8 @@ export interface InvoiceRecord {
   igstPaise: number;
   grandTotalPaise: number;
   createdAt: string;
+  saleTransactionId?: string;
+  stockHandledBySale?: boolean;
 }
 
 export interface ExportResult {
@@ -478,9 +679,11 @@ export const ipc = {
   updateBusinessProfile: (input: Partial<BusinessProfile>) =>
     authedInvoke<BusinessProfile>("cmd_update_business_profile", { input }),
 
-  // Customers
+  // Customers & Parties (V1.2 Suppliers/Dual-Role)
   listCustomers: (filter: CustomerListFilter) =>
     authedInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_customers", { filter }),
+  listParties: (filter: CustomerListFilter, roleFilter?: "CUSTOMER" | "SUPPLIER" | "BOTH") =>
+    authedInvoke<PaginatedResponse<CustomerRecord>>("cmd_list_parties", { filter, roleFilter }),
   createCustomer: (input: {
     name: string;
     phone?: string;
@@ -488,6 +691,14 @@ export const ipc = {
     gstNumber?: string;
     address?: string;
   }) => authedInvoke<CustomerRecord>("cmd_create_customer", { input }),
+  createParty: (input: {
+    name: string;
+    phone?: string;
+    businessName?: string;
+    gstNumber?: string;
+    address?: string;
+    partyRole?: "CUSTOMER" | "SUPPLIER" | "BOTH";
+  }) => authedInvoke<CustomerRecord>("cmd_create_party", { input }),
   updateCustomer: (input: {
     id: string;
     name: string;
@@ -496,12 +707,26 @@ export const ipc = {
     gstNumber?: string;
     address?: string;
   }) => authedInvoke<CustomerRecord>("cmd_update_customer", { input }),
+  updatePartyRole: (id: string, partyRole: "CUSTOMER" | "SUPPLIER" | "BOTH") =>
+    authedInvoke<CustomerRecord>("cmd_update_party_role", { input: { id, partyRole } }),
   getCustomerDetail: (customerId: string) =>
     authedInvoke<CustomerDetailResponse>("cmd_get_customer_detail", { customerId }),
 
-  // Ledger
+  // Ledger & V1.2 Connected Transaction Engine
   createSale: (input: CreateSaleInput) =>
     authedInvoke<TransactionRecord>("cmd_create_sale", { input }),
+  postSaleV2: (input: PostSaleV2Input) =>
+    authedInvoke<TransactionRecord>("cmd_post_sale_v2", { input }),
+  postPurchase: (input: CreatePurchaseInput) =>
+    authedInvoke<TransactionRecord>("cmd_post_purchase", { input }),
+  postSalesReturn: (input: CreateSalesReturnInput) =>
+    authedInvoke<TransactionRecord>("cmd_post_sales_return", { input }),
+  postPurchaseReturn: (input: CreatePurchaseReturnInput) =>
+    authedInvoke<TransactionRecord>("cmd_post_purchase_return", { input }),
+  paySupplier: (input: PaySupplierInput) =>
+    authedInvoke<TransactionRecord>("cmd_pay_supplier", { input }),
+  reverseTransaction: (input: ReverseTransactionInput) =>
+    authedInvoke<TransactionRecord>("cmd_reverse_transaction", { input }),
   createPayment: (input: CreatePaymentInput) =>
     authedInvoke<TransactionRecord>("cmd_create_payment", { input }),
   listTransactions: (filter: TransactionFilter) =>
@@ -510,6 +735,25 @@ export const ipc = {
     authedInvoke<PaymentsPageResponse>("cmd_list_payments", { customerId, page, limit }),
   attachReceipt: (txId: string, attachmentId: string) =>
     authedInvoke<TransactionRecord>("cmd_attach_receipt", { txId, attachmentId }),
+
+  // V1.2 Expenses
+  createExpense: (input: {
+    expenseDate: string;
+    category: string;
+    description: string;
+    amountPaise: number;
+    paymentMethod: string;
+    vendorName?: string;
+    notes?: string;
+  }) => authedInvoke<ExpenseRecord>("cmd_create_expense", input),
+  listExpenses: (params?: {
+    category?: string;
+    startDate?: string;
+    endDate?: string;
+    page?: number;
+    limit?: number;
+  }) => authedInvoke<ExpenseListResponse>("cmd_list_expenses", params ?? {}),
+  deleteExpense: (id: string) => authedInvoke<void>("cmd_delete_expense", { id }),
 
   // Inventory
   getInventory: (search?: string, page?: number, limit?: number) =>
@@ -521,6 +765,19 @@ export const ipc = {
     unit: string;
     minimumStockMilli: number;
   }) => authedInvoke<InventoryItemRecord>("cmd_create_inventory_item", { input }),
+  createInventoryItemV2: (input: {
+    name: string;
+    sku: string;
+    category?: string;
+    unit: string;
+    minimumStockMilli: number;
+    itemType?: string;
+    hsnCode?: string;
+    defaultGstBps?: number;
+    defaultSellPricePaise?: number;
+    openingStockMilli?: number;
+    openingUnitCostPaise?: number;
+  }) => authedInvoke<InventoryItemRecord>("cmd_create_inventory_item_v2", { input }),
   updateInventoryItem: (input: {
     id: string;
     name?: string;
@@ -528,6 +785,19 @@ export const ipc = {
     unit?: string;
     minimumStockMilli?: number;
   }) => authedInvoke<InventoryItemRecord>("cmd_update_inventory_item", { input }),
+  updateInventoryItemV2: (input: {
+    id: string;
+    name?: string;
+    category?: string;
+    unit?: string;
+    minimumStockMilli?: number;
+    itemType?: string;
+    hsnCode?: string;
+    defaultGstBps?: number;
+    defaultSellPricePaise?: number;
+  }) => authedInvoke<InventoryItemRecord>("cmd_update_inventory_item_v2", { input }),
+  assignLegacyOpeningCost: (input: { itemId: string; unitCostPaise: number; date?: string }) =>
+    authedInvoke<InventoryItemRecord>("cmd_assign_legacy_opening_cost", { input }),
   stockIn: (input: {
     itemId: string;
     quantityMilli: number;
@@ -535,6 +805,15 @@ export const ipc = {
     notes?: string;
     expectedVersion?: number;
   }) => authedInvoke<InventoryItemRecord>("cmd_stock_in", { input }),
+  stockInV2: (input: {
+    itemId: string;
+    quantityMilli: number;
+    unitCostPaise?: number;
+    reason: string;
+    notes?: string;
+    date?: string;
+    expectedVersion?: number;
+  }) => authedInvoke<InventoryItemRecord>("cmd_stock_in_v2", { input }),
   stockOut: (input: {
     itemId: string;
     quantityMilli: number;
@@ -542,6 +821,14 @@ export const ipc = {
     notes?: string;
     expectedVersion?: number;
   }) => authedInvoke<InventoryItemRecord>("cmd_stock_out", { input }),
+  stockOutV2: (input: {
+    itemId: string;
+    quantityMilli: number;
+    reason: string;
+    notes?: string;
+    date?: string;
+    expectedVersion?: number;
+  }) => authedInvoke<InventoryItemRecord>("cmd_stock_out_v2", { input }),
   getMovementHistory: (itemId?: string, page?: number, limit?: number) =>
     authedInvoke<PaginatedResponse<InventoryMovementRecord>>("cmd_get_movement_history", {
       itemId,
@@ -588,6 +875,18 @@ export const ipc = {
   }) => authedInvoke<void>("cmd_pay_labour", { input }),
   updateAdvance: (input: { labourId: string; month: string; amountPaise: number }) =>
     authedInvoke<void>("cmd_update_advance", { input }),
+  addLabourAdvanceEntry: (input: {
+    labourId: string;
+    amountPaise: number;
+    entryDate?: string;
+    paymentMethod?: string;
+    notes?: string;
+  }) => authedInvoke<LabourAdvanceEntryRecord>("cmd_add_labour_advance_entry", { input }),
+  listLabourAdvanceEntries: (labourId?: string, yearMonth?: string) =>
+    authedInvoke<LabourAdvanceEntryRecord[]>("cmd_list_labour_advance_entries", {
+      labourId,
+      yearMonth,
+    }),
   listVehicles: () => authedInvoke<VehicleRecord[]>("cmd_list_vehicles"),
   createVehicle: (input: { ownerName: string; vehicleNumber: string }) =>
     authedInvoke<VehicleRecord>("cmd_create_vehicle", { input }),
@@ -625,6 +924,9 @@ export const ipc = {
   // Exports & Invoices
   generateInvoicePdf: (input: GenerateInvoiceInput) =>
     authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_invoice_pdf", { input }),
+  generateLinkedInvoicePdf: (input: GenerateLinkedInvoiceInput) =>
+    authedInvoke<[ExportResult, InvoiceRecord]>("cmd_generate_linked_invoice_pdf", { input }),
+  getNextInvoiceNumber: () => authedInvoke<string>("cmd_get_next_invoice_number"),
   listInvoices: (limit?: number) => authedInvoke<InvoiceRecord[]>("cmd_list_invoices", { limit }),
   exportCustomersXlsx: (filter: CustomerListFilter) =>
     authedInvoke<ExportResult>("cmd_export_customers_xlsx", { filter }),
@@ -636,7 +938,7 @@ export const ipc = {
     authedInvoke<ExportResult>("cmd_export_transactions_pdf", { filter }),
   exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),
 
-  // V1.1 Proposals, Owner Approvals, Audit, Agent Sessions & Shortcuts
+  // V1.1 / V1.2 Proposals, Owner Approvals, Audit, Agent Sessions & Shortcuts
   listProposalBatches: (params?: { status?: string; page?: number; limit?: number }) =>
     authedInvoke<PaginatedResponse<ProposalBatchSummary>>("cmd_list_proposal_batches", params ?? {}),
   getProposalBatch: (batchId: string) =>

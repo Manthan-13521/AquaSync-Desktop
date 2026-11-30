@@ -500,6 +500,45 @@ export function ApprovalsPage() {
                                   <strong className="text-foreground">{formatRupees(afterBal)}</strong>
                                 </div>
                               )}
+                              {typeof it.preview.supplierPayableDeltaPaise === "number" && (
+                                <div className="text-xs text-muted font-mono">
+                                  Supplier Payable Change:{" "}
+                                  <strong className="text-amber-300">
+                                    {formatRupees(it.preview.supplierPayableDeltaPaise)}
+                                  </strong>
+                                </div>
+                              )}
+                              {(typeof it.preview.estimatedCogsPaise === "number" ||
+                                typeof it.preview.estimatedGrossProfitPaise === "number") && (
+                                <div className="text-xs text-muted font-mono flex flex-wrap gap-3">
+                                  {typeof it.preview.estimatedCogsPaise === "number" && (
+                                    <span>Est. COGS: {formatRupees(it.preview.estimatedCogsPaise)}</span>
+                                  )}
+                                  {typeof it.preview.estimatedGrossProfitPaise === "number" && (
+                                    <span className="text-emerald-400">
+                                      Est. Gross Profit: {formatRupees(it.preview.estimatedGrossProfitPaise)}
+                                    </span>
+                                  )}
+                                  {typeof it.preview.costStatus === "string" && (
+                                    <span>({it.preview.costStatus})</span>
+                                  )}
+                                </div>
+                              )}
+                              {Array.isArray(it.preview.stockImpacts) && it.preview.stockImpacts.length > 0 && (
+                                <div className="text-[11px] text-sky-300 font-mono">
+                                  Stock Impact:{" "}
+                                  {(it.preview.stockImpacts as Array<Record<string, unknown>>)
+                                    .map((si) => {
+                                      const nm = String(si.name ?? si.itemName ?? si.itemId ?? "Item");
+                                      const dm =
+                                        typeof si.deltaMilli === "number"
+                                          ? (si.deltaMilli / 1000).toFixed(si.deltaMilli % 1000 === 0 ? 0 : 2)
+                                          : "?";
+                                      return `${nm} (${Number(dm) >= 0 ? "+" : ""}${dm})`;
+                                    })
+                                    .join(", ")}
+                                </div>
+                              )}
                             </div>
                           </div>
 

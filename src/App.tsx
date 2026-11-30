@@ -7,6 +7,10 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { CustomersPage } from "./pages/CustomersPage";
 import { CustomerDetailPage } from "./pages/CustomerDetailPage";
 import { SalesPage } from "./pages/SalesPage";
+import { PurchasesPage } from "./pages/PurchasesPage";
+import { SuppliersPage } from "./pages/SuppliersPage";
+import { ReturnsPage } from "./pages/ReturnsPage";
+import { ExpensesPage } from "./pages/ExpensesPage";
 import { PaymentsPage } from "./pages/PaymentsPage";
 import { LabourPage } from "./pages/LabourPage";
 import { StockPage } from "./pages/StockPage";
@@ -45,6 +49,10 @@ function RootRouter() {
           <Route path="/customers" element={<CustomersPage />} />
           <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
           <Route path="/sales" element={<SalesPage />} />
+          <Route path="/purchases" element={<PurchasesPage />} />
+          <Route path="/suppliers" element={<SuppliersPage />} />
+          <Route path="/returns" element={<ReturnsPage />} />
+          <Route path="/expenses" element={<ExpensesPage />} />
           <Route path="/payments" element={<PaymentsPage />} />
           <Route path="/labour" element={<LabourPage />} />
           <Route path="/stock" element={<StockPage />} />

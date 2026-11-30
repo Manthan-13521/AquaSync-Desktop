@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Settings, ShieldCheck, Database, HardDrive, Lock, CheckCircle2, AlertTriangle, FileJson, Keyboard, Bot } from "lucide-react";
 import toast from "react-hot-toast";
+import { Modal } from "../components/Modal";
 import { useAuth } from "../lib/auth";
 import { downloadExportResult, ipc, parseIpcError } from "../lib/ipc";
 import { eventToChord, useShortcuts } from "../lib/shortcuts";
@@ -27,6 +28,18 @@ export function SettingsPage() {
   const [autoBackup, setAutoBackup] = useState(true);
   const [backupDir, setBackupDir] = useState("");
   const [retentionDays, setRetentionDays] = useState("30");
+  const [valuationMethod, setValuationMethod] = useState<"WEIGHTED_AVG" | "FIFO">("WEIGHTED_AVG");
+  const [gstRegType, setGstRegType] = useState<
+    "PENDING_CONFIRMATION" | "REGULAR_ITC" | "COMPOSITION" | "UNREGISTERED"
+  >("PENDING_CONFIRMATION");
+  const [gstPriceMode, setGstPriceMode] = useState<"PENDING_CONFIRMATION" | "EXCLUSIVE" | "INCLUSIVE">(
+    "PENDING_CONFIRMATION",
+  );
+  const [fyStartMonth, setFyStartMonth] = useState("4");
+  const [invoicePrefix, setInvoicePrefix] = useState("INV-");
+
+  const [confirmRestore, setConfirmRestore] = useState<{ backupId: string; path: string } | null>(null);
+  const [confirmRevokeAgents, setConfirmRevokeAgents] = useState(false);
 
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -49,6 +62,11 @@ export function SettingsPage() {
     setAutoBackup(profile.autoBackupEnabled);
     setBackupDir(profile.backupDir);
     setRetentionDays(String(profile.backupRetentionDays));
+    if (profile.inventoryValuationMethod) setValuationMethod(profile.inventoryValuationMethod);
+    if (profile.gstRegistrationType) setGstRegType(profile.gstRegistrationType);
+    if (profile.gstPriceMode) setGstPriceMode(profile.gstPriceMode);
+    if (profile.financialYearStartMonth) setFyStartMonth(String(profile.financialYearStartMonth));
+    if (profile.invoicePrefix) setInvoicePrefix(profile.invoicePrefix);
   }, [profile]);
 
   const backupsQuery = useQuery({
@@ -131,6 +149,11 @@ export function SettingsPage() {
         autoBackupEnabled: autoBackup,
         backupDir,
         backupRetentionDays: parseInt(retentionDays, 10) || 30,
+        inventoryValuationMethod: valuationMethod,
+        gstRegistrationType: gstRegType,
+        gstPriceMode,
+        financialYearStartMonth: parseInt(fyStartMonth, 10) || 4,
+        invoicePrefix: invoicePrefix.trim() || "INV-",
       }),
     onSuccess: async () => {
       toast.success("Business settings saved");
@@ -289,6 +312,101 @@ export function SettingsPage() {
           </div>
         </div>
 
+        {/* V1.2 Accounting & GST Policy */}
+        <div className="pt-3 border-t border-border space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold">Inventory Valuation & GST Accounting Policy</h3>
+            {(gstRegType === "PENDING_CONFIRMATION" || gstPriceMode === "PENDING_CONFIRMATION") && (
+              <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 text-[11px] font-medium">
+                Owner Confirmation Pending
+              </span>
+            )}
+          </div>
+          {(gstRegType === "PENDING_CONFIRMATION" || gstPriceMode === "PENDING_CONFIRMATION") && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-300 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                Tax-accounting automation is paused until you explicitly confirm your GST Registration Type and Price
+                Mode below and click Save Settings.
+              </span>
+            </div>
+          )}
+          <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+            <div>
+              <label className="block text-xs text-muted mb-1">Stock Costing Method</label>
+              <select
+                aria-label="Stock Costing Method"
+                value={valuationMethod}
+                onChange={(e) => setValuationMethod(e.target.value as "WEIGHTED_AVG" | "FIFO")}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="WEIGHTED_AVG">Moving Weighted Avg</option>
+                <option value="FIFO">FIFO Lots</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">GST Registration</label>
+              <select
+                aria-label="GST Registration Type"
+                value={gstRegType}
+                onChange={(e) =>
+                  setGstRegType(
+                    e.target.value as
+                      | "PENDING_CONFIRMATION"
+                      | "REGULAR_ITC"
+                      | "COMPOSITION"
+                      | "UNREGISTERED",
+                  )
+                }
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="PENDING_CONFIRMATION">Pending Confirmation</option>
+                <option value="REGULAR_ITC">Regular (ITC Eligible)</option>
+                <option value="COMPOSITION">Composition Scheme</option>
+                <option value="UNREGISTERED">Unregistered</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">GST Pricing Mode</label>
+              <select
+                aria-label="GST Pricing Mode"
+                value={gstPriceMode}
+                onChange={(e) =>
+                  setGstPriceMode(
+                    e.target.value as "PENDING_CONFIRMATION" | "EXCLUSIVE" | "INCLUSIVE",
+                  )
+                }
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="PENDING_CONFIRMATION">Pending Confirmation</option>
+                <option value="EXCLUSIVE">Tax Exclusive (+GST)</option>
+                <option value="INCLUSIVE">Tax Inclusive (MRP)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">FY Start Month</label>
+              <select
+                aria-label="Financial Year Start Month"
+                value={fyStartMonth}
+                onChange={(e) => setFyStartMonth(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="4">April (India FY)</option>
+                <option value="1">January (Calendar)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Invoice Prefix</label>
+              <input
+                aria-label="Invoice Prefix"
+                value={invoicePrefix}
+                onChange={(e) => setInvoicePrefix(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm uppercase"
+              />
+            </div>
+          </div>
+        </div>
+
         <div className="flex justify-end">
           <button type="submit" disabled={saveProfileMut.isPending} className="px-5 py-2 rounded-xl bg-brand text-white text-sm font-medium">
             {saveProfileMut.isPending ? "Saving..." : "Save Settings"}
@@ -365,11 +483,7 @@ export function SettingsPage() {
                   </div>
                   <button
                     disabled={!b.manifestValid || restoreMut.isPending}
-                    onClick={() => {
-                      if (window.confirm(`Restore backup ${b.backupId}? Your current state will be preserved in a pre_restore backup.`)) {
-                        restoreMut.mutate(b.path);
-                      }
-                    }}
+                    onClick={() => setConfirmRestore({ backupId: b.backupId, path: b.path })}
                     className="px-3 py-1.5 rounded-lg bg-brand/15 text-brand hover:bg-brand/25 font-medium shrink-0 disabled:opacity-40"
                   >
                     Restore
@@ -436,11 +550,7 @@ export function SettingsPage() {
           <button
             type="button"
             disabled={revokeAgentsMut.isPending}
-            onClick={() => {
-              if (window.confirm("Revoke all active AI/CLI sessions immediately?")) {
-                revokeAgentsMut.mutate();
-              }
-            }}
+            onClick={() => setConfirmRevokeAgents(true)}
             className="px-3 py-1.5 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-medium hover:bg-rose-500/25"
           >
             Revoke All Sessions
@@ -517,6 +627,75 @@ export function SettingsPage() {
           })}
         </div>
       </div>
+
+      {/* Non-blocking Backup Restore Confirmation */}
+      <Modal
+        open={Boolean(confirmRestore)}
+        onClose={() => setConfirmRestore(null)}
+        title="Restore Verified Backup"
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            Restore backup <strong className="text-foreground">{confirmRestore?.backupId}</strong>? Your current
+            state will be preserved in a pre_restore backup automatically.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmRestore(null)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={restoreMut.isPending}
+              onClick={() => {
+                if (confirmRestore) {
+                  restoreMut.mutate(confirmRestore.path);
+                  setConfirmRestore(null);
+                }
+              }}
+              className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium"
+            >
+              Confirm Restore
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Non-blocking Revoke Sessions Confirmation */}
+      <Modal
+        open={confirmRevokeAgents}
+        onClose={() => setConfirmRevokeAgents(false)}
+        title="Revoke AI / CLI Sessions"
+      >
+        <div className="space-y-4 text-sm">
+          <p className="text-muted">
+            Revoke all active external AI / CLI sessions immediately? Any connected agent will need to re-authenticate.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmRevokeAgents(false)}
+              className="px-4 py-2 rounded-xl bg-surface-hover text-sm"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={revokeAgentsMut.isPending}
+              onClick={() => {
+                revokeAgentsMut.mutate();
+                setConfirmRevokeAgents(false);
+              }}
+              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-medium"
+            >
+              Revoke All
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

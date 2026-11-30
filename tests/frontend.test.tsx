@@ -14,6 +14,12 @@ import { LabourPage } from "../src/pages/LabourPage";
 import { PaymentsPage } from "../src/pages/PaymentsPage";
 import { SettingsPage } from "../src/pages/SettingsPage";
 import { ApprovalsPage } from "../src/pages/ApprovalsPage";
+import { DashboardPage } from "../src/pages/DashboardPage";
+import { SalesPage } from "../src/pages/SalesPage";
+import { PurchasesPage } from "../src/pages/PurchasesPage";
+import { ReturnsPage } from "../src/pages/ReturnsPage";
+import { ExpensesPage } from "../src/pages/ExpensesPage";
+import { AnalyticsPage } from "../src/pages/AnalyticsPage";
 import { ShortcutsProvider } from "../src/lib/shortcuts";
 import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
 import { QuickNavModal } from "../src/components/QuickNavModal";
@@ -600,6 +606,8 @@ describe("SettingsPage Diagnostics & Export", () => {
     expect(screen.getByText(/Instance ID: inst-123/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByText("Revoke All Sessions"));
+    expect(await screen.findByText("Revoke AI / CLI Sessions")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Revoke All"));
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("cmd_revoke_all_agent_sessions", expect.any(Object));
     });
@@ -785,8 +793,7 @@ describe("V1.1 Keyboard Shortcuts & Repeat/Approval Safety", () => {
     fireEvent.keyDown(window, { key: "s", ctrlKey: true, repeat: false });
     expect(onSubmitSpy).toHaveBeenCalledTimes(1);
 
-    // Unsaved dirty form protection in Modal on Escape
-    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    // Non-blocking unsaved dirty form protection in Modal on Escape
     const onCloseSpy = vi.fn();
     wrap(
       <Modal open={true} onClose={onCloseSpy} title="Dirty Form Test">
@@ -797,7 +804,250 @@ describe("V1.1 Keyboard Shortcuts & Repeat/Approval Safety", () => {
     );
     fireEvent.input(screen.getByPlaceholderText("Name"), { target: { value: "Changed" } });
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(confirmSpy).toHaveBeenCalled();
+    expect(await screen.findByText("Unsaved changes — close without saving?")).toBeInTheDocument();
     expect(onCloseSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Keep Editing"));
+    expect(onCloseSpy).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(await screen.findByText("Discard"));
+    expect(onCloseSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("V1.2 Business Logic & Modules UI", () => {
+  it("renders Dashboard V1.2 profit, stock value, supplier payable & expense KPIs", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_get_dashboard_stats") {
+        return Promise.resolve({
+          dailySalesPaise: 1000000,
+          monthlySalesPaise: 2500000,
+          yearlySalesPaise: 5000000,
+          totalReceivablesPaise: 600000,
+          lowStockAlertCount: 0,
+          recentSales: [],
+          recentPayments: [],
+          totalCogsPaise: 700000,
+          grossProfitPaise: 1800000,
+          totalStockValuePaise: 6300000,
+          totalSupplierPayablesPaise: 450000,
+          monthlyExpensesPaise: 150000,
+          uncostedSalesCount: 1,
+        });
+      }
+      if (cmd === "cmd_list_proposal_batches") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 1, totalPages: 1 });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<DashboardPage />);
+    expect(await screen.findByText("Monthly Gross Profit")).toBeInTheDocument();
+    expect(screen.getByText("Stock Value (At Cost)")).toBeInTheDocument();
+    expect(screen.getByText("Money to Pay Suppliers")).toBeInTheDocument();
+    expect(screen.getByText("Monthly Expenses")).toBeInTheDocument();
+    expect(screen.getByText("+ Purchase")).toBeInTheDocument();
+    expect(screen.getByText("+ Expense")).toBeInTheDocument();
+    expect(screen.getByText(/1 sale\(s\) lack full item cost data/)).toBeInTheDocument();
+  });
+
+  it("posts V1.2 SKU sale with profit preview and reverses sale cleanly", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_transactions") {
+        return Promise.resolve({
+          data: [
+            {
+              id: "tx-sale-1",
+              customerId: "c1",
+              customerName: "Apex Dealers",
+              txDate: "2026-11-30",
+              category: "SALE",
+              transactionType: "sent",
+              amountPaise: 1000000,
+              paidAmountPaise: 400000,
+              transportationCostPaise: 0,
+              paymentMethod: "upi",
+              notes: "",
+              items: [{ name: "Ceiling Fan", qtyMilli: 10000, pricePaise: 100000 }],
+              createdAt: "2026-11-30T10:00:00Z",
+              totalCogsPaise: 700000,
+              grossProfitPaise: 300000,
+              costStatus: "COSTED",
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 25,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_list_customers") {
+        return Promise.resolve({
+          data: [
+            {
+              id: "c1",
+              name: "Apex Dealers",
+              phone: "9999999999",
+              businessName: "Apex",
+              gstNumber: "",
+              address: "",
+              totalPurchasePaise: 1000000,
+              totalPaidPaise: 400000,
+              currentDuePaise: 600000,
+              createdAt: "2026-11-01",
+              updatedAt: "2026-11-30",
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 100,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [
+            {
+              id: "item-fan",
+              name: "Ceiling Fan",
+              sku: "FAN-01",
+              category: "Fans",
+              unit: "Pcs",
+              currentStockMilli: 100000,
+              minimumStockMilli: 10000,
+              version: 1,
+              updatedAt: "2026-11-30",
+              defaultSellPricePaise: 100000,
+              avgCostPaise: 70000,
+              totalStockValuePaise: 7000000,
+            },
+          ],
+          kpis: {
+            totalProducts: 1,
+            healthy: 1,
+            nearMinimum: 0,
+            lowStock: 0,
+            outOfStock: 0,
+            todaysConsumptionMilli: 0,
+            totalStockValuePaise: 7000000,
+            uncostedItemsCount: 0,
+          },
+          total: 1,
+          page: 1,
+          limit: 200,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_post_sale_v2") return Promise.resolve({ id: "tx-sale-2" });
+      if (cmd === "cmd_reverse_transaction") return Promise.resolve({ id: "tx-rev-1" });
+      return Promise.resolve(null);
+    });
+
+    wrap(<SalesPage />);
+    expect(await screen.findByText("Apex Dealers")).toBeInTheDocument();
+
+    // Open New Sale Entry, pick SKU, check profit estimate, submit cmd_post_sale_v2
+    fireEvent.click(screen.getByText("New Sale Entry"));
+    expect(await screen.findByLabelText("Select inventory product 1")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Select inventory product 1"), { target: { value: "item-fan" } });
+    expect(await screen.findByText(/Est\. Gross Profit:/)).toBeInTheDocument();
+
+    // Reverse existing sale via detail drawer + in-app confirmation modal
+    fireEvent.click(screen.getByText("Cancel"));
+    fireEvent.click(screen.getByLabelText("View sale tx-sale-1 details"));
+    expect(await screen.findByText("Reverse Sale")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Reverse Sale"));
+    fireEvent.change(screen.getByPlaceholderText("e.g., Duplicate entry / order cancelled"), {
+      target: { value: "Test reversal" },
+    });
+    fireEvent.click(screen.getByText("Confirm Reverse"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_reverse_transaction", expect.any(Object));
+    });
+  });
+
+  it("renders Purchases, Expenses, Returns, and Analytics FY breakdown", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_transactions") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 25, totalPages: 1 });
+      }
+      if (cmd === "cmd_list_parties") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 200, totalPages: 1 });
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [],
+          kpis: { totalProducts: 0, healthy: 0, nearMinimum: 0, lowStock: 0, outOfStock: 0, todaysConsumptionMilli: 0 },
+          total: 0,
+          page: 1,
+          limit: 200,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_list_expenses") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 100, totalPages: 1 });
+      }
+      if (cmd === "cmd_create_expense") {
+        return Promise.resolve({ id: "exp-1" });
+      }
+      if (cmd === "cmd_get_advanced_analytics") {
+        return Promise.resolve({
+          totalRevenuePaise: 1000000,
+          totalExpensesPaise: 100000,
+          netProfitPaise: 200000,
+          totalReceivablesPaise: 600000,
+          totalPayablesPaise: 200000,
+          currentCashFlowPaise: 300000,
+          cashInPaise: 400000,
+          cashOutPaise: 100000,
+          trendData: [{ date: "2026-11-30", revenuePaise: 1000000, expensesPaise: 100000, profitPaise: 200000 }],
+          yearlyReport: [],
+          topCustomers: [],
+          highestPending: [],
+          topProducts: [],
+          leastPerformingProducts: [],
+          totalPaymentsReceivedPaise: 400000,
+          totalPaymentsGivenPaise: 100000,
+          methodsBreakdown: [],
+          profitMarginPct: 20,
+          receivableRatioPct: 60,
+          cashFlowStatus: "Positive",
+          totalCogsPaise: 700000,
+          grossProfitPaise: 300000,
+          grossMarginPct: 30,
+          costedRevenuePaise: 1000000,
+          uncostedRevenuePaise: 0,
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<PurchasesPage />);
+    expect(await screen.findByText(/Purchases & Stock Receipts/)).toBeInTheDocument();
+
+    wrap(<ReturnsPage />);
+    expect(await screen.findByText(/Sales & Purchase Returns/)).toBeInTheDocument();
+
+    wrap(<ExpensesPage />);
+    expect(await screen.findByText("Business Expenses")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Add Expense"));
+    fireEvent.change(await screen.findByPlaceholderText("e.g. Monthly factory electricity bill"), {
+      target: { value: "EB Bill" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "500" } });
+    fireEvent.click(screen.getByText("Save Expense"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_create_expense", expect.any(Object));
+    });
+
+    wrap(<AnalyticsPage />);
+    expect(await screen.findByText("This FY")).toBeInTheDocument();
+    expect(screen.getByText("Product Cost (COGS)")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("This FY"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_get_advanced_analytics",
+        expect.objectContaining({ timeframe: "fy" }),
+      );
+    });
   });
 });

@@ -20,6 +20,10 @@ import {
   Droplets,
   ShieldCheck,
   Keyboard,
+  Truck,
+  Building2,
+  RotateCcw,
+  Receipt,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../lib/auth";
@@ -27,17 +31,44 @@ import { ipc } from "../lib/ipc";
 import { useShortcuts } from "../lib/shortcuts";
 import { CalculatorWidget } from "./CalculatorWidget";
 
-const NAV_ITEMS = [
-  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" },
-  { to: "/customers", label: "Customers", icon: Users, shortcutId: "customer_search" },
-  { to: "/sales", label: "Sales", icon: ShoppingCart, shortcutId: "new_sale" },
-  { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },
-  { to: "/labour", label: "Labour", icon: HardHat, shortcutId: "labour_entry" },
-  { to: "/stock", label: "Stock", icon: Package, shortcutId: "stock_entry" },
-  { to: "/analytics", label: "Analytics", icon: BarChart3, shortcutId: "" },
-  { to: "/invoice", label: "Invoice", icon: FileText, shortcutId: "invoice" },
-  { to: "/approvals", label: "Approvals", icon: ShieldCheck, shortcutId: "" },
-  { to: "/settings", label: "Settings", icon: Settings, shortcutId: "" },
+const NAV_GROUPS = [
+  {
+    group: "Overview",
+    items: [{ to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" }],
+  },
+  {
+    group: "Business",
+    items: [
+      { to: "/customers", label: "Customers", icon: Users, shortcutId: "customer_search" },
+      { to: "/sales", label: "Sales", icon: ShoppingCart, shortcutId: "new_sale" },
+      { to: "/purchases", label: "Purchases", icon: Truck, shortcutId: "new_purchase" },
+      { to: "/suppliers", label: "Suppliers", icon: Building2, shortcutId: "" },
+      { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },
+    ],
+  },
+  {
+    group: "Operations",
+    items: [
+      { to: "/stock", label: "Stock", icon: Package, shortcutId: "stock_entry" },
+      { to: "/returns", label: "Returns", icon: RotateCcw, shortcutId: "" },
+      { to: "/expenses", label: "Expenses", icon: Receipt, shortcutId: "" },
+      { to: "/labour", label: "Labour", icon: HardHat, shortcutId: "labour_entry" },
+    ],
+  },
+  {
+    group: "Documents & Reports",
+    items: [
+      { to: "/invoice", label: "Invoices", icon: FileText, shortcutId: "invoice" },
+      { to: "/analytics", label: "Analytics", icon: BarChart3, shortcutId: "" },
+    ],
+  },
+  {
+    group: "Management",
+    items: [
+      { to: "/approvals", label: "Approvals", icon: ShieldCheck, shortcutId: "" },
+      { to: "/settings", label: "Settings", icon: Settings, shortcutId: "" },
+    ],
+  },
 ];
 
 export function AppShell({
@@ -104,34 +135,43 @@ export function AppShell({
           </button>
         </div>
 
-        <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto custom-scrollbar">
-          {NAV_ITEMS.map(({ to, label, icon: Icon, shortcutId }) => {
-            const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
-            return (
-              <NavLink
-                key={to}
-                to={to}
-                title={keyHint ? `${label} (${keyHint})` : label}
-                className={({ isActive }) =>
-                  `flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                    isActive
-                      ? "bg-sidebar-accent text-brand"
-                      : "text-muted hover:text-foreground hover:bg-surface-hover"
-                  }`
-                }
-              >
-                <span className="flex items-center gap-3 min-w-0">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  {!collapsed && <span className="truncate">{label}</span>}
-                </span>
-                {!collapsed && to === "/approvals" && pendingCount > 0 && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500 text-black font-bold">
-                    {pendingCount}
-                  </span>
-                )}
-              </NavLink>
-            );
-          })}
+        <nav className="flex-1 p-2.5 space-y-3 overflow-y-auto custom-scrollbar">
+          {NAV_GROUPS.map(({ group, items }) => (
+            <div key={group} className="space-y-0.5">
+              {!collapsed && (
+                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted/70">
+                  {group}
+                </div>
+              )}
+              {items.map(({ to, label, icon: Icon, shortcutId }) => {
+                const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
+                return (
+                  <NavLink
+                    key={to}
+                    to={to}
+                    title={keyHint ? `${label} (${keyHint})` : label}
+                    className={({ isActive }) =>
+                      `flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-sm font-medium transition-colors ${
+                        isActive
+                          ? "bg-sidebar-accent text-brand"
+                          : "text-muted hover:text-foreground hover:bg-surface-hover"
+                      }`
+                    }
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!collapsed && <span className="truncate">{label}</span>}
+                    </span>
+                    {!collapsed && to === "/approvals" && pendingCount > 0 && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500 text-black font-bold">
+                        {pendingCount}
+                      </span>
+                    )}
+                  </NavLink>
+                );
+              })}
+            </div>
+          ))}
         </nav>
 
         <div className="p-2.5 border-t border-sidebar-border space-y-1">
@@ -154,7 +194,6 @@ export function AppShell({
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Topbar */}
         <header className="h-14 px-6 border-b border-border bg-surface/80 backdrop-blur flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 font-medium border border-emerald-500/20">
@@ -192,7 +231,6 @@ export function AppShell({
           </div>
         </header>
 
-        {/* Startup warnings banner */}
         {status && status.startupWarnings.length > 0 && (
           <div className="bg-amber-500/10 border-b border-amber-500/20 px-6 py-2 text-xs text-amber-300 flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />

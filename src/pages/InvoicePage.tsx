@@ -30,6 +30,8 @@ export function InvoicePage() {
 
   const [showPreview, setShowPreview] = useState(false);
 
+  const [linkedSaleId, setLinkedSaleId] = useState("");
+  const [invNumTouched, setInvNumTouched] = useState(false);
   const [invoiceNumber, setInvoiceNumber] = useState(`INV-${Date.now().toString().slice(-6)}`);
   const [invoiceDate, setInvoiceDate] = useState(todayIST());
   const [dcNumber, setDcNumber] = useState("");
@@ -56,12 +58,34 @@ export function InvoicePage() {
 
   const [products, setProducts] = useState<DraftLine[]>([{ desc: "", hsn: "", qty: "1", rate: "" }]);
 
+  const nextNumQuery = useQuery({
+    queryKey: ["next-invoice-number"],
+    queryFn: () => ipc.getNextInvoiceNumber(),
+  });
+
+  const salesQuery = useQuery({
+    queryKey: ["invoice-sales-link-list"],
+    queryFn: () => ipc.listTransactions({ category: "SALE", page: 1, limit: 100 }),
+  });
+
+  useEffect(() => {
+    if (!invNumTouched && nextNumQuery.data) {
+      setInvoiceNumber(nextNumQuery.data);
+    }
+  }, [invNumTouched, nextNumQuery.data]);
+
   useEffect(() => {
     if (!profile) return;
     setBdesc((prev) => prev || profile.invoiceDescription);
-    setCgstPct((profile.cgstBps / 100).toString());
-    setSgstPct((profile.sgstBps / 100).toString());
-    setIgstPct((profile.igstBps / 100).toString());
+    if (profile.igstBps > 0 && profile.cgstBps === 0 && profile.sgstBps === 0) {
+      setCgstPct("0");
+      setSgstPct("0");
+      setIgstPct((profile.igstBps / 100).toString());
+    } else {
+      setCgstPct((profile.cgstBps / 100).toString());
+      setSgstPct((profile.sgstBps / 100).toString());
+      setIgstPct("0");
+    }
     setBankName((prev) => prev || profile.bankName);
     setBankBranch((prev) => prev || profile.bankBranch);
     setBankAccount((prev) => prev || profile.bankAccount);
@@ -78,6 +102,38 @@ export function InvoicePage() {
     queryFn: () => ipc.listInvoices(10),
   });
 
+  const handleLinkSaleSelect = async (txId: string) => {
+    setLinkedSaleId(txId);
+    if (!txId) return;
+    const tx = (salesQuery.data?.data ?? []).find((t) => t.id === txId);
+    if (!tx) return;
+    setCustomerId(tx.customerId);
+    setCustomerName(tx.customerName);
+    setInvoiceDate(tx.txDate);
+    if (tx.items.length > 0) {
+      setProducts(
+        tx.items.map((it) => ({
+          desc: it.name,
+          hsn: "",
+          qty: (it.qtyMilli / 1000).toString(),
+          rate: (it.pricePaise / 100).toFixed(2),
+        })),
+      );
+    }
+    try {
+      const detail = await ipc.getCustomerDetail(tx.customerId);
+      const c = detail.customer;
+      setCustomerName(c.name);
+      setCustomerBusinessName(c.businessName);
+      setCustomerGst(c.gstNumber);
+      const lines = c.address.split(/\n|,/);
+      setCustomerAddr1(lines[0]?.trim() || "");
+      setCustomerAddr2(lines.slice(1).join(", ").trim());
+    } catch {
+      // Keep basic tx fields if customer lookup fails
+    }
+  };
+
   const subtotalPaise = products.reduce(
     (sum, p) => sum + calcLineAmountPaise(parseQtyMilli(p.qty), rupeesToPaise(p.rate)),
     0,
@@ -91,8 +147,22 @@ export function InvoicePage() {
   const grandTotalPaise = subtotalPaise + cgstPaise + sgstPaise + igstPaise;
 
   const generateMut = useMutation({
-    mutationFn: () =>
-      ipc.generateInvoicePdf({
+    mutationFn: async () => {
+      if (linkedSaleId) {
+        const [exportRes] = await ipc.generateLinkedInvoicePdf({
+          invoiceNumber: invoiceNumber.trim() || undefined,
+          saleTransactionId: linkedSaleId,
+          dcNumber,
+          orderNumber,
+          vehicleNumber,
+          waybillNumber,
+          cgstBps,
+          sgstBps,
+          igstBps,
+        });
+        return exportRes;
+      }
+      const [exportRes] = await ipc.generateInvoicePdf({
         invoiceNumber,
         invoiceDate,
         dcNumber,
@@ -119,11 +189,20 @@ export function InvoicePage() {
           qtyMilli: parseQtyMilli(p.qty),
           ratePaise: rupeesToPaise(p.rate),
         })),
-      }),
-    onSuccess: ([exportRes]) => {
+      });
+      return exportRes;
+    },
+    onSuccess: (exportRes) => {
       downloadExportResult(exportRes);
-      toast.success(`Generated & saved ${exportRes.filename}`);
+      toast.success(
+        linkedSaleId
+          ? `Linked Tax Invoice saved (${exportRes.filename})`
+          : `Generated & saved ${exportRes.filename}`,
+      );
+      setInvNumTouched(false);
       void qc.invalidateQueries({ queryKey: ["invoices-list"] });
+      void qc.invalidateQueries({ queryKey: ["next-invoice-number"] });
+      void qc.invalidateQueries({ queryKey: ["sales-list"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -372,13 +451,51 @@ export function InvoicePage() {
               </div>
             </div>
 
+            <div className="p-5 rounded-2xl bg-surface border border-brand/30 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-semibold text-sm">Link to Recorded Sale (Recommended)</span>
+                  <p className="text-xs text-muted">
+                    Links this GST Tax Invoice 1:1 to an existing sale without deducting stock or adding receivables twice
+                  </p>
+                </div>
+                {linkedSaleId && (
+                  <button
+                    type="button"
+                    onClick={() => setLinkedSaleId("")}
+                    className="text-xs text-rose-400 hover:underline"
+                  >
+                    Unlink Sale
+                  </button>
+                )}
+              </div>
+              <select
+                aria-label="Link to recorded sale"
+                value={linkedSaleId}
+                onChange={(e) => void handleLinkSaleSelect(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="">Standalone Custom Invoice (No linked sale)</option>
+                {(salesQuery.data?.data ?? [])
+                  .filter((tx) => !tx.isReversed && tx.transactionType === "sent")
+                  .map((tx) => (
+                    <option key={tx.id} value={tx.id}>
+                      {tx.txDate} — {tx.customerName} ({formatRupees(tx.amountPaise)})
+                    </option>
+                  ))}
+              </select>
+            </div>
+
             <div className="p-5 rounded-2xl bg-surface border border-border grid grid-cols-2 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs text-muted mb-1">Invoice Number *</label>
                 <input
                   required
                   value={invoiceNumber}
-                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  onChange={(e) => {
+                    setInvNumTouched(true);
+                    setInvoiceNumber(e.target.value);
+                  }}
                   className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
                 />
               </div>
@@ -577,7 +694,10 @@ export function InvoicePage() {
                     step="0.01"
                     min="0"
                     value={cgstPct}
-                    onChange={(e) => setCgstPct(e.target.value)}
+                    onChange={(e) => {
+                      setCgstPct(e.target.value);
+                      if (parseFloat(e.target.value) > 0) setIgstPct("0");
+                    }}
                     className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
                   />
                 </div>
@@ -588,7 +708,10 @@ export function InvoicePage() {
                     step="0.01"
                     min="0"
                     value={sgstPct}
-                    onChange={(e) => setSgstPct(e.target.value)}
+                    onChange={(e) => {
+                      setSgstPct(e.target.value);
+                      if (parseFloat(e.target.value) > 0) setIgstPct("0");
+                    }}
                     className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
                   />
                 </div>
@@ -599,11 +722,20 @@ export function InvoicePage() {
                     step="0.01"
                     min="0"
                     value={igstPct}
-                    onChange={(e) => setIgstPct(e.target.value)}
+                    onChange={(e) => {
+                      setIgstPct(e.target.value);
+                      if (parseFloat(e.target.value) > 0) {
+                        setCgstPct("0");
+                        setSgstPct("0");
+                      }
+                    }}
                     className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
                   />
                 </div>
               </div>
+              <p className="text-[10px] text-muted">
+                Within state: CGST + SGST · Outside state: IGST only
+              </p>
 
               <div className="space-y-1.5 pt-2 border-t border-border text-sm">
                 <div className="flex justify-between">
@@ -679,7 +811,14 @@ export function InvoicePage() {
                   className="flex justify-between text-xs py-1.5 border-b border-border last:border-0"
                 >
                   <div>
-                    <div className="font-semibold">{inv.invoiceNumber}</div>
+                    <div className="font-semibold flex items-center gap-1.5">
+                      {inv.invoiceNumber}
+                      {inv.saleTransactionId && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px]">
+                          Linked
+                        </span>
+                      )}
+                    </div>
                     <div className="text-muted">
                       {inv.customerName} • {inv.invoiceDate}
                     </div>

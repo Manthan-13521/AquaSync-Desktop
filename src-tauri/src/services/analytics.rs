@@ -524,7 +524,7 @@ pub fn get_advanced_analytics(
         pay_out + sale_paid_out + pur_paid_in_cash + labour_paid + labour_advances_paise + operating_expenses_paise;
     let current_cash_flow_paise = cash_in_paise - cash_out_paise;
 
-    let (total_receivables_paise, total_payables_paise, supplier_payables_paise): (i64, i64, i64) = conn.query_row(
+    let (total_receivables_paise, legacy_cust_payables_paise, supplier_payables_paise): (i64, i64, i64) = conn.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN current_due_paise > 0 THEN current_due_paise ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN current_due_paise < 0 THEN -current_due_paise ELSE 0 END), 0),
@@ -533,6 +533,7 @@ pub fn get_advanced_analytics(
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let total_payables_paise = legacy_cust_payables_paise + supplier_payables_paise;
 
     let mut yearly_report = Vec::with_capacity(12);
     let mut prev_rev: Option<i64> = None;
