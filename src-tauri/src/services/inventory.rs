@@ -486,15 +486,15 @@ pub fn apply_stock_movement_v2_in_tx(
         .take(500)
         .collect::<String>();
 
-    let row: Option<(String, i64, i64, i64, i64)> = tx
+    let row: Option<(String, i64, i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT name, current_stock_milli, version, avg_cost_paise, total_stock_value_paise
+            "SELECT name, current_stock_milli, COALESCE(reserved_stock_milli, 0), version, avg_cost_paise, total_stock_value_paise
              FROM inventory_items WHERE id = ?1 AND is_archived = 0",
             [&input.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((item_name, _, cur_version, cur_avg_cost, prior_val)) = row else {
+    let Some((item_name, cur_phy, cur_res, cur_version, cur_avg_cost, prior_val)) = row else {
         return Err(AppError::NotFound("Inventory item not found".into()));
     };
 
@@ -503,6 +503,27 @@ pub fn apply_stock_movement_v2_in_tx(
             return Err(AppError::Conflict(format!(
                 "Stock version mismatch (expected {}, current {}). Please refresh and retry.",
                 expected, cur_version
+            )));
+        }
+    }
+
+    if !is_in {
+        let allow_neg: i64 = tx
+            .query_row(
+                "SELECT COALESCE(allow_negative_stock, 0) FROM business_profile WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let avail = cur_phy - cur_res;
+        if allow_neg == 0 && avail < input.quantity_milli {
+            return Err(AppError::InsufficientStock(format!(
+                "Insufficient available stock for '{}': requested {:.3}, available {:.3} ({:.3} physical, {:.3} reserved).",
+                item_name,
+                input.quantity_milli as f64 / 1000.0,
+                avail.max(0) as f64 / 1000.0,
+                cur_phy as f64 / 1000.0,
+                cur_res as f64 / 1000.0
             )));
         }
     }

@@ -8,11 +8,12 @@ use crate::services::accounting::{
     cash_or_bank_account, opex_account_for_category, post_journal_entry_in_tx,
     reverse_journal_by_source_in_tx, JournalLineInput, PostJournalInput,
 };
-use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateExpenseInput {
     pub expense_date: String,
     pub expense_date_epoch_ms: i64,
@@ -26,6 +27,7 @@ pub struct CreateExpenseInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExpenseRecord {
     pub id: String,
     pub expense_date: String,
@@ -42,6 +44,7 @@ pub struct ExpenseRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExpenseListResponse {
     pub expenses: Vec<ExpenseRecord>,
     pub total_count: i64,
@@ -60,8 +63,8 @@ const VALID_EXPENSE_CATEGORIES: &[&str] = &[
     "OTHER",
 ];
 
-pub fn create_expense(conn: &Connection, input: CreateExpenseInput) -> AppResult<ExpenseRecord> {
-    let tx = conn.unchecked_transaction()?;
+pub fn create_expense(conn: &mut Connection, input: CreateExpenseInput) -> AppResult<ExpenseRecord> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rec = create_expense_in_tx(&tx, input)?;
     tx.commit()?;
     Ok(rec)
@@ -237,8 +240,8 @@ pub fn list_expenses(
 }
 
 /// Audit-safe expense reversal (replaces hard DELETE while preserving existing IPC signature).
-pub fn delete_expense(conn: &Connection, id: &str) -> AppResult<()> {
-    let tx = conn.unchecked_transaction()?;
+pub fn delete_expense(conn: &mut Connection, id: &str) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     reverse_expense_in_tx(&tx, id)?;
     tx.commit()?;
     Ok(())

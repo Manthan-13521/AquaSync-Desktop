@@ -173,9 +173,20 @@ impl AppState {
             }
         };
 
-        let mut conn = open_connection(&self.paths.db_path)?;
-        verify_db_integrity(&conn)?;
-        run_migrations(&mut conn, &self.paths.db_path, &self.paths.backups_dir)?;
+        let conn = match (|| -> AppResult<Connection> {
+            let mut c = open_connection(&self.paths.db_path)?;
+            verify_db_integrity(&c)?;
+            run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
+            Ok(c)
+        })() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Ok(prev) = open_connection(&self.paths.db_path) {
+                    *guard = Some(prev);
+                }
+                return Err(e);
+            }
+        };
         *guard = Some(conn);
 
         if let Ok(mut ok) = self.db_integrity_ok.lock() {
@@ -194,9 +205,20 @@ impl AppState {
             .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
         *guard = None; // Drop old connection handle before opening restored DB
 
-        let mut conn = open_connection(&self.paths.db_path)?;
-        verify_db_integrity(&conn)?;
-        run_migrations(&mut conn, &self.paths.db_path, &self.paths.backups_dir)?;
+        let conn = match (|| -> AppResult<Connection> {
+            let mut c = open_connection(&self.paths.db_path)?;
+            verify_db_integrity(&c)?;
+            run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
+            Ok(c)
+        })() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Ok(prev) = open_connection(&self.paths.db_path) {
+                    *guard = Some(prev);
+                }
+                return Err(e);
+            }
+        };
         *guard = Some(conn);
 
         if let Ok(mut ok) = self.db_integrity_ok.lock() {

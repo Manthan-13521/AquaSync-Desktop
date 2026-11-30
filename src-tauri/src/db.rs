@@ -10,6 +10,7 @@ pub const ANALYTICS_COV_MIGRATION_SQL: &str = include_str!("../migrations/003_an
 pub const V1_1_AI_MIGRATION_SQL: &str = include_str!("../migrations/004_v1_1_ai_automation.sql");
 pub const V1_2_BUSINESS_LOGIC_SQL: &str = include_str!("../migrations/005_v1_2_business_logic.sql");
 pub const V1_3_ERP_CORE_SQL: &str = include_str!("../migrations/006_v1_3_erp_core.sql");
+pub const V1_3_1_HARDENING_SQL: &str = include_str!("../migrations/007_v1_3_1_hardening.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -139,7 +140,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 6;
+    const TARGET_VERSION: i64 = 7;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -155,79 +156,91 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
             }
         }
 
-        // Disable FK enforcement outside transaction so v5 table rebuilds can proceed safely;
-        // restored and verified immediately after commit.
+        // Disable FK enforcement outside transaction so table rebuilds can proceed safely;
+        // always restored on exit (success or error).
         conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        let tx = conn.transaction()?;
-        if current_version < 1 {
-            tx.execute_batch(INITIAL_MIGRATION_SQL)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![1, "001_initial", Utc::now().to_rfc3339()],
-            )?;
-        }
-        if current_version < 2 {
-            tx.execute_batch(PERF_INDEXES_MIGRATION_SQL)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![2, "002_perf_indexes", Utc::now().to_rfc3339()],
-            )?;
-        }
-        if current_version < 3 {
-            tx.execute_batch(ANALYTICS_COV_MIGRATION_SQL)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![3, "003_analytics_cov", Utc::now().to_rfc3339()],
-            )?;
-        }
-        if current_version < 4 {
-            tx.execute_batch(V1_1_AI_MIGRATION_SQL)?;
-            let inst_id = uuid::Uuid::new_v4().to_string();
-            let now_str = Utc::now().to_rfc3339();
-            tx.execute(
-                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('db_instance_id', ?1)",
-                rusqlite::params![inst_id],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('app_version', '1.1.0')",
-                [],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('initialized_at', ?1)",
-                rusqlite::params![now_str],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![4, "004_v1_1_ai_automation", now_str],
-            )?;
-        }
-        if current_version < 5 {
-            tx.execute_batch(V1_2_BUSINESS_LOGIC_SQL)?;
-            let now_str = Utc::now().to_rfc3339();
-            tx.execute(
-                "UPDATE app_metadata SET value = '1.2.0' WHERE key = 'app_version'",
-                [],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![5, "005_v1_2_business_logic", now_str],
-            )?;
-        }
-        if current_version < 6 {
-            tx.execute_batch(V1_3_ERP_CORE_SQL)?;
-            let now_str = Utc::now().to_rfc3339();
-            tx.execute(
-                "UPDATE app_metadata SET value = '1.3.0' WHERE key = 'app_version'",
-                [],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![6, "006_v1_3_erp_core", now_str],
-            )?;
-            crate::services::accounting::ensure_gl_backfilled_in_tx(&tx)?;
-        }
-        tx.commit()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let mig_res = (|| -> AppResult<()> {
+            let tx = conn.transaction()?;
+            if current_version < 1 {
+                tx.execute_batch(INITIAL_MIGRATION_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![1, "001_initial", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 2 {
+                tx.execute_batch(PERF_INDEXES_MIGRATION_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![2, "002_perf_indexes", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 3 {
+                tx.execute_batch(ANALYTICS_COV_MIGRATION_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![3, "003_analytics_cov", Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current_version < 4 {
+                tx.execute_batch(V1_1_AI_MIGRATION_SQL)?;
+                let inst_id = uuid::Uuid::new_v4().to_string();
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute(
+                    "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('db_instance_id', ?1)",
+                    rusqlite::params![inst_id],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('app_version', '1.1.0')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO app_metadata (key, value) VALUES ('initialized_at', ?1)",
+                    rusqlite::params![now_str],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![4, "004_v1_1_ai_automation", now_str],
+                )?;
+            }
+            if current_version < 5 {
+                tx.execute_batch(V1_2_BUSINESS_LOGIC_SQL)?;
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute(
+                    "UPDATE app_metadata SET value = '1.2.0' WHERE key = 'app_version'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![5, "005_v1_2_business_logic", now_str],
+                )?;
+            }
+            if current_version < 6 {
+                tx.execute_batch(V1_3_ERP_CORE_SQL)?;
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute(
+                    "UPDATE app_metadata SET value = '1.3.0' WHERE key = 'app_version'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![6, "006_v1_3_erp_core", now_str],
+                )?;
+                crate::services::accounting::ensure_gl_backfilled_in_tx(&tx)?;
+            }
+            if current_version < 7 {
+                tx.execute_batch(V1_3_1_HARDENING_SQL)?;
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![7, "007_v1_3_1_hardening", now_str],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        mig_res?;
         if !verify_foreign_keys(conn)? {
             return Err(AppError::DatabaseCorrupted(
                 "Foreign key integrity verification failed after schema migration".into(),

@@ -2425,17 +2425,28 @@ fn ingest_approved_attachment(
     source_path: &str,
     expected_sha256: Option<&str>,
 ) -> AppResult<AttachmentInfo> {
-    let insp = inspect_local_attachment(conn, source_path)?;
+    use sha2::{Digest, Sha256};
+    let meta = fs::symlink_metadata(source_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::Validation(
+            "Attachment path must be a regular non-symlink file.".into(),
+        ));
+    }
+    let bytes = fs::read(source_path)?;
+    let actual_sha = format!("{:x}", Sha256::digest(&bytes));
     if let Some(exp) = expected_sha256 {
-        if insp.sha256 != exp {
+        if actual_sha != exp {
             return Err(AppError::PreconditionFailed(format!(
                 "Attachment '{}' modified after proposal preview/approval (expected sha {}, got {})",
-                source_path, exp, insp.sha256
+                source_path, exp, actual_sha
             )));
         }
     }
-    let bytes = fs::read(source_path)?;
-    storage::store_attachment_bytes(conn, paths, &insp.original_filename, &bytes)
+    let fname = std::path::Path::new(source_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin");
+    storage::store_attachment_bytes(conn, paths, fname, &bytes)
 }
 
 /// Executes an owner-approved batch atomically inside a single SQLite `BEGIN IMMEDIATE` transaction.

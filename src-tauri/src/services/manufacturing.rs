@@ -250,6 +250,38 @@ fn validate_bom_lines(finished_item_id: &str, items: &[BomItemInput]) -> AppResu
     Ok(())
 }
 
+fn ensure_no_bom_cycle_in_tx(
+    tx: &Connection,
+    finished_item_id: &str,
+    items: &[BomItemInput],
+) -> AppResult<()> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut queue: Vec<String> = items.iter().map(|it| it.material_item_id.clone()).collect();
+    while let Some(mat_id) = queue.pop() {
+        if mat_id == finished_item_id {
+            return Err(AppError::Validation(
+                "Circular Bill of Materials detected: a component recipe cycles back to this finished product.".into(),
+            ));
+        }
+        if !visited.insert(mat_id.clone()) {
+            continue;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT bi.material_item_id
+             FROM boms b
+             JOIN bom_items bi ON bi.bom_id = b.id
+             WHERE b.finished_item_id = ?1 AND b.is_active = 1",
+        )?;
+        let subs = stmt
+            .query_map(params![mat_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for s in subs {
+            queue.push(s);
+        }
+    }
+    Ok(())
+}
+
 pub fn create_bom(conn: &mut Connection, input: CreateBomInput) -> AppResult<BomRecord> {
     let name = input.name.trim().to_string();
     if name.is_empty() || name.len() > 160 {
@@ -280,6 +312,8 @@ pub fn create_bom(conn: &mut Connection, input: CreateBomInput) -> AppResult<Bom
     if !finished_exists {
         return Err(AppError::NotFound("Finished product not found.".into()));
     }
+    // BOM cycle integrity is enforced at BOM creation/update time.
+    ensure_no_bom_cycle_in_tx(&tx, &input.finished_item_id, &input.items)?;
 
     let bom_id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
@@ -356,6 +390,20 @@ pub fn update_bom(conn: &mut Connection, input: UpdateBomInput) -> AppResult<Bom
         return Err(AppError::NotFound("BOM recipe not found.".into()));
     };
     validate_bom_lines(&finished_id, &input.items)?;
+    ensure_no_bom_cycle_in_tx(&tx, &finished_id, &input.items)?;
+    for it in &input.items {
+        let mat_exists: bool = tx.query_row(
+            "SELECT COUNT(*) > 0 FROM inventory_items WHERE id = ?1 AND is_archived = 0",
+            params![it.material_item_id],
+            |r| r.get(0),
+        )?;
+        if !mat_exists {
+            return Err(AppError::NotFound(format!(
+                "Material item '{}' not found or archived.",
+                it.material_item_id
+            )));
+        }
+    }
 
     let now = Utc::now().to_rfc3339();
     tx.execute(
@@ -458,7 +506,13 @@ pub fn get_bom_detail(conn: &Connection, bom_id: &str) -> AppResult<BomRecord> {
 
     let est_mat_cost: i64 = items
         .iter()
-        .map(|it| half_up_div((it.qty_per_batch_milli as i128) * (it.current_avg_cost_paise as i128), 1000))
+        .map(|it| {
+            let gross_qty = half_up_div(
+                (it.qty_per_batch_milli as i128) * (10_000 + it.default_scrap_pct_bps.max(0) as i128),
+                10_000,
+            );
+            half_up_div((gross_qty as i128) * (it.current_avg_cost_paise as i128), 1000)
+        })
         .sum();
     let est_total = est_mat_cost + std_lab + std_oh;
     let est_unit = half_up_div((est_total as i128) * 1000, out_qty.max(1) as i128);
@@ -517,7 +571,12 @@ pub fn check_bom_availability(
     let mut materials = Vec::with_capacity(bom.items.len());
 
     for it in bom.items {
-        let req_qty = half_up_div((it.qty_per_batch_milli as i128) * scale_num, scale_den).max(1);
+        let base_qty = half_up_div((it.qty_per_batch_milli as i128) * scale_num, scale_den).max(1);
+        let req_qty = half_up_div(
+            (base_qty as i128) * (10_000 + it.default_scrap_pct_bps.max(0) as i128),
+            10_000,
+        )
+        .max(1);
         let est_cost = half_up_div((req_qty as i128) * (it.current_avg_cost_paise as i128), 1000);
         let shortage = (req_qty - it.available_stock_milli).max(0);
         if shortage > 0 {
@@ -786,6 +845,7 @@ pub fn create_production_batch_in_tx(
     if !finished_exists {
         return Err(AppError::NotFound("Finished product not found.".into()));
     }
+    // BOM cycle integrity is enforced at BOM creation/update time; no need to re-check on batch creation.
 
     let (batch_date, batch_epoch_ms) = parse_tx_date(input.batch_date.as_deref())?;
     let batch_id = Uuid::new_v4().to_string();
@@ -1096,15 +1156,23 @@ pub fn reverse_production_batch_in_tx(
         return Err(AppError::Conflict("Production batch is already cancelled/reversed.".into()));
     }
 
+    let mut touched_items: Vec<(String, i64)> = Vec::new();
     if status == "COMPLETED" && good_qty > 0 {
         let ucost = half_up_div((total_cost as i128) * 1000, good_qty as i128);
+        let prior_fin: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(tx_date_epoch_ms), 0) FROM inventory_transactions WHERE item_id = ?1",
+                params![fin_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
         apply_stock_movement_in_tx(
             tx,
             StockMovementInput {
-                item_id: fin_id,
+                item_id: fin_id.clone(),
                 qty_milli_delta: -good_qty,
                 unit_cost_paise: ucost,
-                exact_value_paise: None,
+                exact_value_paise: Some(total_cost),
                 linked_tx_id: Some(batch_id.to_string()),
                 reason: "REVERSAL".to_string(),
                 movement_date: bdate.clone(),
@@ -1112,6 +1180,7 @@ pub fn reverse_production_batch_in_tx(
                 notes: format!("Reverse finished output of batch {}: {}", batch_no, reason.trim()),
             },
         )?;
+        touched_items.push((fin_id, prior_fin));
     }
 
     if status == "IN_PROGRESS" || status == "COMPLETED" {
@@ -1135,10 +1204,17 @@ pub fn reverse_production_batch_in_tx(
         for (mat_id, act_q, wst_q, ucost, tot_c) in cons {
             let q = act_q + wst_q;
             if q > 0 {
+                let prior_mat: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(tx_date_epoch_ms), 0) FROM inventory_transactions WHERE item_id = ?1",
+                        params![mat_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
                 apply_stock_movement_in_tx(
                     tx,
                     StockMovementInput {
-                        item_id: mat_id,
+                        item_id: mat_id.clone(),
                         qty_milli_delta: q,
                         unit_cost_paise: ucost,
                         exact_value_paise: Some(tot_c),
@@ -1149,7 +1225,14 @@ pub fn reverse_production_batch_in_tx(
                         notes: format!("Restore material from reversed batch {}: {}", batch_no, reason.trim()),
                     },
                 )?;
+                touched_items.push((mat_id, prior_mat));
             }
+        }
+    }
+
+    for (iid, prior_max) in touched_items {
+        if prior_max > bepoch {
+            crate::services::costing::replay_item_chronology_in_tx(tx, &iid)?;
         }
     }
 

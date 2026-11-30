@@ -645,6 +645,7 @@ fn test_business_profile_exports_and_gst_invoice_pdf() {
                 hsn: "2201".into(),
                 qty_milli: 10_000,
                 rate_paise: 10_000,
+                line_net_paise: None,
             }],
         },
     )
@@ -918,8 +919,7 @@ fn test_persistence_across_restart_and_audit_log() {
             .with_conn(|conn| {
                 let schema_ver: i64 =
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-                assert_eq!(schema_ver, 6);
-                let list = customers::list_customers(
+                assert_eq!(schema_ver, 7);                let list = customers::list_customers(
                     conn,
                     &CustomerListFilter {
                         has_due: None,

@@ -153,6 +153,7 @@ export function CustomerDetailPage() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [saleIdemKey, setSaleIdemKey] = useState(() => generateIdempotencyKey());
   const saleMut = useMutation({
     mutationFn: () =>
       ipc.postSaleV2({
@@ -170,7 +171,7 @@ export function CustomerDetailPage() {
         paymentMethod: rupeesToPaise(salePaidAmt) > 0 ? salePayMethod : undefined,
         date: saleDate,
         receiptAttachmentId: saleAttId,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: saleIdemKey,
       }),
     onSuccess: () => {
       toast.success("Sale recorded — stock & ledger updated");
@@ -180,16 +181,19 @@ export function CustomerDetailPage() {
       setSalePaidAmt("0");
       setSalePayMethod("cash");
       setSaleAttId(undefined);
+      setSaleIdemKey(generateIdempotencyKey());
       void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
       void qc.invalidateQueries({ queryKey: ["customer-transactions"] });
       void qc.invalidateQueries({ queryKey: ["inventory"] });
       void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
       void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+      void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [payIdemKey, setPayIdemKey] = useState(() => generateIdempotencyKey());
   const payMut = useMutation({
     mutationFn: () =>
       ipc.createPayment({
@@ -200,7 +204,7 @@ export function CustomerDetailPage() {
         date: payDate,
         notes: payNotes,
         receiptAttachmentId: payAttId,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: payIdemKey,
       }),
     onSuccess: () => {
       toast.success("Payment recorded");
@@ -208,9 +212,11 @@ export function CustomerDetailPage() {
       setPayAmount("");
       setPayNotes("");
       setPayAttId(undefined);
+      setPayIdemKey(generateIdempotencyKey());
       void qc.invalidateQueries({ queryKey: ["customer-detail", customerId] });
       void qc.invalidateQueries({ queryKey: ["customer-transactions"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+      void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });

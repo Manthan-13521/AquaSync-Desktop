@@ -15,8 +15,7 @@ fn setup_v1_2_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 6);
-    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    assert_eq!(ver, 7);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
     (dir, paths, conn, owner_acc_id)
@@ -149,7 +148,7 @@ fn test_v1_2_purchase_landed_cost_mwa_sale_cogs_and_balance_reconciliation() {
 
     // Record operating expense ₹1,200 electricity
     expenses::create_expense(
-        &conn,
+        &mut conn,
         expenses::CreateExpenseInput {
             expense_date: "2026-11-29".into(),
             expense_date_epoch_ms: 0,

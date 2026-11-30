@@ -879,6 +879,8 @@ pub struct InvoiceProductLine {
     pub hsn: String,
     pub qty_milli: i64,
     pub rate_paise: i64,
+    #[serde(default)]
+    pub line_net_paise: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -77,6 +77,7 @@ export function ReturnsPage() {
     void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
   };
 
+  const [salesRetIdemKey, setSalesRetIdemKey] = useState(() => generateIdempotencyKey());
   const salesReturnMut = useMutation({
     mutationFn: () => {
       if (!selectedSale) throw new Error("Select a sale first");
@@ -99,7 +100,7 @@ export function ReturnsPage() {
         isDamaged,
         date: retDate,
         notes: retNotes,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: salesRetIdemKey,
       });
     },
     onSuccess: () => {
@@ -112,11 +113,13 @@ export function ReturnsPage() {
       setSelectedSaleId("");
       setReturnQtys({});
       setRetNotes("");
+      setSalesRetIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [purRetIdemKey, setPurRetIdemKey] = useState(() => generateIdempotencyKey());
   const purReturnMut = useMutation({
     mutationFn: () => {
       const inv = (invQuery.data?.items ?? []).find((i) => i.id === prItemId);
@@ -133,13 +136,14 @@ export function ReturnsPage() {
         ],
         date: todayIST(),
         notes: prNotes,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: purRetIdemKey,
       });
     },
     onSuccess: () => {
       toast.success("Purchase return recorded — stock & supplier balance updated");
       setShowPurRetModal(false);
       setPrNotes("");
+      setPurRetIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),

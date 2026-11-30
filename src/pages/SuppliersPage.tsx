@@ -79,6 +79,7 @@ export function SuppliersPage() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [payIdemKey, setPayIdemKey] = useState(() => generateIdempotencyKey());
   const payMut = useMutation({
     mutationFn: () => {
       if (!payModal) throw new Error("No supplier");
@@ -88,7 +89,7 @@ export function SuppliersPage() {
         amountPaise: rupeesToPaise(payAmt),
         date: payDate,
         notes: payNotes,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: payIdemKey,
       });
     },
     onSuccess: () => {
@@ -96,6 +97,7 @@ export function SuppliersPage() {
       setPayModal(null);
       setPayAmt("");
       setPayNotes("");
+      setPayIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),

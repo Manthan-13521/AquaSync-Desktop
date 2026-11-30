@@ -26,8 +26,7 @@ fn setup_v1_3_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 6);
-    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    assert_eq!(ver, 7);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
     (dir, paths, conn, owner_acc_id)
@@ -208,7 +207,7 @@ fn test_v1_3_v1_2_remediation_reversals_free_sample_and_gl_balance() {
 
     // Expense creation & audit-safe reversal (plus BANK_CHARGES category supported)
     let exp = expenses::create_expense(
-        &conn,
+        &mut conn,
         expenses::CreateExpenseInput {
             expense_date: "2026-11-27".into(),
             expense_date_epoch_ms: 1_795_737_600_000,
@@ -223,7 +222,7 @@ fn test_v1_3_v1_2_remediation_reversals_free_sample_and_gl_balance() {
     )
     .unwrap();
     assert_gl_balanced(&conn);
-    expenses::delete_expense(&conn, &exp.id).unwrap();
+    expenses::delete_expense(&mut conn, &exp.id).unwrap();
     assert_eq!(expenses::list_expenses(&conn, None, None, None, 1, 20).unwrap().total_count, 0);
     assert_gl_balanced(&conn);
 
@@ -728,4 +727,409 @@ fn test_v1_3_price_history_orders_reservations_stock_verify_and_health() {
     assert!(tb_out.status.success(), "{}", String::from_utf8_lossy(&tb_out.stderr));
     let tb_json: serde_json::Value = serde_json::from_slice(&tb_out.stdout).unwrap();
     assert_eq!(tb_json["data"]["isBalanced"], true);
+}
+
+#[test]
+fn test_v1_3_1_audit_remediation_expenses_negative_stock_labour_health_and_cli() {
+    let (_dir, paths, mut conn, _owner) = setup_v1_3_env();
+
+    // 1. Expenses camelCase DTO parity
+    let exp = expenses::create_expense(
+        &mut conn,
+        expenses::CreateExpenseInput {
+            expense_date: "2026-11-28".into(),
+            expense_date_epoch_ms: 0,
+            category: "ELECTRICITY".into(),
+            description: "Workshop meter".into(),
+            amount_paise: 25_000,
+            payment_method: "bank".into(),
+            vendor_name: "BESCOM".into(),
+            receipt_attachment_id: None,
+            notes: "Paid online".into(),
+        },
+    )
+    .unwrap();
+    let exp_json = serde_json::to_value(&exp).unwrap();
+    assert_eq!(exp_json["amountPaise"], 25_000);
+    assert_eq!(exp_json["expenseDate"], "2026-11-28");
+    assert_eq!(exp_json["paymentMethod"], "bank");
+    let list_json = serde_json::to_value(
+        expenses::list_expenses(&conn, None, None, None, 1, 10).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_json["totalCount"], 1);
+    assert_eq!(list_json["totalAmountPaise"], 25_000);
+
+    // 2. Negative stock CHECK relaxation when allow_negative_stock = 1 vs strict when 0
+    let item = inventory::create_inventory_item_v2(
+        &mut conn,
+        CreateStockItemV2Input {
+            name: "Neg Test Pipe".into(),
+            sku: "NEG-PIPE-1".into(),
+            category: Some("Pipes".into()),
+            unit: "pcs".into(),
+            minimum_stock_milli: 1_000,
+            item_type: Some("FINISHED_GOOD".into()),
+            hsn_code: None,
+            default_gst_bps: Some(1800),
+            default_sell_price_paise: Some(50_000),
+            opening_stock_milli: Some(2_000),
+            opening_unit_cost_paise: Some(30_000),
+        },
+    )
+    .unwrap();
+
+    // Blocked when allow_negative_stock = 0
+    let blocked = inventory::stock_out_v2(
+        &mut conn,
+        StockMovementV2Input {
+            item_id: item.id.clone(),
+            reason: "ADJUSTMENT".into(),
+            quantity_milli: 5_000,
+            unit_cost_paise: None,
+            date: Some("2026-11-28".into()),
+            notes: None,
+            expected_version: None,
+        },
+    );
+    assert!(matches!(blocked, Err(AppError::InsufficientStock(_))));
+
+    // Allowed when owner enables allow_negative_stock = 1
+    conn.execute("UPDATE business_profile SET allow_negative_stock = 1 WHERE id = 1", [])
+        .unwrap();
+    let neg_after = inventory::stock_out_v2(
+        &mut conn,
+        StockMovementV2Input {
+            item_id: item.id.clone(),
+            reason: "ADJUSTMENT".into(),
+            quantity_milli: 5_000,
+            unit_cost_paise: None,
+            date: Some("2026-11-28".into()),
+            notes: None,
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(neg_after.current_stock_milli, -3_000);
+    conn.execute("UPDATE business_profile SET allow_negative_stock = 0 WHERE id = 1", [])
+        .unwrap();
+
+    // 3. Labour UTF-8 month key non-panic & mixed-method advance GL parity
+    let staff_id = aquasync_business_desktop_lib::services::labour::create_labour_staff(
+        &conn,
+        CreateLabourInput {
+            name: "Raju Helper".into(),
+            phone: None,
+            role: "Assembler".into(),
+            salary_paise: 50_000,
+        },
+    )
+    .unwrap();
+    let bad_utf8_month = aquasync_business_desktop_lib::services::labour::update_advance(
+        &conn,
+        UpdateAdvanceInput {
+            labour_id: staff_id.clone(),
+            month: "2026-é".into(),
+            amount_paise: 10_000,
+        },
+    );
+    assert!(matches!(bad_utf8_month, Err(AppError::Validation(_))));
+
+    aquasync_business_desktop_lib::services::labour::add_labour_advance_entry(
+        &mut conn,
+        AddLabourAdvanceEntryInput {
+            labour_id: staff_id.clone(),
+            entry_date: Some("2026-11-10".into()),
+            amount_paise: 20_000,
+            payment_method: Some("upi".into()),
+            notes: Some("UPI advance".into()),
+        },
+    )
+    .unwrap();
+    aquasync_business_desktop_lib::services::labour::update_advance(
+        &conn,
+        UpdateAdvanceInput {
+            labour_id: staff_id,
+            month: "2026-11".into(),
+            amount_paise: 15_000,
+        },
+    )
+    .unwrap();
+    assert_gl_balanced(&conn);
+
+    // 4. Health scan recognizes backup_* directory with manifest.json (no false MISSING_BACKUP)
+    let backup_sub = paths.backups_dir.join("backup_20261128T120000Z");
+    std::fs::create_dir_all(&backup_sub).unwrap();
+    std::fs::write(backup_sub.join("manifest.json"), "{}").unwrap();
+    let scan = health::run_business_health_scan(&mut conn, Some(&paths.backups_dir)).unwrap();
+    assert!(
+        !scan.issues.iter().any(|i| i.rule_code == "MISSING_BACKUP" && i.status == "OPEN"),
+        "backup_* directory with manifest.json should satisfy MISSING_BACKUP check"
+    );
+    let pulse = health::run_quick_post_write_checks(&conn).unwrap();
+    assert_eq!(pulse.balance_mismatches, 0);
+    assert_eq!(pulse.unbalanced_journals, 0);
+
+    // 5. CLI rejects symlink --file on proposals create
+    #[cfg(unix)]
+    {
+        let prop_sess = agent_login(&conn, "business", "6250".into(), "propose", "cli-test").unwrap();
+        let target_json = _dir.path().join("real_proposal.json");
+        std::fs::write(&target_json, r#"{"summary":"test","items":[]}"#).unwrap();
+        let sym_json = _dir.path().join("sym_proposal.json");
+        std::os::unix::fs::symlink(&target_json, &sym_json).unwrap();
+        let cli_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_aquasync-agent"));
+        let out = Command::new(&cli_bin)
+            .args([
+                "--data-dir",
+                &_dir.path().to_string_lossy(),
+                "--token",
+                &prop_sess.token,
+                "proposals",
+                "create",
+                "--file",
+                &sym_json.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "Symlink proposal file must be rejected");
+    }
+}
+
+#[test]
+fn test_v1_3_1_audit_remediation_returns_received_sale_bom_cycles_and_orders() {
+    let (_dir, _paths, mut conn, _owner) = setup_v1_3_env();
+
+    let cust = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Metro Buyer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            party_role: Some("BOTH".into()),
+        },
+    )
+    .unwrap();
+    let fan = inventory::create_inventory_item_v2(
+        &mut conn,
+        CreateStockItemV2Input {
+            name: "Pump Motor 1HP".into(),
+            sku: "PUMP-1HP".into(),
+            category: Some("Motors".into()),
+            unit: "pcs".into(),
+            minimum_stock_milli: 1_000,
+            item_type: Some("FINISHED_GOOD".into()),
+            hsn_code: Some("8413".into()),
+            default_gst_bps: Some(1800),
+            default_sell_price_paise: Some(120_000),
+            opening_stock_milli: Some(10_000),
+            opening_unit_cost_paise: Some(80_000),
+        },
+    )
+    .unwrap();
+
+    // 1. Received sale increases stock & reverses cleanly
+    let rec_sale = engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: cust.id.clone(),
+            sale_type: "received".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: fan.name.clone(),
+                qty_milli: 2_000,
+                price_paise: 75_000,
+                hsn_code: "8413".into(),
+                discount_paise: 0,
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 150_000,
+            payment_method: Some("cash".into()),
+            date: None,
+            notes: "Received inward".into(),
+            receipt_attachment_id: None,
+            idempotency_key: "rec-sale-0001".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(inventory::get_inventory_item(&conn, &fan.id).unwrap().current_stock_milli, 12_000);
+    engine::reverse_transaction(
+        &mut conn,
+        &rec_sale.tx_id,
+        "Undo received sale",
+        None,
+        "rev-rec-sale-0001",
+    )
+    .unwrap();
+    assert_eq!(inventory::get_inventory_item(&conn, &fan.id).unwrap().current_stock_milli, 10_000);
+    assert_gl_balanced(&conn);
+
+    // 2. Sales return with item_id: None resolves item_id from original sale line & restocks
+    let sale = engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: cust.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: fan.name.clone(),
+                qty_milli: 3_000,
+                price_paise: 120_000,
+                hsn_code: "8413".into(),
+                discount_paise: 0,
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 0,
+            payment_method: None,
+            date: None,
+            notes: "".into(),
+            receipt_attachment_id: None,
+            idempotency_key: "sale-ret-test-0001".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(inventory::get_inventory_item(&conn, &fan.id).unwrap().current_stock_milli, 7_000);
+    engine::post_sales_return(
+        &mut conn,
+        CreateSalesReturnInput {
+            original_tx_id: sale.tx_id.clone(),
+            return_items: vec![SaleItemV2Input {
+                item_id: None,
+                name: fan.name.clone(),
+                qty_milli: 1_000,
+                price_paise: 120_000,
+                hsn_code: "8413".into(),
+                discount_paise: 0,
+            }],
+            is_damaged: false,
+            date: None,
+            notes: "Returned 1 unit".into(),
+            idempotency_key: "ret-no-itemid-0001".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(inventory::get_inventory_item(&conn, &fan.id).unwrap().current_stock_milli, 8_000);
+    assert_gl_balanced(&conn);
+
+    // 3. Multi-hop BOM cycle detection & default_scrap_pct_bps requirement
+    let sub_asm = inventory::create_inventory_item_v2(
+        &mut conn,
+        CreateStockItemV2Input {
+            name: "Stator Subassembly".into(),
+            sku: "STATOR-1".into(),
+            category: Some("Components".into()),
+            unit: "pcs".into(),
+            minimum_stock_milli: 0,
+            item_type: Some("COMPONENT".into()),
+            hsn_code: None,
+            default_gst_bps: Some(0),
+            default_sell_price_paise: Some(0),
+            opening_stock_milli: Some(5_000),
+            opening_unit_cost_paise: Some(20_000),
+        },
+    )
+    .unwrap();
+    let _bom_fan = manufacturing::create_bom(
+        &mut conn,
+        manufacturing::CreateBomInput {
+            finished_item_id: fan.id.clone(),
+            name: "Pump BOM".into(),
+            output_qty_milli: 1_000,
+            standard_labour_paise: Some(5_000),
+            standard_overhead_paise: Some(2_000),
+            notes: None,
+            items: vec![manufacturing::BomItemInput {
+                material_item_id: sub_asm.id.clone(),
+                qty_per_batch_milli: 1_000,
+                default_scrap_pct_bps: Some(1_000), // 10% scrap
+                notes: None,
+            }],
+        },
+    )
+    .unwrap();
+    let avail = manufacturing::check_bom_availability(&conn, &_bom_fan.id, 1_000).unwrap();
+    assert_eq!(avail.materials[0].required_qty_milli, 1_100); // 1.0 + 10% scrap
+    let cycle_err = manufacturing::create_bom(
+        &mut conn,
+        manufacturing::CreateBomInput {
+            finished_item_id: sub_asm.id.clone(),
+            name: "Cyclic Stator BOM".into(),
+            output_qty_milli: 1_000,
+            standard_labour_paise: None,
+            standard_overhead_paise: None,
+            notes: None,
+            items: vec![manufacturing::BomItemInput {
+                material_item_id: fan.id.clone(),
+                qty_per_batch_milli: 1_000,
+                default_scrap_pct_bps: None,
+                notes: None,
+            }],
+        },
+    );
+    assert!(matches!(cycle_err, Err(AppError::Validation(_))));
+
+    // 4. Dispatched order cannot be cancelled and dispatch SALE cannot be directly reversed
+    let ord = orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: cust.id.clone(),
+            order_date: None,
+            expected_delivery_date: None,
+            reserve_stock: true,
+            advance_paid_paise: Some(50_000),
+            advance_payment_method: Some("cash".into()),
+            notes: None,
+            idempotency_key: "ord-disp-guard-0001".into(),
+            items: vec![orders::OrderItemInput {
+                item_id: Some(fan.id.clone()),
+                name: fan.name.clone(),
+                ordered_qty_milli: 2_000,
+                agreed_price_paise: 120_000,
+                hsn_code: Some("8413".into()),
+            }],
+        },
+    )
+    .unwrap();
+    let disp_ord = orders::dispatch_order(
+        &mut conn,
+        orders::DispatchOrderInput {
+            order_id: ord.id.clone(),
+            dispatch_date: None,
+            outward_freight_paise: Some(0),
+            paid_on_dispatch_paise: Some(0),
+            payment_method: None,
+            notes: None,
+            idempotency_key: "disp-ord-guard-0001".into(),
+            items: vec![orders::DispatchOrderItemInput {
+                order_item_id: ord.items[0].id.clone(),
+                dispatch_qty_milli: 2_000,
+            }],
+        },
+    )
+    .unwrap();
+    assert_eq!(disp_ord.status, "DISPATCHED");
+    let cancel_err = orders::cancel_order(
+        &mut conn,
+        orders::CancelOrderInput {
+            order_id: ord.id.clone(),
+            refund_advance_method: None,
+            reason: Some("Late cancel".into()),
+        },
+    );
+    assert!(matches!(cancel_err, Err(AppError::Conflict(_))));
+    let disp_tx_id = disp_ord.dispatches[0].sale_transaction_id.as_ref().unwrap().clone();
+    let rev_disp_err = engine::reverse_transaction(
+        &mut conn,
+        &disp_tx_id,
+        "Direct reversal attempt",
+        None,
+        "rev-disp-sale-0001",
+    );
+    assert!(matches!(rev_disp_err, Err(AppError::Conflict(_))));
+    assert_gl_balanced(&conn);
 }

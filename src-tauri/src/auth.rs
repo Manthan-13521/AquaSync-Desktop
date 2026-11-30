@@ -91,6 +91,8 @@ pub fn login(
     let Some((account_id, db_username, password_hash, must_change, failed_attempts, locked_until)) =
         row
     else {
+        // Equalize timing with valid-username password verification
+        let _ = verify_password(&password, DEFAULT_BOOTSTRAP_ARGON2_HASH);
         password.zeroize();
         return Err(AppError::Unauthorized);
     };

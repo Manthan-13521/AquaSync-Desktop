@@ -52,12 +52,26 @@ pub struct BackupManifest {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::Validation(format!(
+            "Symlinks are not permitted inside backups: {}",
+            src.display()
+        )));
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let src_path = entry.path();
+        let entry_meta = fs::symlink_metadata(&src_path)?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(AppError::Validation(format!(
+                "Symlinks are not permitted inside backups: {}",
+                src_path.display()
+            )));
+        }
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        if entry_meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
             fs::copy(&src_path, &dst_path)?;
@@ -307,9 +321,15 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
         for att in &manifest.attachments {
             let safe_rel = validate_safe_rel_path(&att.relative_path)?;
             let src = backup_folder.join("attachments").join(safe_rel);
-            if !src.exists() {
-                return Err(AppError::Validation(format!(
+            let meta = fs::symlink_metadata(&src).map_err(|_| {
+                AppError::Validation(format!(
                     "Backup missing attachment file: {}",
+                    att.relative_path
+                ))
+            })?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AppError::Validation(format!(
+                    "Backup attachment must be a regular non-symlink file: {}",
                     att.relative_path
                 )));
             }
@@ -373,10 +393,53 @@ pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> App
             let _ = fs::remove_dir_all(&paths.objects_dir);
         }
         copy_dir_recursive(&staged_att.join("objects"), &paths.objects_dir)?;
+        if paths.thumbs_dir.exists() {
+            let _ = fs::remove_dir_all(&paths.thumbs_dir);
+        }
+        let _ = fs::create_dir_all(&paths.thumbs_dir);
 
         Ok(pre_restore_dir)
     })();
 
     cleanup(&verify_dir);
     staged_res
+}
+
+/// Rolls back the active database and attachment store from a `pre_restore_*` directory
+/// when post-swap integrity verification or schema migration fails.
+pub fn rollback_failed_restore(paths: &DbPaths, pre_restore_dir: &Path) -> AppResult<()> {
+    let wal = paths.db_dir.join("aquasync.db-wal");
+    let shm = paths.db_dir.join("aquasync.db-shm");
+    if wal.exists() {
+        let _ = fs::remove_file(&wal);
+    }
+    if shm.exists() {
+        let _ = fs::remove_file(&shm);
+    }
+    let pre_db = pre_restore_dir.join("aquasync.db");
+    if pre_db.exists() {
+        fs::copy(&pre_db, &paths.db_path)?;
+        let pre_wal = pre_restore_dir.join("aquasync.db-wal");
+        let pre_shm = pre_restore_dir.join("aquasync.db-shm");
+        if pre_wal.exists() {
+            let _ = fs::copy(&pre_wal, &wal);
+        }
+        if pre_shm.exists() {
+            let _ = fs::copy(&pre_shm, &shm);
+        }
+    }
+    if paths.objects_dir.exists() {
+        let _ = fs::remove_dir_all(&paths.objects_dir);
+    }
+    let pre_objects = pre_restore_dir.join("objects");
+    if pre_objects.exists() {
+        copy_dir_recursive(&pre_objects, &paths.objects_dir)?;
+    } else {
+        let _ = fs::create_dir_all(&paths.objects_dir);
+    }
+    if paths.thumbs_dir.exists() {
+        let _ = fs::remove_dir_all(&paths.thumbs_dir);
+    }
+    let _ = fs::create_dir_all(&paths.thumbs_dir);
+    Ok(())
 }

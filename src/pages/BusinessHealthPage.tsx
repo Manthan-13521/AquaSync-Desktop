@@ -233,8 +233,9 @@ export function BusinessHealthPage() {
                     </button>
                     <button
                       type="button"
+                      disabled={statusMut.isPending}
                       onClick={() => statusMut.mutate({ id: iss.id, status: "ACKNOWLEDGED" })}
-                      className="text-xs px-2.5 py-1 rounded-lg border border-border hover:bg-surface-hover"
+                      className="text-xs px-2.5 py-1 rounded-lg border border-border hover:bg-surface-hover disabled:opacity-50"
                     >
                       Acknowledge
                     </button>

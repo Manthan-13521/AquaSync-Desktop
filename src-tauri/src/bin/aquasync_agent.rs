@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const EXPECTED_SCHEMA_VERSION: i64 = 6;
+const EXPECTED_SCHEMA_VERSION: i64 = 7;
 
 const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.3 — Runtime Agent Guide
 
@@ -908,6 +908,18 @@ fn dispatch_db_command(
                 .flags
                 .get("file")
                 .ok_or_else(|| AppError::Validation("--file <BATCH_JSON> is required".into()))?;
+            let meta = fs::symlink_metadata(file_path)
+                .map_err(|e| AppError::Validation(format!("Cannot inspect proposal file: {}", e)))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(AppError::Validation(
+                    "Proposal file must be a regular non-symlink file".into(),
+                ));
+            }
+            if meta.len() > 10 * 1024 * 1024 {
+                return Err(AppError::Validation(
+                    "Proposal file exceeds 10 MiB limit".into(),
+                ));
+            }
             let raw = fs::read_to_string(file_path)?;
             let clean_raw = raw.trim_start_matches('\u{feff}');
             let input: CreateProposalBatchInput = serde_json::from_str(clean_raw)

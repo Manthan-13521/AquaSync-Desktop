@@ -167,8 +167,9 @@ function LabourRow({
             return (
               <button
                 key={st}
+                disabled={attMut.isPending}
                 onClick={() => attMut.mutate(st)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium capitalize ${colors}`}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium capitalize disabled:opacity-50 ${colors}`}
               >
                 {st.replace("_", " ")}
               </button>
@@ -623,8 +624,9 @@ export function LabourPage() {
                   <div className="text-xs text-muted">{v.ownerName}</div>
                 </div>
                 <button
+                  disabled={delVehMut.isPending}
                   onClick={() => delVehMut.mutate(v.id)}
-                  className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg"
+                  className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg disabled:opacity-50"
                 >
                   <Trash2 className="w-4 h-4" />
                 </button>
@@ -651,8 +653,9 @@ export function LabourPage() {
           </div>
           {selectedIds.length > 0 && (
             <button
+              disabled={bulkPresentMut.isPending}
               onClick={() => bulkPresentMut.mutate()}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-medium disabled:opacity-50"
             >
               <CheckCircle2 className="w-3.5 h-3.5" /> Mark {selectedIds.length} Present
             </button>

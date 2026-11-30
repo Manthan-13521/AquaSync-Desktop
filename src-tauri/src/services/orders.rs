@@ -407,8 +407,13 @@ pub fn dispatch_order_in_tx(tx: &Connection, input: DispatchOrderInput) -> AppRe
     let (disp_date, disp_epoch_ms) = parse_tx_date(input.dispatch_date.as_deref())?;
     let now = Utc::now().to_rfc3339();
     let dispatch_id = Uuid::new_v4().to_string();
-    let freight = input.outward_freight_paise.unwrap_or(0).max(0);
-    let paid_now = input.paid_on_dispatch_paise.unwrap_or(0).max(0);
+    let freight = input.outward_freight_paise.unwrap_or(0);
+    let paid_now = input.paid_on_dispatch_paise.unwrap_or(0);
+    if freight < 0 || paid_now < 0 {
+        return Err(AppError::Validation(
+            "Outward freight and paid on dispatch amounts cannot be negative.".into(),
+        ));
+    }
 
     let mut sale_items: Vec<SaleItemV2Input> = Vec::with_capacity(input.items.len());
     let mut dispatch_lines: Vec<(String, Option<String>, i64)> = Vec::new();
@@ -679,11 +684,11 @@ pub fn cancel_order(conn: &mut Connection, input: CancelOrderInput) -> AppResult
     let Some((order_no, customer_id, status, odate, oepoch, advance_paid)) = ord else {
         return Err(AppError::NotFound("Order not found.".into()));
     };
-    if status == "CANCELLED" {
-        return Err(AppError::Conflict("Order is already cancelled.".into()));
-    }
-    if status == "DELIVERED" {
-        return Err(AppError::Conflict("Delivered orders cannot be cancelled.".into()));
+    if matches!(status.as_str(), "CANCELLED" | "DELIVERED" | "DISPATCHED") {
+        return Err(AppError::Conflict(format!(
+            "Orders in '{}' status cannot be cancelled.",
+            status
+        )));
     }
 
     let now = Utc::now().to_rfc3339();
@@ -730,12 +735,20 @@ pub fn cancel_order(conn: &mut Connection, input: CancelOrderInput) -> AppResult
     let unapplied_adv = (advance_paid - adv_applied).max(0);
     if unapplied_adv > 0 {
         if let Some(ref refund_method) = input.refund_advance_method {
-            let cash_acc = cash_or_bank_account(Some(refund_method));
+            let clean_method = refund_method.trim().to_lowercase();
+            if !matches!(clean_method.as_str(), "cash" | "upi" | "bank") {
+                return Err(AppError::Validation(format!(
+                    "Invalid refund method '{}'. Expected cash, upi, or bank.",
+                    refund_method
+                )));
+            }
+            let (cancel_date, cancel_epoch_ms) = parse_tx_date(None)?;
+            let cash_acc = cash_or_bank_account(Some(&clean_method));
             post_journal_entry_in_tx(
                 &tx,
                 PostJournalInput {
-                    entry_date: odate,
-                    entry_date_epoch_ms: oepoch,
+                    entry_date: cancel_date,
+                    entry_date_epoch_ms: cancel_epoch_ms,
                     source_type: "ORDER_ADVANCE_REFUND".to_string(),
                     source_id: Some(input.order_id.clone()),
                     narration: format!(
@@ -757,6 +770,7 @@ pub fn cancel_order(conn: &mut Connection, input: CancelOrderInput) -> AppResult
             )?;
         }
     }
+    let _ = (&odate, oepoch);
 
     tx.execute(
         "UPDATE orders

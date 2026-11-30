@@ -356,6 +356,27 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleV2Input) -> AppResult<Eng
                     total_cogs += res.cogs_paise;
                 }
                 touched_items.insert((iid.clone(), prior_max));
+            } else if input.sale_type == "received" {
+                let gross_line = calc_line_amount_paise(item.qty_milli, item.price_paise).unwrap_or(0);
+                let net_line_cost = (gross_line - item.discount_paise).max(0);
+                let denom = item.qty_milli.max(1) as i128;
+                let u_cost = ((net_line_cost as i128 * 1000 + (denom / 2)) / denom) as i64;
+                apply_stock_movement_in_tx(
+                    tx,
+                    StockMovementInput {
+                        item_id: iid.clone(),
+                        qty_milli_delta: item.qty_milli,
+                        unit_cost_paise: u_cost,
+                        exact_value_paise: Some(net_line_cost),
+                        linked_tx_id: Some(tx_id.clone()),
+                        reason: "PURCHASE".to_string(),
+                        movement_date: tx_date.clone(),
+                        movement_date_epoch_ms: tx_date_epoch_ms,
+                        notes: format!("Received sale-ledger purchase {}", tx_id),
+                    },
+                )?;
+                line_unit_cost = Some(u_cost);
+                touched_items.insert((iid.clone(), prior_max));
             }
         }
 
@@ -964,28 +985,30 @@ pub fn post_sales_return_in_tx(
             )));
         }
 
-        // Check returnable qty & original price ceiling against original transaction_items
-        let orig_item_row: Option<(i64, i64, i64, i64)> = if let Some(ref iid) = ret_item.item_id {
+        // Look up matched original line (including item_id when client omitted item_id)
+        let orig_item_row: Option<(i64, i64, i64, i64, i64, Option<String>)> = if let Some(ref iid) = ret_item.item_id {
             tx.query_row(
-                "SELECT qty_milli, returned_qty_milli, price_paise, discount_paise FROM transaction_items
-                 WHERE transaction_id = ?1 AND item_id = ?2 LIMIT 1",
+                "SELECT rowid, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id FROM transaction_items
+                 WHERE transaction_id = ?1 AND item_id = ?2 AND returned_qty_milli < qty_milli
+                 ORDER BY line_order ASC, rowid ASC LIMIT 1",
                 params![input.original_tx_id, iid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?
         } else {
             tx.query_row(
-                "SELECT qty_milli, returned_qty_milli, price_paise, discount_paise FROM transaction_items
-                 WHERE transaction_id = ?1 AND LOWER(name) = LOWER(?2) LIMIT 1",
+                "SELECT rowid, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id FROM transaction_items
+                 WHERE transaction_id = ?1 AND LOWER(name) = LOWER(?2) AND returned_qty_milli < qty_milli
+                 ORDER BY line_order ASC, rowid ASC LIMIT 1",
                 params![input.original_tx_id, ret_item.name.trim()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?
         };
 
-        let Some((orig_qty, already_returned, orig_price, orig_discount)) = orig_item_row else {
+        let Some((_orig_rowid, orig_qty, already_returned, orig_price, orig_discount, _orig_iid)) = orig_item_row else {
             return Err(AppError::Validation(format!(
-                "Item '{}' was not found on original sale {}",
+                "Item '{}' was not found or has no returnable quantity left on original sale {}",
                 ret_item.name, input.original_tx_id
             )));
         };
@@ -1059,16 +1082,31 @@ pub fn post_sales_return_in_tx(
         let mut item_cogs = 0i64;
         let mut orig_unit_cost = 0i64;
 
-        if let Some(ref iid) = item.item_id {
-            let (orig_cogs, orig_qty): (i64, i64) = tx
-                .query_row(
-                    "SELECT COALESCE(cogs_paise, 0), COALESCE(qty_milli, 1)
-                     FROM transaction_items WHERE transaction_id = ?1 AND item_id = ?2 LIMIT 1",
+        // Resolve original line even when item_id was omitted on return input
+        let (orig_rowid, resolved_iid, orig_cogs, orig_qty): (i64, Option<String>, i64, i64) =
+            if let Some(ref iid) = item.item_id {
+                tx.query_row(
+                    "SELECT rowid, item_id, COALESCE(cogs_paise, 0), COALESCE(qty_milli, 1)
+                     FROM transaction_items
+                     WHERE transaction_id = ?1 AND item_id = ?2 AND returned_qty_milli < qty_milli
+                     ORDER BY line_order ASC, rowid ASC LIMIT 1",
                     params![input.original_tx_id, iid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
-                .unwrap_or((0, 1));
+                .unwrap_or((0, Some(iid.clone()), 0, 1))
+            } else {
+                tx.query_row(
+                    "SELECT rowid, item_id, COALESCE(cogs_paise, 0), COALESCE(qty_milli, 1)
+                     FROM transaction_items
+                     WHERE transaction_id = ?1 AND LOWER(name) = LOWER(?2) AND returned_qty_milli < qty_milli
+                     ORDER BY line_order ASC, rowid ASC LIMIT 1",
+                    params![input.original_tx_id, item.name.trim()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap_or((0, None, 0, 1))
+            };
 
+        if let Some(ref iid) = resolved_iid {
             orig_unit_cost = if orig_qty > 0 {
                 ((orig_cogs as i128 * 1000 + (orig_qty as i128 / 2)) / orig_qty as i128) as i64
             } else {
@@ -1101,25 +1139,13 @@ pub fn post_sales_return_in_tx(
             } else {
                 total_damaged_cost += item_cogs;
             }
-
+        }
+        if orig_rowid > 0 {
             tx.execute(
                 "UPDATE transaction_items
                  SET returned_qty_milli = returned_qty_milli + ?1
-                 WHERE rowid = (
-                     SELECT rowid FROM transaction_items
-                     WHERE transaction_id = ?2 AND item_id = ?3 LIMIT 1
-                 )",
-                params![item.qty_milli, input.original_tx_id, iid],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE transaction_items
-                 SET returned_qty_milli = returned_qty_milli + ?1
-                 WHERE rowid = (
-                     SELECT rowid FROM transaction_items
-                     WHERE transaction_id = ?2 AND LOWER(name) = LOWER(?3) LIMIT 1
-                 )",
-                params![item.qty_milli, input.original_tx_id, item.name.trim()],
+                 WHERE rowid = ?2",
+                params![item.qty_milli, orig_rowid],
             )?;
         }
 
@@ -1134,7 +1160,7 @@ pub fn post_sales_return_in_tx(
                 item.name.trim(),
                 item.qty_milli,
                 item.price_paise,
-                item.item_id,
+                resolved_iid,
                 item.hsn_code.trim(),
                 item.discount_paise,
                 orig_unit_cost,
@@ -1170,19 +1196,20 @@ pub fn post_sales_return_in_tx(
         params![return_total, Utc::now().to_rfc3339(), orig_customer_id],
     )?;
 
-    // Post balanced Double-Entry GL journal entry
-    let mut gl_lines = vec![
-        crate::services::accounting::JournalLineInput::debit(
+    // Post balanced Double-Entry GL journal entry (even when return_total == 0 if inventory/damaged loss changed)
+    let mut gl_lines = Vec::new();
+    if return_total > 0 {
+        gl_lines.push(crate::services::accounting::JournalLineInput::debit(
             crate::services::accounting::ACC_SALES_RETURNS,
             None,
             return_total,
-        ),
-        crate::services::accounting::JournalLineInput::credit(
+        ));
+        gl_lines.push(crate::services::accounting::JournalLineInput::credit(
             crate::services::accounting::ACC_AR,
             Some(orig_customer_id),
             return_total,
-        ),
-    ];
+        ));
+    }
     if !input.is_damaged && total_cogs_restored > 0 {
         gl_lines.push(crate::services::accounting::JournalLineInput::debit(
             crate::services::accounting::ACC_INVENTORY,
@@ -1206,7 +1233,7 @@ pub fn post_sales_return_in_tx(
             total_damaged_cost,
         ));
     }
-    if return_total > 0 {
+    if !gl_lines.is_empty() {
         crate::services::accounting::post_journal_entry_in_tx(
             tx,
             crate::services::accounting::PostJournalInput {
@@ -1375,19 +1402,22 @@ pub fn post_purchase_return_in_tx(
 
     // Post balanced Double-Entry GL journal entry with any MWA/return variance booked to INV_ADJ
     if return_total > 0 || final_inv_val > 0 {
-        let inv_credit = if final_inv_val > 0 { final_inv_val } else { return_total };
-        let mut gl_lines = vec![
-            crate::services::accounting::JournalLineInput::debit(
+        let inv_credit = final_inv_val.max(0);
+        let mut gl_lines = Vec::new();
+        if return_total > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::debit(
                 crate::services::accounting::ACC_AP,
                 Some(input.supplier_id.clone()),
                 return_total,
-            ),
-            crate::services::accounting::JournalLineInput::credit(
+            ));
+        }
+        if inv_credit > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
                 crate::services::accounting::ACC_INVENTORY,
                 None,
                 inv_credit,
-            ),
-        ];
+            ));
+        }
         if return_total > inv_credit {
             gl_lines.push(crate::services::accounting::JournalLineInput::credit(
                 crate::services::accounting::ACC_INV_ADJ,
@@ -1441,11 +1471,11 @@ pub fn reverse_transaction_in_tx(
         return Ok(existing);
     }
 
-    let row: Option<(String, String, String, i64, i64, i64, i64, String, String, Option<String>, Option<String>)> = tx
+    let row: Option<(String, String, String, i64, i64, i64, i64, String, String, Option<String>, Option<String>, Option<String>)> = tx
         .query_row(
             "SELECT customer_id, category, transaction_type, amount_paise,
                     paid_amount_paise, transportation_cost_paise, is_reversed, tx_date, doc_kind,
-                    payment_method, linked_sale_tx_id
+                    payment_method, linked_sale_tx_id, source_order_id
              FROM transactions WHERE id = ?1",
             params![original_tx_id],
             |r| {
@@ -1461,6 +1491,7 @@ pub fn reverse_transaction_in_tx(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
                 ))
             },
         )
@@ -1478,10 +1509,17 @@ pub fn reverse_transaction_in_tx(
         orig_doc_kind,
         orig_payment_method,
         orig_linked_sale_tx_id,
+        orig_source_order_id,
     )) = row
     else {
         return Err(AppError::NotFound("Original transaction not found".into()));
     };
+
+    if category == "SALE" && orig_source_order_id.is_some() {
+        return Err(AppError::Conflict(
+            "Sales created by an Order dispatch cannot be reversed directly to prevent order state corruption; cancel or settle the Order instead.".into(),
+        ));
+    }
 
     if is_reversed == 1 || orig_doc_kind == "REVERSAL" {
         return Err(AppError::Conflict(
@@ -1627,14 +1665,28 @@ pub fn reverse_transaction_in_tx(
                     },
                 )?;
                 touched_items.insert((iid.clone(), prior_max));
-            } else if category == "PURCHASE" && tx_type == "purchase_in" {
+            } else if (category == "PURCHASE" && tx_type == "purchase_in") || (category == "SALE" && tx_type == "received") {
+                let exact_orig_val: i64 = tx
+                    .query_row(
+                        "SELECT COALESCE(ABS(SUM(value_delta_paise)), 0)
+                         FROM inventory_transactions
+                         WHERE linked_transaction_id = ?1 AND item_id = ?2 AND action = 'STOCK_IN'",
+                        params![original_tx_id, iid],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let orig_uc = if qty > 0 && exact_orig_val > 0 {
+                    ((exact_orig_val as i128 * 1000 + (qty as i128 / 2)) / qty as i128) as i64
+                } else {
+                    opt_ucost.unwrap_or(0)
+                };
                 apply_stock_movement_in_tx(
                     tx,
                     StockMovementInput {
                         item_id: iid.clone(),
                         qty_milli_delta: -qty,
-                        unit_cost_paise: 0,
-                        exact_value_paise: None,
+                        unit_cost_paise: orig_uc,
+                        exact_value_paise: if exact_orig_val > 0 { Some(exact_orig_val) } else { None },
                         linked_tx_id: Some(rev_id.clone()),
                         reason: "REVERSAL".to_string(),
                         movement_date: tx_date.clone(),
@@ -1645,13 +1697,27 @@ pub fn reverse_transaction_in_tx(
                 touched_items.insert((iid.clone(), prior_max));
             } else if category == "SALES_RETURN" && tx_type == "return_in" {
                 if orig_doc_kind != "SALES_RETURN_DAMAGED" {
+                    let exact_orig_val: i64 = tx
+                        .query_row(
+                            "SELECT COALESCE(ABS(SUM(value_delta_paise)), 0)
+                             FROM inventory_transactions
+                             WHERE linked_transaction_id = ?1 AND item_id = ?2 AND action = 'STOCK_IN'",
+                            params![original_tx_id, iid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let ret_uc = if qty > 0 && exact_orig_val > 0 {
+                        ((exact_orig_val as i128 * 1000 + (qty as i128 / 2)) / qty as i128) as i64
+                    } else {
+                        opt_ucost.unwrap_or(0)
+                    };
                     apply_stock_movement_in_tx(
                         tx,
                         StockMovementInput {
                             item_id: iid.clone(),
                             qty_milli_delta: -qty,
-                            unit_cost_paise: 0,
-                            exact_value_paise: None,
+                            unit_cost_paise: ret_uc,
+                            exact_value_paise: if exact_orig_val > 0 { Some(exact_orig_val) } else { None },
                             linked_tx_id: Some(rev_id.clone()),
                             reason: "REVERSAL".to_string(),
                             movement_date: tx_date.clone(),
@@ -1812,6 +1878,7 @@ pub fn reverse_transaction_in_tx(
         ("SALE", "sent", dk @ ("FREE_SAMPLE" | "REPAIR_OUT" | "WARRANTY_SWAP")) => dk,
         ("SALE", "sent", _) => "SALE",
         ("SALE", "received", _) => "PURCHASE",
+        ("PAYMENT", _, "CLEARING_SETTLEMENT") => "ORDER_ADVANCE_APPLY",
         ("PAYMENT", _, _) => "PAYMENT",
         ("PURCHASE", _, _) => "PURCHASE",
         ("SALES_RETURN", _, _) => "SALES_RETURN",

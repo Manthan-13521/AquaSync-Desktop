@@ -469,9 +469,9 @@ pub fn generate_linked_invoice_pdf(
         .item_links
         .iter()
         .map(|it| {
+            let gross = calc_line_amount_paise(it.qty_milli, it.price_paise).unwrap_or(0);
+            let net_line = (gross - it.discount_paise).max(0);
             let eff_rate = if it.qty_milli > 0 && it.discount_paise > 0 {
-                let gross = calc_line_amount_paise(it.qty_milli, it.price_paise).unwrap_or(0);
-                let net_line = (gross - it.discount_paise).max(0);
                 let denom = it.qty_milli as i128;
                 (((net_line as i128 * 1000) + (denom / 2)) / denom).max(0) as i64
             } else {
@@ -482,6 +482,7 @@ pub fn generate_linked_invoice_pdf(
                 hsn: it.hsn_code.clone(),
                 qty_milli: it.qty_milli,
                 rate_paise: eff_rate,
+                line_net_paise: if it.discount_paise > 0 { Some(net_line) } else { None },
             }
         })
         .collect();
@@ -492,6 +493,7 @@ pub fn generate_linked_invoice_pdf(
             hsn: "9965".to_string(),
             qty_milli: 1000,
             rate_paise: sale.outward_freight_paise,
+            line_net_paise: None,
         });
     }
 
@@ -559,7 +561,11 @@ fn generate_invoice_pdf_internal(
     let mut subtotal_paise = 0i64;
     let mut line_subtotals = Vec::with_capacity(input.products.len());
     for line in &input.products {
-        let amt = calc_line_amount_paise(line.qty_milli, line.rate_paise)?;
+        let amt = match line.line_net_paise {
+            Some(net) if net >= 0 => net,
+            Some(_) => return Err(AppError::Validation("Line net amount cannot be negative".into())),
+            None => calc_line_amount_paise(line.qty_milli, line.rate_paise)?,
+        };
         subtotal_paise = subtotal_paise
             .checked_add(amt)
             .ok_or_else(|| AppError::Validation("Invoice subtotal overflow".into()))?;

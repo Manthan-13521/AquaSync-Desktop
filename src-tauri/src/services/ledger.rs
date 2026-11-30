@@ -317,11 +317,20 @@ pub fn create_sale_in_tx(
                 ar_delta,
             ));
         }
-        gl_lines.push(crate::services::accounting::JournalLineInput::credit(
-            crate::services::accounting::ACC_SALES,
-            None,
-            total_paise,
-        ));
+        if subtotal_paise > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
+                crate::services::accounting::ACC_SALES,
+                None,
+                subtotal_paise,
+            ));
+        }
+        if input.transportation_cost_paise > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
+                crate::services::accounting::ACC_FREIGHT_RECOVERED,
+                None,
+                input.transportation_cost_paise,
+            ));
+        }
     } else {
         let ar_delta = (total_paise - input.paid_amount_paise).max(0);
         gl_lines.push(crate::services::accounting::JournalLineInput::debit(
@@ -765,7 +774,7 @@ pub fn list_payments_with_summary(
                                       WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
                                       WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
                                       WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
-                 FROM transactions WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind != 'REVERSAL'",
+                 FROM transactions WHERE customer_id = ?1 AND is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')",
                 [cid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?,
@@ -777,7 +786,7 @@ pub fn list_payments_with_summary(
                                       WHEN category='SALE' AND transaction_type='received' THEN paid_amount_paise
                                       WHEN category='PURCHASE' AND transaction_type='purchase_in' THEN paid_amount_paise
                                       WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
-                 FROM transactions WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'",
+                 FROM transactions WHERE is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?,

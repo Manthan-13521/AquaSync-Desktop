@@ -110,8 +110,10 @@ beforeEach(() => {
 describe("Financial & Indian Locale Precision Helpers", () => {
   it("converts paise, milli-units, and calculates line totals cleanly", () => {
     expect(rupeesToPaise("123.45")).toBe(12345);
+    expect(rupeesToPaise("1.005")).toBe(101);
     expect(rupeesToPaise("0.1")).toBe(10);
     expect(rupeesToPaise("-5")).toBe(0);
+    expect(parseQtyMilli("1.2345")).toBe(1235);
     expect(parseQtyMilli("1.25")).toBe(1250);
     expect(formatMilli(1250)).toBe("1.25");
     expect(formatMilli(2000)).toBe("2");
@@ -1326,7 +1328,7 @@ describe("V1.3 Complete ERP Modules & UX", () => {
       if (cmd === "cmd_get_diagnostics") {
         return Promise.resolve({
           sqliteVersion: "3.46.0",
-          schemaVersion: 6,
+          schemaVersion: 7,
           journalMode: "wal",
           quickCheckOk: true,
           dbSizeBytes: 1024,
@@ -1387,5 +1389,84 @@ describe("V1.3 Complete ERP Modules & UX", () => {
         expect.objectContaining({ input: expect.objectContaining({ allowNegativeStock: true }) }),
       );
     });
+  });
+
+  it("renders camelCase Expenses records and disables Acknowledge while pending", async () => {
+    const ackHolder: { resolve?: (v: unknown) => void } = {};
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_expenses") {
+        return Promise.resolve({
+          expenses: [
+            {
+              id: "exp-1",
+              expenseDate: "2026-11-30",
+              category: "RENT",
+              description: "Godown rent",
+              amountPaise: 500000,
+              paymentMethod: "bank",
+              vendorName: "Sharma Estate",
+              notes: "",
+              createdAt: "2026-11-30T10:00:00Z",
+            },
+          ],
+          totalCount: 1,
+          totalAmountPaise: 500000,
+        });
+      }
+      if (cmd === "cmd_run_business_health_scan") {
+        return Promise.resolve({
+          healthScore: 85,
+          criticalCount: 0,
+          warningCount: 1,
+          infoCount: 0,
+          issues: [
+            {
+              id: "iss-1",
+              ruleCode: "LOW_STOCK",
+              severity: "WARNING",
+              status: "OPEN",
+              title: "Low stock alert",
+              whatHappened: "Only 1 unit left",
+              whyItMatters: "May run out",
+              howToResolve: "Restock soon",
+              entityType: "inventory",
+              entityId: "i1",
+              navRoute: "/stock",
+              createdAt: "2026-11-30T10:00:00Z",
+            },
+          ],
+        });
+      }
+      if (cmd === "cmd_get_health_rules") {
+        return Promise.resolve({
+          lowBalanceWarningPaise: 1000000,
+          unusualExpenseMultiplierPct: 300,
+          unusualExpenseAbsPaise: 2500000,
+          duplicateWindowDays: 3,
+          staleReceivableDays: 30,
+          stalePayableDays: 30,
+        });
+      }
+      if (cmd === "cmd_update_health_issue_status") {
+        return new Promise((res) => {
+          ackHolder.resolve = res;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<ExpensesPage />);
+    expect(await screen.findByText("Godown rent")).toBeInTheDocument();
+    expect(screen.getAllByText(/₹5,000/).length).toBeGreaterThanOrEqual(2);
+
+    cleanup();
+    wrap(<BusinessHealthPage />);
+    const ackBtn = await screen.findByText("Acknowledge");
+    expect(ackBtn).not.toBeDisabled();
+    fireEvent.click(ackBtn);
+    await waitFor(() => {
+      expect(ackBtn).toBeDisabled();
+    });
+    ackHolder.resolve?.({});
   });
 });

@@ -519,17 +519,40 @@ pub fn get_advanced_analytics(
                               WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0)
          FROM transactions
          WHERE category IN ('PAYMENT','PURCHASE')
-           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
+           AND is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')
            AND tx_date_epoch_ms BETWEEN ?1 AND ?2",
         params![range_start_ms, now_end_ms],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    let ord_adv_in: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(advance_paid_paise), 0)
+             FROM orders
+             WHERE advance_paid_paise > 0
+               AND order_date_epoch_ms BETWEEN ?1 AND ?2",
+            params![range_start_ms, now_end_ms],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let ord_adv_refund_out: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(jl.credit_paise), 0)
+             FROM journal_lines jl
+             JOIN journal_entries je ON je.id = jl.entry_id
+             WHERE je.source_type = 'ORDER_ADVANCE_REFUND'
+               AND je.is_reversed = 0
+               AND jl.account_id IN ('acc_cash', 'acc_bank')
+               AND je.entry_date_epoch_ms BETWEEN ?1 AND ?2",
+            params![range_start_ms, now_end_ms],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
 
     let total_expenses_paise = purchase_in + labour_paid + operating_expenses_paise + total_cogs_paise;
     let net_profit_paise = gross_profit_paise - labour_paid - operating_expenses_paise;
-    let cash_in_paise = pay_in + sale_paid_in;
+    let cash_in_paise = pay_in + sale_paid_in + ord_adv_in;
     let cash_out_paise =
-        pay_out + sale_paid_out + pur_paid_in_cash + labour_paid + labour_advances_paise + operating_expenses_paise;
+        pay_out + sale_paid_out + pur_paid_in_cash + labour_paid + labour_advances_paise + operating_expenses_paise + ord_adv_refund_out;
     let current_cash_flow_paise = cash_in_paise - cash_out_paise;
 
     let (total_receivables_paise, legacy_cust_payables_paise, supplier_payables_paise): (i64, i64, i64) = conn.query_row(
@@ -664,17 +687,26 @@ pub fn get_advanced_analytics(
     };
 
     let total_payments_received_paise = cash_in_paise;
-    let total_payments_given_paise = pay_out + sale_paid_out + pur_paid_in_cash;
+    let total_payments_given_paise = pay_out + sale_paid_out + pur_paid_in_cash + ord_adv_refund_out;
 
     let mut stmt_methods = conn.prepare(
-        "SELECT COALESCE(payment_method, 'cash') AS method,
-                COALESCE(SUM(CASE WHEN category='PAYMENT' THEN amount_paise ELSE paid_amount_paise END), 0) AS total
-         FROM transactions
-         WHERE ((category = 'PAYMENT' AND transaction_type = 'received')
-             OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))
-           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
-           AND tx_date_epoch_ms BETWEEN ?1 AND ?2
-         GROUP BY COALESCE(payment_method, 'cash')
+        "SELECT method, COALESCE(SUM(amt), 0) AS total
+         FROM (
+             SELECT COALESCE(payment_method, 'cash') AS method,
+                    CASE WHEN category='PAYMENT' THEN amount_paise ELSE paid_amount_paise END AS amt
+             FROM transactions
+             WHERE ((category = 'PAYMENT' AND transaction_type = 'received')
+                 OR (category = 'SALE' AND transaction_type = 'sent' AND paid_amount_paise > 0))
+               AND is_reversed = 0 AND doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')
+               AND tx_date_epoch_ms BETWEEN ?1 AND ?2
+             UNION ALL
+             SELECT COALESCE(advance_payment_method, 'cash') AS method,
+                    advance_paid_paise AS amt
+             FROM orders
+             WHERE advance_paid_paise > 0
+               AND order_date_epoch_ms BETWEEN ?1 AND ?2
+         )
+         GROUP BY method
          ORDER BY total DESC",
     )?;
     let methods_breakdown = stmt_methods

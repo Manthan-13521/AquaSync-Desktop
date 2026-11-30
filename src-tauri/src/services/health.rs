@@ -159,7 +159,7 @@ pub fn run_quick_post_write_checks(conn: &Connection) -> AppResult<QuickHealthPu
     let (crit, warn, info): (i64, i64, i64) = conn
         .query_row(
             "SELECT
-                COALESCE(SUM(CASE WHEN status = 'OPEN' AND severity = 'CRITICAL' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'OPEN' AND severity = 'CRITICAL' AND rule_code NOT IN ('BALANCE_MISMATCH', 'UNBALANCED_GL') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'OPEN' AND severity = 'WARNING' THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN status = 'OPEN' AND severity = 'INFO' THEN 1 ELSE 0 END), 0)
              FROM business_health_issues",
@@ -168,7 +168,7 @@ pub fn run_quick_post_write_checks(conn: &Connection) -> AppResult<QuickHealthPu
         )
         .unwrap_or((0, 0, 0));
     Ok(QuickHealthPulse {
-        critical_count: crit + i64::from(bal_mm > 0 || unbal_gl > 0),
+        critical_count: crit + bal_mm + i64::from(unbal_gl > 0),
         warning_count: warn,
         info_count: info,
         balance_mismatches: bal_mm,
@@ -422,17 +422,21 @@ fn collect_health_findings(
     let mut dup_stmt = conn.prepare(
         "SELECT a.id, c.name, a.category, a.amount_paise, a.tx_date
          FROM transactions a
-         JOIN transactions b
-           ON a.customer_id = b.customer_id
-          AND a.category = b.category
-          AND a.transaction_type = b.transaction_type
-          AND a.amount_paise = b.amount_paise
-          AND a.id < b.id
-          AND ABS(a.tx_date_epoch_ms - b.tx_date_epoch_ms) <= ?1
          JOIN customers c ON c.id = a.customer_id
-         WHERE a.is_reversed = 0 AND b.is_reversed = 0
-           AND a.doc_kind != 'REVERSAL' AND b.doc_kind != 'REVERSAL'
+         WHERE a.is_reversed = 0
+           AND a.doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')
            AND a.amount_paise > 0
+           AND EXISTS (
+               SELECT 1 FROM transactions b
+               WHERE b.customer_id = a.customer_id
+                 AND b.category = a.category
+                 AND b.transaction_type = a.transaction_type
+                 AND b.amount_paise = a.amount_paise
+                 AND b.id > a.id
+                 AND b.is_reversed = 0
+                 AND b.doc_kind NOT IN ('REVERSAL', 'CLEARING_SETTLEMENT')
+                 AND ABS(a.tx_date_epoch_ms - b.tx_date_epoch_ms) <= ?1
+           )
          LIMIT 15",
     )?;
     for r in dup_stmt.query_map(params![win_ms], |r| {
@@ -606,7 +610,11 @@ fn collect_health_findings(
             .flatten()
             .flatten()
             .any(|ent| {
-                ent.file_name().to_string_lossy().ends_with(".zip")
+                let p = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                let is_backup_artifact = name.ends_with(".zip")
+                    || (name.starts_with("backup_") && p.is_dir() && p.join("manifest.json").exists());
+                is_backup_artifact
                     && ent
                         .metadata()
                         .and_then(|m| m.modified())

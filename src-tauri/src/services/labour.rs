@@ -26,7 +26,7 @@ fn ist_today_str() -> String {
 
 fn validate_month_key(month: &str) -> AppResult<(i32, u32, String)> {
     let trimmed = month.trim();
-    if trimmed.len() != 7 || &trimmed[4..5] != "-" {
+    if !trimmed.is_ascii() || trimmed.len() != 7 || &trimmed[4..5] != "-" {
         return Err(AppError::Validation(
             "Month must be formatted as YYYY-MM".into(),
         ));
@@ -633,16 +633,6 @@ pub fn add_labour_advance_entry(
             "Advance amount must be positive".into(),
         ));
     }
-    let staff_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM labour_staff WHERE id = ?1 AND is_active = 1",
-            [&input.labour_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(staff_name) = staff_name else {
-        return Err(AppError::NotFound("Active labour staff not found".into()));
-    };
 
     let (entry_date, entry_epoch_ms) = parse_tx_date(input.entry_date.as_deref())?;
     let year_month = entry_date[..7].to_string();
@@ -652,11 +642,26 @@ pub fn add_labour_advance_entry(
         .unwrap_or("cash")
         .trim()
         .to_lowercase();
+    if !matches!(method.as_str(), "cash" | "upi" | "bank") {
+        return Err(AppError::Validation(
+            "Payment method must be cash, upi, or bank".into(),
+        ));
+    }
     let notes = input.notes.unwrap_or_default().trim().to_string();
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let staff_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM labour_staff WHERE id = ?1 AND is_active = 1",
+            [&input.labour_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(staff_name) = staff_name else {
+        return Err(AppError::NotFound("Active labour staff not found".into()));
+    };
     tx.execute(
         "INSERT INTO labour_advance_entries (
             id, staff_id, entry_date, entry_date_epoch_ms, year_month,
@@ -813,14 +818,20 @@ pub fn update_advance_in_tx(tx: &Connection, input: UpdateAdvanceInput) -> AppRe
         params![id, input.labour_id, month_key, input.amount_paise, now_str],
     )?;
 
-    // Reverse any prior monthly adjustment journal and synchronize cleanly inside TX
-    let prev_month_sum: i64 = tx
-        .query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
-            params![input.labour_id, month_key],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    // Reverse any prior monthly adjustment journal per payment method and synchronize cleanly inside TX
+    let prev_by_method: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT COALESCE(payment_method, 'cash'), COALESCE(SUM(amount_paise), 0)
+             FROM labour_advance_entries
+             WHERE staff_id = ?1 AND year_month = ?2
+             GROUP BY COALESCE(payment_method, 'cash')",
+        )?;
+        let rows = stmt.query_map(params![input.labour_id, month_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let mut prev_by_method = prev_by_method;
+    let prev_month_sum: i64 = prev_by_method.iter().map(|(_, amt)| *amt).sum();
     tx.execute(
         "DELETE FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
         params![input.labour_id, month_key],
@@ -845,31 +856,88 @@ pub fn update_advance_in_tx(tx: &Connection, input: UpdateAdvanceInput) -> AppRe
             ],
         )?;
     }
-    let adv_delta = input.amount_paise - prev_month_sum;
-    if adv_delta != 0 {
-        let abs_delta = adv_delta.abs();
-        let uid = uuid::Uuid::new_v4().to_string();
-        let (dr, cr) = if adv_delta > 0 {
-            (crate::services::accounting::ACC_STAFF_ADVANCE, crate::services::accounting::ACC_CASH)
-        } else {
-            (crate::services::accounting::ACC_CASH, crate::services::accounting::ACC_STAFF_ADVANCE)
-        };
-        crate::services::accounting::post_journal_entry_in_tx(
-            tx,
-            crate::services::accounting::PostJournalInput {
-                entry_date,
-                entry_date_epoch_ms: entry_epoch,
-                source_type: "LABOUR_ADVANCE".into(),
-                source_id: Some(format!("{}_{}", input.labour_id, month_key)),
-                narration: format!("Worker advance adjustment ({})", month_key),
-                is_complete_cost: true,
-                idempotency_key: Some(format!("gl_adv_upd_{}", uid)),
-                lines: vec![
-                    crate::services::accounting::JournalLineInput::debit(dr, None, abs_delta),
-                    crate::services::accounting::JournalLineInput::credit(cr, None, abs_delta),
-                ],
-            },
-        )?;
+    let has_non_cash = prev_by_method.iter().any(|(m, amt)| m != "cash" && *amt > 0);
+    if has_non_cash {
+        for (m, amt) in prev_by_method.drain(..) {
+            if amt > 0 {
+                let uid = uuid::Uuid::new_v4().to_string();
+                let cash_acc = crate::services::accounting::cash_or_bank_account(Some(&m));
+                crate::services::accounting::post_journal_entry_in_tx(
+                    tx,
+                    crate::services::accounting::PostJournalInput {
+                        entry_date: entry_date.clone(),
+                        entry_date_epoch_ms: entry_epoch,
+                        source_type: "LABOUR_ADVANCE".into(),
+                        source_id: Some(format!("{}_{}", input.labour_id, month_key)),
+                        narration: format!("Worker advance reset ({})", month_key),
+                        is_complete_cost: true,
+                        idempotency_key: Some(format!("gl_adv_rst_{}", uid)),
+                        lines: vec![
+                            crate::services::accounting::JournalLineInput::debit(cash_acc, None, amt),
+                            crate::services::accounting::JournalLineInput::credit(
+                                crate::services::accounting::ACC_STAFF_ADVANCE,
+                                None,
+                                amt,
+                            ),
+                        ],
+                    },
+                )?;
+            }
+        }
+        if input.amount_paise > 0 {
+            let uid = uuid::Uuid::new_v4().to_string();
+            crate::services::accounting::post_journal_entry_in_tx(
+                tx,
+                crate::services::accounting::PostJournalInput {
+                    entry_date,
+                    entry_date_epoch_ms: entry_epoch,
+                    source_type: "LABOUR_ADVANCE".into(),
+                    source_id: Some(format!("{}_{}", input.labour_id, month_key)),
+                    narration: format!("Worker advance adjustment ({})", month_key),
+                    is_complete_cost: true,
+                    idempotency_key: Some(format!("gl_adv_upd_{}", uid)),
+                    lines: vec![
+                        crate::services::accounting::JournalLineInput::debit(
+                            crate::services::accounting::ACC_STAFF_ADVANCE,
+                            None,
+                            input.amount_paise,
+                        ),
+                        crate::services::accounting::JournalLineInput::credit(
+                            crate::services::accounting::ACC_CASH,
+                            None,
+                            input.amount_paise,
+                        ),
+                    ],
+                },
+            )?;
+        }
+    } else {
+        let adv_delta = input.amount_paise - prev_month_sum;
+        if adv_delta != 0 {
+            let abs_delta = adv_delta.abs();
+            let uid = uuid::Uuid::new_v4().to_string();
+            let (dr, cr) = if adv_delta > 0 {
+                (crate::services::accounting::ACC_STAFF_ADVANCE, crate::services::accounting::ACC_CASH)
+            } else {
+                (crate::services::accounting::ACC_CASH, crate::services::accounting::ACC_STAFF_ADVANCE)
+            };
+            crate::services::accounting::post_journal_entry_in_tx(
+                tx,
+                crate::services::accounting::PostJournalInput {
+                    entry_date,
+                    entry_date_epoch_ms: entry_epoch,
+                    source_type: "LABOUR_ADVANCE".into(),
+                    source_id: Some(format!("{}_{}", input.labour_id, month_key)),
+                    narration: format!("Worker advance adjustment ({})", month_key),
+                    is_complete_cost: true,
+                    idempotency_key: Some(format!("gl_adv_upd_{}", uid)),
+                    lines: vec![
+                        crate::services::accounting::JournalLineInput::debit(dr, None, abs_delta),
+                        crate::services::accounting::JournalLineInput::credit(cr, None, abs_delta),
+                    ],
+                },
+            )?;
+        }
     }
 
     Ok(())

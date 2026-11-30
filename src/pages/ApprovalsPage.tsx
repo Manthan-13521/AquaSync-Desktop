@@ -92,9 +92,25 @@ export function ApprovalsPage() {
     void qc.invalidateQueries({ queryKey: ["ai-audit-events"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["customers"] });
-    void qc.invalidateQueries({ queryKey: ["transactions"] });
+    void qc.invalidateQueries({ queryKey: ["customer-detail"] });
+    void qc.invalidateQueries({ queryKey: ["customer-transactions"] });
+    void qc.invalidateQueries({ queryKey: ["sales-list"] });
+    void qc.invalidateQueries({ queryKey: ["purchases-list"] });
+    void qc.invalidateQueries({ queryKey: ["payments-list"] });
+    void qc.invalidateQueries({ queryKey: ["returns-list"] });
+    void qc.invalidateQueries({ queryKey: ["expenses-list"] });
+    void qc.invalidateQueries({ queryKey: ["orders-list"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
-    void qc.invalidateQueries({ queryKey: ["labour"] });
+    void qc.invalidateQueries({ queryKey: ["labour-list"] });
+    void qc.invalidateQueries({ queryKey: ["labour-summary"] });
+    void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-coa"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-pnl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-bs"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-tb"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-daybook"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-gl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-cf"] });
   };
 
   const verifyMut = useMutation({
@@ -568,8 +584,9 @@ export function ApprovalsPage() {
                               </button>
                               <button
                                 type="button"
+                                disabled={rejectMut.isPending}
                                 onClick={() => rejectMut.mutate({ batchId: detail.id, itemId: it.id, reason: "Row rejected by owner" })}
-                                className="px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 text-xs hover:bg-rose-500/20 flex items-center gap-1"
+                                className="px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-400 text-xs hover:bg-rose-500/20 flex items-center gap-1 disabled:opacity-50"
                               >
                                 <XCircle className="w-3 h-3" /> Reject
                               </button>
@@ -779,6 +796,12 @@ export function ApprovalsPage() {
               </button>
               <button
                 type="button"
+                disabled={
+                  approveAndApplyMut.isPending ||
+                  approveOnlyMut.isPending ||
+                  applyMut.isPending ||
+                  rejectMut.isPending
+                }
                 onClick={() => {
                   const act = confirmAction;
                   setConfirmAction(null);

@@ -77,6 +77,7 @@ export function PaymentsPage() {
     enabled: hasDateFilter,
   });
 
+  const [payIdemKey, setPayIdemKey] = useState(() => generateIdempotencyKey());
   const createMut = useMutation({
     mutationFn: () =>
       ipc.createPayment({
@@ -87,7 +88,7 @@ export function PaymentsPage() {
         date,
         notes,
         receiptAttachmentId: attId,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: payIdemKey,
       }),
     onSuccess: () => {
       toast.success("Payment recorded");
@@ -96,9 +97,11 @@ export function PaymentsPage() {
       setAmount("");
       setNotes("");
       setAttId(undefined);
+      setPayIdemKey(generateIdempotencyKey());
       void qc.invalidateQueries({ queryKey: ["payments-list"] });
       void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
       void qc.invalidateQueries({ queryKey: ["customers"] });
+      void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });

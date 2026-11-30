@@ -416,8 +416,9 @@ export function OrdersPage() {
                       {ord.status === "DISPATCHED" && (
                         <button
                           type="button"
+                          disabled={deliverMut.isPending}
                           onClick={() => deliverMut.mutate(ord.id)}
-                          className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 font-semibold"
+                          className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 font-semibold disabled:opacity-50"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
                           Mark Delivered
@@ -696,6 +697,20 @@ export function OrdersPage() {
               />
             </div>
           </div>
+          {rupeesToPaise(dispPaid) > 0 && (
+            <div>
+              <label className="text-xs text-muted block mb-1">Payment Method</label>
+              <select
+                value={dispMethod}
+                onChange={(e) => setDispMethod(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              >
+                <option value="cash">Cash</option>
+                <option value="upi">UPI</option>
+                <option value="bank">Bank Transfer</option>
+              </select>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setDispatchTarget(null)} className="px-4 py-2 rounded-xl border border-border text-sm">
               Close

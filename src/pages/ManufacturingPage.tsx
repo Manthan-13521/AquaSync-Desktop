@@ -108,7 +108,15 @@ export function ManufacturingPage() {
     void qc.invalidateQueries({ queryKey: ["bom-availability"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
     void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
-    void qc.invalidateQueries({ queryKey: ["accounts"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-coa"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-pnl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-bs"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-tb"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-daybook"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-gl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-cf"] });
+    void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
   };
 
   const selectBomForProduction = (bom: BomRecord | null) => {
@@ -548,7 +556,10 @@ export function ManufacturingPage() {
                 {(() => {
                   const matTotal = availQuery.data.estimatedMaterialCostPaise;
                   const totalEst = matTotal + rupeesToPaise(labourRupees) + rupeesToPaise(overheadRupees);
-                  const unitEst = plannedMilli > 0 ? Math.round((totalEst * 1000) / plannedMilli) : 0;
+                  const unitEst =
+                    plannedMilli > 0
+                      ? Math.floor((totalEst * 1000 + Math.floor(plannedMilli / 2)) / plannedMilli)
+                      : 0;
                   return (
                     <div className="p-4 rounded-xl bg-background border border-border flex flex-wrap items-center justify-between gap-4">
                       <div className="space-y-1 text-xs">
@@ -824,7 +835,7 @@ export function ManufacturingPage() {
             </div>
             {bomLines.map((line, idx) => (
               <div key={line.key} className="grid grid-cols-12 gap-2 items-center">
-                <div className="col-span-7">
+                <div className="col-span-6">
                   <InventorySearchSelect
                     value={line.materialItemId}
                     excludeItemId={bomFinishedId || undefined}
@@ -853,7 +864,26 @@ export function ManufacturingPage() {
                     className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
                   />
                 </div>
-                <div className="col-span-2 text-right">
+                <div className="col-span-2">
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    max="99"
+                    value={line.scrapPctStr}
+                    onChange={(e) =>
+                      setBomLines((prev) =>
+                        prev.map((row, rIdx) =>
+                          rIdx === idx ? { ...row, scrapPctStr: e.target.value } : row,
+                        ),
+                      )
+                    }
+                    placeholder="Scrap %"
+                    title="Expected Scrap %"
+                    className="w-full px-2 py-2 rounded-xl bg-input border border-input-border text-sm"
+                  />
+                </div>
+                <div className="col-span-1 text-right">
                   {bomLines.length > 1 && (
                     <button
                       type="button"
@@ -971,6 +1001,16 @@ export function ManufacturingPage() {
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>
+          </div>
+          <div>
+            <label className="text-xs text-muted block mb-1">Completion Notes (optional)</label>
+            <input
+              type="text"
+              value={compNotes}
+              onChange={(e) => setCompNotes(e.target.value)}
+              placeholder="Shift, quality check, or batch remarks..."
+              className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+            />
           </div>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={() => setCompleteTarget(null)} className="px-4 py-2 rounded-xl border border-border text-sm">

@@ -1279,6 +1279,8 @@ export interface GeneralLedgerLine {
   entryNo: number;
   entryDate: string;
   sourceType: string;
+  sourceId?: string | null;
+  partyName?: string | null;
   narration: string;
   debitPaise: number;
   creditPaise: number;
@@ -1307,6 +1309,7 @@ export interface TrialBalanceResponse {
   totalDebitsPaise: number;
   totalCreditsPaise: number;
   isBalanced: boolean;
+  differencePaise: number;
 }
 
 export interface ProfitAndLossLine {
@@ -1334,7 +1337,6 @@ export interface ProfitAndLossStatement {
 
 export interface BalanceSheetSectionRow {
   accountId: string;
-  code: string;
   name: string;
   amountPaise: number;
 }
@@ -1757,22 +1759,39 @@ export function formatRupees(paise: number, showZeroDecimals = true): string {
   return `${sign}₹${rupeesStr}.${String(p).padStart(2, "0")}`;
 }
 
-/** Parse rupee string or number into integer paise (rounds half-up at 2 decimals) */
+function parseScaledDecimal(val: string | number, decimals: number): number {
+  const raw =
+    typeof val === "number"
+      ? Number.isFinite(val)
+        ? val.toFixed(decimals + 2)
+        : ""
+      : String(val).trim();
+  if (!raw || raw.startsWith("-")) return 0;
+  const cleaned = raw.replace(/,/g, "");
+  if (!/^\d*(?:\.\d*)?$/.test(cleaned) || cleaned === ".") return 0;
+  const [intPartRaw, fracRaw = ""] = cleaned.split(".");
+  const intPart = intPartRaw ? parseInt(intPartRaw, 10) : 0;
+  const padded = fracRaw.padEnd(decimals + 1, "0");
+  const fracDigits = padded.slice(0, decimals);
+  const roundUp = padded[decimals] >= "5" ? 1 : 0;
+  const scale = 10 ** decimals;
+  const fracVal = fracDigits ? parseInt(fracDigits, 10) : 0;
+  const total = intPart * scale + fracVal + roundUp;
+  return Number.isSafeInteger(total) && total >= 0 ? total : 0;
+}
+
+/** Parse rupee string or number into integer paise (exact decimal half-up at 2 decimals) */
 export function rupeesToPaise(val: string | number): number {
-  const num = typeof val === "number" ? val : parseFloat(String(val).trim());
-  if (!Number.isFinite(num) || num < 0) return 0;
-  return Math.round(num * 100);
+  return parseScaledDecimal(val, 2);
 }
 
 export function paiseToRupeesInput(paise: number): string {
   return (paise / 100).toFixed(2).replace(/\.00$/, "");
 }
 
-/** Parse unit quantity string into milli-units (1.5 -> 1500) */
+/** Parse unit quantity string into milli-units (1.5 -> 1500, exact decimal half-up at 3 decimals) */
 export function parseQtyMilli(val: string | number): number {
-  const num = typeof val === "number" ? val : parseFloat(String(val).trim());
-  if (!Number.isFinite(num) || num < 0) return 0;
-  return Math.round(num * 1000);
+  return parseScaledDecimal(val, 3);
 }
 
 /** Format milli-units dropping trailing zeros (1500 -> "1.5") */

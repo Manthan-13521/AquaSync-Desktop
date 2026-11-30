@@ -458,6 +458,7 @@ pub fn record_opening_stock_in_tx(
         let item_name: String = tx
             .query_row("SELECT name FROM inventory_items WHERE id = ?1", params![item_id], |r| r.get(0))
             .unwrap_or_else(|_| item_id.to_string());
+        let je_uid = Uuid::new_v4().to_string();
         let _ = crate::services::accounting::post_journal_entry_in_tx(
             tx,
             crate::services::accounting::PostJournalInput {
@@ -467,7 +468,7 @@ pub fn record_opening_stock_in_tx(
                 source_id: Some(item_id.to_string()),
                 narration: format!("Opening stock — {}", item_name),
                 is_complete_cost: true,
-                idempotency_key: Some(format!("gl_open_stk_{}_{}", item_id, res.stock_value_after_paise)),
+                idempotency_key: Some(format!("gl_open_stk_{}_{}", item_id, je_uid)),
                 lines: vec![
                     crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_INVENTORY, None, res.stock_value_after_paise),
                     crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_OPENING_EQUITY, None, res.stock_value_after_paise),
@@ -531,6 +532,7 @@ pub fn assign_legacy_opening_cost_in_tx(
         let item_name: String = tx
             .query_row("SELECT name FROM inventory_items WHERE id = ?1", params![item_id], |r| r.get(0))
             .unwrap_or_else(|_| item_id.to_string());
+        let je_uid = Uuid::new_v4().to_string();
         let _ = crate::services::accounting::post_journal_entry_in_tx(
             tx,
             crate::services::accounting::PostJournalInput {
@@ -540,7 +542,7 @@ pub fn assign_legacy_opening_cost_in_tx(
                 source_id: Some(item_id.to_string()),
                 narration: format!("Legacy opening cost assigned — {}", item_name),
                 is_complete_cost: true,
-                idempotency_key: Some(format!("gl_legacy_open_{}_{}", item_id, total_val)),
+                idempotency_key: Some(format!("gl_legacy_open_{}_{}", item_id, je_uid)),
                 lines: vec![
                     crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_INVENTORY, None, total_val),
                     crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_OPENING_EQUITY, None, total_val),
@@ -626,13 +628,40 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
         fifo_lots.push((lot_id, qty, ucost, lot_val));
     }
 
+    let mut sale_line_counters: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (mv_id, action, reason, qty, unit_cost, mv_date, mv_epoch, linked_tx, orig_value_delta) in movements {
         let prev_qty = running_qty;
         if action == "STOCK_IN" {
-            let added_val = if orig_value_delta > 0 {
+            let mut added_val = if orig_value_delta > 0 {
                 orig_value_delta
             } else {
                 calc_line_amount_paise_safe(qty, unit_cost.max(0))
+            };
+            if reason == "REVERSAL" {
+                if let Some(ref rev_tx_id) = linked_tx {
+                    let updated_orig_cogs: Option<i64> = tx
+                        .query_row(
+                            "SELECT ti.cogs_paise
+                             FROM transactions rev_t
+                             JOIN transaction_items ti ON ti.transaction_id = rev_t.reversal_of_tx_id AND ti.item_id = ?2
+                             WHERE rev_t.id = ?1
+                             LIMIT 1",
+                            params![rev_tx_id, item_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .unwrap_or(None);
+                    if let Some(c) = updated_orig_cogs {
+                        if c >= 0 {
+                            added_val = c;
+                        }
+                    }
+                }
+            }
+            let eff_in_unit = if qty > 0 && added_val > 0 {
+                half_up_div((added_val as i128) * 1000, qty as i128)
+            } else {
+                unit_cost.max(0)
             };
             running_avg = compute_mwa_avg_cost(running_val, running_qty, added_val, qty);
             running_qty += qty;
@@ -652,16 +681,16 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                     initial_qty_milli, remaining_qty_milli, unit_cost_paise,
                     total_lot_value_paise, remaining_value_paise, reason, created_at, updated_at
                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?9,?10,?11,?11)",
-                params![lot_id, item_id, mv_date, mv_epoch, linked_tx, source_type, qty, unit_cost.max(0), added_val, reason, now],
+                params![lot_id, item_id, mv_date, mv_epoch, linked_tx, source_type, qty, eff_in_unit, added_val, reason, now],
             )?;
-            fifo_lots.push((lot_id.clone(), qty, unit_cost.max(0), added_val));
+            fifo_lots.push((lot_id.clone(), qty, eff_in_unit, added_val));
 
             tx.execute(
                 "UPDATE inventory_transactions
                  SET previous_stock_milli = ?1, new_stock_milli = ?2,
-                     value_delta_paise = ?3, stock_value_after_paise = ?4
-                 WHERE id = ?5",
-                params![prev_qty, running_qty, added_val, running_val, mv_id],
+                     unit_cost_paise = ?3, value_delta_paise = ?4, stock_value_after_paise = ?5
+                 WHERE id = ?6",
+                params![prev_qty, running_qty, eff_in_unit, added_val, running_val, mv_id],
             )?;
         } else {
             // STOCK_OUT
@@ -730,23 +759,95 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                 params![prev_qty, running_qty, eff_unit, -cogs, running_val, mv_id],
             )?;
 
-            // Update linked SALE transaction COGS + GP only when movement came from a SALE
+            // Update linked SALE transaction COGS + GP + GL entry when movement came from a SALE
             if reason == "SALE" {
                 if let Some(ref tx_id) = linked_tx {
-                    tx.execute(
-                        "UPDATE transaction_items
-                         SET cogs_paise = ?1, unit_cost_paise = ?2
-                         WHERE transaction_id = ?3 AND item_id = ?4",
-                        params![cogs, eff_unit, tx_id, item_id],
+                    let line_idx = sale_line_counters.entry(tx_id.clone()).or_insert(0);
+                    let target_rowid: Option<i64> = tx
+                        .query_row(
+                            "SELECT rowid FROM transaction_items
+                             WHERE transaction_id = ?1 AND item_id = ?2
+                             ORDER BY line_order ASC, rowid ASC
+                             LIMIT 1 OFFSET ?3",
+                            params![tx_id, item_id, *line_idx as i64],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    *line_idx += 1;
+
+                    if let Some(rid) = target_rowid {
+                        tx.execute(
+                            "UPDATE transaction_items SET cogs_paise = ?1, unit_cost_paise = ?2 WHERE rowid = ?3",
+                            params![cogs, eff_unit, rid],
+                        )?;
+                    }
+
+                    let (sum_cogs, is_non_billable): (i64, bool) = tx.query_row(
+                        "SELECT COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
+                                doc_kind IN ('FREE_SAMPLE', 'REPAIR_OUT', 'WARRANTY_SWAP')
+                         FROM transactions WHERE id = ?1",
+                        params![tx_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
+                    let uncosted_rem: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM transaction_items WHERE transaction_id = ?1 AND item_id IS NOT NULL AND cogs_paise IS NULL",
+                            params![tx_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let new_cost_status = if uncosted_rem == 0 { "COSTED" } else { "PARTIAL_COST" };
                     tx.execute(
                         "UPDATE transactions
-                         SET total_cogs_paise = COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
-                             gross_profit_paise = subtotal_paise - COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
-                             updated_at = ?2
-                         WHERE id = ?1",
-                        params![tx_id, now],
+                         SET total_cogs_paise = ?1,
+                             gross_profit_paise = CASE WHEN ?2 THEN 0 ELSE subtotal_paise - ?1 END,
+                             cost_status = ?3,
+                             updated_at = ?4
+                         WHERE id = ?5",
+                        params![sum_cogs, is_non_billable, new_cost_status, now, tx_id],
                     )?;
+
+                    // Keep active double-entry GL COGS & Inventory lines aligned with replayed COGS
+                    let active_je: Option<(String, String)> = tx
+                        .query_row(
+                            "SELECT id, source_type FROM journal_entries
+                             WHERE source_id = ?1 AND source_type IN ('SALE', 'FREE_SAMPLE', 'REPAIR_OUT', 'WARRANTY_SWAP')
+                               AND is_reversed = 0
+                             LIMIT 1",
+                            params![tx_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    if let Some((je_id, src_type)) = active_je {
+                        let cost_dr_acc = match src_type.as_str() {
+                            "FREE_SAMPLE" => crate::services::accounting::ACC_OPEX_MARKETING,
+                            "REPAIR_OUT" | "WARRANTY_SWAP" => crate::services::accounting::ACC_DAMAGED_LOSS,
+                            _ => crate::services::accounting::ACC_COGS,
+                        };
+                        tx.execute(
+                            "DELETE FROM journal_lines
+                             WHERE entry_id = ?1 AND account_id IN (?2, ?3)",
+                            params![je_id, cost_dr_acc, crate::services::accounting::ACC_INVENTORY],
+                        )?;
+                        if sum_cogs > 0 {
+                            tx.execute(
+                                "INSERT INTO journal_lines (id, entry_id, account_id, debit_paise, credit_paise)
+                                 VALUES (?1, ?2, ?3, ?4, 0)",
+                                params![Uuid::new_v4().to_string(), je_id, cost_dr_acc, sum_cogs],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO journal_lines (id, entry_id, account_id, debit_paise, credit_paise)
+                                 VALUES (?1, ?2, ?3, 0, ?4)",
+                                params![Uuid::new_v4().to_string(), je_id, crate::services::accounting::ACC_INVENTORY, sum_cogs],
+                            )?;
+                        }
+                        if uncosted_rem == 0 {
+                            tx.execute(
+                                "UPDATE journal_entries SET is_complete_cost = 1 WHERE id = ?1",
+                                params![je_id],
+                            )?;
+                        }
+                    }
                 }
             }
         }

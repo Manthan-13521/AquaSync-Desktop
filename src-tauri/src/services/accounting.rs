@@ -599,7 +599,7 @@ pub fn ensure_gl_backfilled_in_tx(tx: &Connection) -> AppResult<()> {
         cost_st,
         pm,
         sub,
-        disc,
+        _disc,
         cgst,
         sgst,
         igst,
@@ -612,36 +612,50 @@ pub fn ensure_gl_backfilled_in_tx(tx: &Connection) -> AppResult<()> {
 
         match (cat.as_str(), ttype.as_str()) {
             ("SALE", "sent") => {
-                let ar_delta = (amt - paid).max(0);
-                if paid > 0 {
-                    lines.push(JournalLineInput::debit(cash_acc, Some(cid.clone()), paid));
-                }
-                if ar_delta > 0 {
-                    lines.push(JournalLineInput::debit(ACC_AR, Some(cid.clone()), ar_delta));
-                }
-                let net_goods = if sub > 0 || disc > 0 {
-                    (sub - disc).max(0)
+                if matches!(doc_kind.as_str(), "FREE_SAMPLE" | "REPAIR_OUT" | "WARRANTY_SWAP") {
+                    src = doc_kind.clone();
+                    if cogs > 0 {
+                        let dr_acc = if doc_kind == "FREE_SAMPLE" {
+                            ACC_OPEX_MARKETING
+                        } else {
+                            ACC_DAMAGED_LOSS
+                        };
+                        lines.push(JournalLineInput::debit(dr_acc, Some(cid.clone()), cogs));
+                        lines.push(JournalLineInput::credit(ACC_INVENTORY, None, cogs));
+                    }
                 } else {
-                    (amt - out_f - cgst - sgst - igst).max(0)
-                };
-                if net_goods > 0 {
-                    lines.push(JournalLineInput::credit(ACC_SALES, None, net_goods));
-                }
-                if out_f > 0 {
-                    lines.push(JournalLineInput::credit(ACC_FREIGHT_RECOVERED, None, out_f));
-                }
-                if cgst > 0 {
-                    lines.push(JournalLineInput::credit(ACC_OUTPUT_CGST, None, cgst));
-                }
-                if sgst > 0 {
-                    lines.push(JournalLineInput::credit(ACC_OUTPUT_SGST, None, sgst));
-                }
-                if igst > 0 {
-                    lines.push(JournalLineInput::credit(ACC_OUTPUT_IGST, None, igst));
-                }
-                if cogs > 0 {
-                    lines.push(JournalLineInput::debit(ACC_COGS, None, cogs));
-                    lines.push(JournalLineInput::credit(ACC_INVENTORY, None, cogs));
+                    let ar_delta = (amt - paid).max(0);
+                    if paid > 0 {
+                        lines.push(JournalLineInput::debit(cash_acc, Some(cid.clone()), paid));
+                    }
+                    if ar_delta > 0 {
+                        lines.push(JournalLineInput::debit(ACC_AR, Some(cid.clone()), ar_delta));
+                    }
+                    // `transactions.subtotal_paise` already stores post-discount net goods total.
+                    let net_goods = if sub > 0 {
+                        sub.max(0)
+                    } else {
+                        (amt - out_f - cgst - sgst - igst).max(0)
+                    };
+                    if net_goods > 0 {
+                        lines.push(JournalLineInput::credit(ACC_SALES, None, net_goods));
+                    }
+                    if out_f > 0 {
+                        lines.push(JournalLineInput::credit(ACC_FREIGHT_RECOVERED, None, out_f));
+                    }
+                    if cgst > 0 {
+                        lines.push(JournalLineInput::credit(ACC_OUTPUT_CGST, None, cgst));
+                    }
+                    if sgst > 0 {
+                        lines.push(JournalLineInput::credit(ACC_OUTPUT_SGST, None, sgst));
+                    }
+                    if igst > 0 {
+                        lines.push(JournalLineInput::credit(ACC_OUTPUT_IGST, None, igst));
+                    }
+                    if cogs > 0 {
+                        lines.push(JournalLineInput::debit(ACC_COGS, None, cogs));
+                        lines.push(JournalLineInput::credit(ACC_INVENTORY, None, cogs));
+                    }
                 }
             }
             ("SALE", "received") => {
@@ -657,8 +671,14 @@ pub fn ensure_gl_backfilled_in_tx(tx: &Connection) -> AppResult<()> {
                 }
             }
             ("PAYMENT", "received") => {
-                lines.push(JournalLineInput::debit(cash_acc, Some(cid.clone()), amt));
-                lines.push(JournalLineInput::credit(ACC_AR, Some(cid.clone()), amt));
+                if doc_kind == "CLEARING_SETTLEMENT" {
+                    src = "ORDER_ADVANCE_APPLY".to_string();
+                    lines.push(JournalLineInput::debit(ACC_ORDER_ADVANCE, Some(cid.clone()), amt));
+                    lines.push(JournalLineInput::credit(ACC_AR, Some(cid.clone()), amt));
+                } else {
+                    lines.push(JournalLineInput::debit(cash_acc, Some(cid.clone()), amt));
+                    lines.push(JournalLineInput::credit(ACC_AR, Some(cid.clone()), amt));
+                }
             }
             ("PAYMENT", "paid") | ("PAYMENT", "sent") => {
                 lines.push(JournalLineInput::debit(ACC_AR, Some(cid.clone()), amt));

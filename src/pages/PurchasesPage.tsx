@@ -145,13 +145,14 @@ export function PurchasesPage() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [revIdemKey, setRevIdemKey] = useState(() => generateIdempotencyKey());
   const reverseMut = useMutation({
     mutationFn: () => {
       if (!detailTx) throw new Error("No transaction");
       return ipc.reverseTransaction({
         originalTxId: detailTx.id,
         reason: reverseReason,
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: revIdemKey,
       });
     },
     onSuccess: () => {
@@ -159,6 +160,7 @@ export function PurchasesPage() {
       setShowReverseConfirm(false);
       setDetailTx(null);
       setReverseReason("");
+      setRevIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),

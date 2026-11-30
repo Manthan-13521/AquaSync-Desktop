@@ -168,13 +168,14 @@ export function SalesPage() {
     onError: (e) => toast.error(parseIpcError(e)),
   });
 
+  const [revIdemKey, setRevIdemKey] = useState(() => generateIdempotencyKey());
   const reverseMut = useMutation({
     mutationFn: () => {
       if (!detailSale) throw new Error("No sale selected");
       return ipc.reverseTransaction({
         originalTxId: detailSale.id,
         reason: reverseReason.trim() || "Owner reversed sale entry",
-        idempotencyKey: generateIdempotencyKey(),
+        idempotencyKey: revIdemKey,
       });
     },
     onSuccess: () => {
@@ -182,6 +183,7 @@ export function SalesPage() {
       setShowReverseConfirm(false);
       setDetailSale(null);
       setReverseReason("");
+      setRevIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
@@ -222,7 +224,7 @@ export function SalesPage() {
         stockShortfallMsg = `Only ${formatMilli(availMilli)} ${inv.unit} of ${inv.name} available${inv.reservedStockMilli > 0 ? ` (${formatMilli(inv.reservedStockMilli)} reserved for orders)` : ""}`;
       }
       if ((inv.avgCostPaise ?? 0) > 0) {
-        estCogsPaise += Math.round(((inv.avgCostPaise ?? 0) * qtyMilli) / 1000);
+        estCogsPaise += calcLineAmountPaise(qtyMilli, inv.avgCostPaise ?? 0);
         costedLines += 1;
       }
     }
