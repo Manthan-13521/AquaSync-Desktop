@@ -22,6 +22,13 @@ import {
   type ProposalItemRecord,
   type ProposalReceipt,
 } from "../lib/ipc";
+import { Modal } from "../components/Modal";
+
+type ConfirmAction =
+  | { kind: "approve_and_apply"; batchId: string; itemIds?: string[]; message: string }
+  | { kind: "approve_only"; batchId: string; itemIds?: string[]; message: string }
+  | { kind: "apply_approved"; batchId: string; message: string }
+  | { kind: "reject_batch"; batchId: string; message: string };
 
 function statusBadge(status: string): string {
   switch (status) {
@@ -52,6 +59,8 @@ export function ApprovalsPage() {
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editFieldValues, setEditFieldValues] = useState<Record<string, string>>({});
   const [lastReceipt, setLastReceipt] = useState<ProposalReceipt | null>(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [rejectReason, setRejectReason] = useState("Rejected by owner");
 
   const batchesQuery = useQuery({
     queryKey: ["proposal-batches", statusFilter, page],
@@ -374,9 +383,12 @@ export function ApprovalsPage() {
                         onClick={() => {
                           const targetIds = selectedItemIds.length > 0 ? selectedItemIds : undefined;
                           const label = targetIds ? `${targetIds.length} selected row(s)` : "all eligible rows in this batch";
-                          if (window.confirm(`Authorize and execute ${label}? This commits changes to your accounting database.`)) {
-                            approveAndApplyMut.mutate({ batchId: detail.id, itemIds: targetIds });
-                          }
+                          setConfirmAction({
+                            kind: "approve_and_apply",
+                            batchId: detail.id,
+                            itemIds: targetIds,
+                            message: `Authorize and execute ${label}? This commits changes to your accounting database.`,
+                          });
                         }}
                         className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-500 disabled:opacity-40"
                       >
@@ -389,9 +401,12 @@ export function ApprovalsPage() {
                         disabled={approveOnlyMut.isPending}
                         onClick={() => {
                           const targetIds = selectedItemIds.length > 0 ? selectedItemIds : undefined;
-                          if (window.confirm("Issue owner approval token without executing yet (allows CLI apply)?")) {
-                            approveOnlyMut.mutate({ batchId: detail.id, itemIds: targetIds });
-                          }
+                          setConfirmAction({
+                            kind: "approve_only",
+                            batchId: detail.id,
+                            itemIds: targetIds,
+                            message: "Issue owner approval token without executing yet (allows CLI apply)?",
+                          });
                         }}
                         className="px-3.5 py-2 rounded-xl bg-brand/15 text-brand text-xs font-medium hover:bg-brand/25 disabled:opacity-40"
                       >
@@ -402,9 +417,11 @@ export function ApprovalsPage() {
                           type="button"
                           disabled={applyMut.isPending}
                           onClick={() => {
-                            if (window.confirm("Execute already-approved proposal rows now?")) {
-                              applyMut.mutate({ batchId: detail.id });
-                            }
+                            setConfirmAction({
+                              kind: "apply_approved",
+                              batchId: detail.id,
+                              message: "Execute already-approved proposal rows now?",
+                            });
                           }}
                           className="px-3.5 py-2 rounded-xl bg-sky-600 text-white text-xs font-medium hover:bg-sky-500"
                         >
@@ -415,8 +432,12 @@ export function ApprovalsPage() {
                         type="button"
                         disabled={rejectMut.isPending}
                         onClick={() => {
-                          const reason = window.prompt("Optional rejection reason:", "Rejected by owner") ?? "Rejected by owner";
-                          rejectMut.mutate({ batchId: detail.id, reason });
+                          setRejectReason("Rejected by owner");
+                          setConfirmAction({
+                            kind: "reject_batch",
+                            batchId: detail.id,
+                            message: "Reject this proposal batch? No ledger or stock changes will be applied.",
+                          });
                         }}
                         className="px-3 py-2 rounded-xl bg-rose-500/15 text-rose-400 text-xs font-medium hover:bg-rose-500/25"
                       >
@@ -637,6 +658,67 @@ export function ApprovalsPage() {
           </div>
         </div>
       )}
+
+      {/* Non-blocking In-App Authorization Confirmation Modal (replaces Win32 window.confirm) */}
+      <Modal
+        open={Boolean(confirmAction)}
+        onClose={() => setConfirmAction(null)}
+        title={confirmAction?.kind === "reject_batch" ? "Confirm Batch Rejection" : "Confirm Owner Authorization"}
+        maxWidthClass="max-w-md"
+      >
+        {confirmAction && (
+          <div className="space-y-4 text-sm" data-sensitive-confirm="true">
+            <p className="text-foreground leading-relaxed">{confirmAction.message}</p>
+            {confirmAction.kind === "reject_batch" && (
+              <div>
+                <label className="block text-xs text-muted mb-1">Optional rejection reason</label>
+                <input
+                  type="text"
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  className="w-full px-3 py-2 text-xs rounded-xl bg-input border border-input-border text-foreground"
+                />
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                data-autofocus="true"
+                onClick={() => setConfirmAction(null)}
+                className="px-4 py-2 rounded-xl bg-surface border border-border text-xs font-medium text-foreground hover:bg-surface-hover"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const act = confirmAction;
+                  setConfirmAction(null);
+                  if (act.kind === "approve_and_apply") {
+                    approveAndApplyMut.mutate({ batchId: act.batchId, itemIds: act.itemIds });
+                  } else if (act.kind === "approve_only") {
+                    approveOnlyMut.mutate({ batchId: act.batchId, itemIds: act.itemIds });
+                  } else if (act.kind === "apply_approved") {
+                    applyMut.mutate({ batchId: act.batchId });
+                  } else if (act.kind === "reject_batch") {
+                    rejectMut.mutate({
+                      batchId: act.batchId,
+                      reason: rejectReason.trim() || "Rejected by owner",
+                    });
+                  }
+                }}
+                className={`px-4 py-2 rounded-xl text-xs font-semibold text-white ${
+                  confirmAction.kind === "reject_batch"
+                    ? "bg-rose-600 hover:bg-rose-500"
+                    : "bg-emerald-600 hover:bg-emerald-500"
+                }`}
+              >
+                {confirmAction.kind === "reject_batch" ? "Confirm Rejection" : "Confirm Authorization"}
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }

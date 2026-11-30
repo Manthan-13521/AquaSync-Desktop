@@ -687,9 +687,19 @@ describe("ApprovalsPage & Audit History UI", () => {
       if (cmd === "cmd_verify_or_edit_proposal_item") {
         return Promise.resolve({ id: "b1", items: [] });
       }
+      if (cmd === "cmd_approve_and_apply_proposal_batch") {
+        return Promise.resolve({
+          batchId: "b1",
+          approvalId: "app-1",
+          status: "APPLIED",
+          appliedItemIds: ["item-1"],
+          customerBalanceMismatches: 0,
+        });
+      }
       return Promise.resolve(null);
     });
 
+    const confirmSpy = vi.spyOn(window, "confirm").mockClear();
     wrap(<ApprovalsPage />);
     expect(await screen.findByText(/NEEDS_USER_VERIFICATION/)).toBeInTheDocument();
     expect(screen.getByText(/POSSIBLE_DUPLICATE_TRANSACTION/)).toBeInTheDocument();
@@ -707,6 +717,19 @@ describe("ApprovalsPage & Audit History UI", () => {
         }),
       );
     });
+
+    // Clicking Approve & Apply opens in-app confirmation modal without calling Win32 window.confirm
+    fireEvent.click(screen.getByText("Approve & Apply Batch"));
+    expect(await screen.findByText("Confirm Owner Authorization")).toBeInTheDocument();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Confirm Authorization"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_approve_and_apply_proposal_batch",
+        expect.objectContaining({ batchId: "b1" }),
+      );
+    });
+    confirmSpy.mockRestore();
   });
 });
 
