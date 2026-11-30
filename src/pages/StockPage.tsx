@@ -12,12 +12,16 @@ import {
   Edit3,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
+  Trash2,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
+import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import {
   formatMilli,
   formatRupees,
+  generateIdempotencyKey,
   ipc,
   parseIpcError,
   parseQtyMilli,
@@ -47,7 +51,7 @@ function computeStockStatus(currentMilli: number, minMilli: number) {
 export function StockPage() {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [tab, setTab] = useState<"items" | "history">("items");
+  const [tab, setTab] = useState<"items" | "history" | "verify">("items");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [histPage, setHistPage] = useState(1);
@@ -97,6 +101,20 @@ export function StockPage() {
   const [assignCostDate, setAssignCostDate] = useState(todayIST());
   const [archiveConfirm, setArchiveConfirm] = useState<InventoryItemRecord | null>(null);
 
+  // Physical Stock Verification state
+  const [verifyDate, setVerifyDate] = useState(todayIST());
+  const [verifyNotes, setVerifyNotes] = useState("");
+  const [verifyRows, setVerifyRows] = useState<
+    {
+      item: InventoryItemRecord;
+      countedStr: string;
+      reason: string;
+      notes: string;
+    }[]
+  >([]);
+  const [verifyAuthOpen, setVerifyAuthOpen] = useState(false);
+  const [verifyIdemKey, setVerifyIdemKey] = useState(() => generateIdempotencyKey());
+
   const invQuery = useQuery({
     queryKey: ["inventory", search, page],
     queryFn: () => ipc.getInventory(search || undefined, page, 48),
@@ -106,6 +124,44 @@ export function StockPage() {
     queryKey: ["inventory-history", histPage],
     queryFn: () => ipc.getMovementHistory(undefined, histPage, 50),
     enabled: tab === "history",
+  });
+
+  const verifyHistoryQuery = useQuery({
+    queryKey: ["stock-verifications"],
+    queryFn: () => ipc.listStockVerifications(30),
+    enabled: tab === "verify",
+  });
+
+  const applyVerifyMut = useMutation({
+    mutationFn: () =>
+      ipc.createStockVerification({
+        verificationDate: verifyDate,
+        applyNow: true,
+        authorizedByOwner: true,
+        notes: verifyNotes.trim() || undefined,
+        items: verifyRows.map((r) => ({
+          itemId: r.item.id,
+          systemQtyAtCountMilli: r.item.currentStockMilli,
+          systemVersionAtCount: r.item.version,
+          countedQtyMilli: parseQtyMilli(r.countedStr),
+          reason: r.reason,
+          notes: r.notes.trim() || undefined,
+        })),
+        idempotencyKey: verifyIdemKey,
+      }),
+    onSuccess: (res) => {
+      toast.success(`Physical stock verification ${res.verificationNo} applied`);
+      setVerifyAuthOpen(false);
+      setVerifyRows([]);
+      setVerifyNotes("");
+      setVerifyIdemKey(generateIdempotencyKey());
+      void qc.invalidateQueries({ queryKey: ["stock-verifications"] });
+      invalidateInventoryAll();
+    },
+    onError: (e) => {
+      setVerifyAuthOpen(false);
+      toast.error(parseIpcError(e));
+    },
   });
 
   const invalidateInventoryAll = () => {
@@ -308,6 +364,14 @@ export function StockPage() {
           >
             <History className="w-3.5 h-3.5" /> Movement History
           </button>
+          <button
+            onClick={() => setTab("verify")}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium ${
+              tab === "verify" ? "bg-brand text-white" : "bg-surface-hover text-muted"
+            }`}
+          >
+            <ClipboardCheck className="w-3.5 h-3.5" /> Physical Verification
+          </button>
         </div>
         {tab === "items" && (
           <div className="relative w-64">
@@ -325,7 +389,7 @@ export function StockPage() {
         )}
       </div>
 
-      {tab === "items" ? (
+      {tab === "items" && (
         <div className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {(invQuery.data?.items ?? []).map((item) => {
@@ -350,11 +414,16 @@ export function StockPage() {
                   <div className="bg-background/60 p-3 rounded-xl border border-border space-y-2">
                     <div className="flex items-baseline justify-between">
                       <div>
-                        <div className="text-[11px] text-muted">Current Stock</div>
+                        <div className="text-[11px] text-muted">Physical Stock</div>
                         <div className="text-2xl font-bold font-mono">
                           {formatMilli(item.currentStockMilli)}{" "}
                           <span className="text-xs font-normal text-muted">{item.unit}</span>
                         </div>
+                        {(item.reservedStockMilli ?? 0) > 0 && (
+                          <div className="text-[11px] text-amber-400 mt-0.5 font-mono">
+                            Reserved: {formatMilli(item.reservedStockMilli)} · Available: {formatMilli(item.availableStockMilli)}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right text-xs text-muted">
                         Min: {formatMilli(item.minimumStockMilli)} {item.unit}
@@ -472,7 +541,9 @@ export function StockPage() {
             </div>
           )}
         </div>
-      ) : (
+      )}
+
+      {tab === "history" && (
         <div className="rounded-2xl bg-surface border border-border overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
@@ -551,6 +622,218 @@ export function StockPage() {
           )}
         </div>
       )}
+
+      {tab === "verify" && (
+        <div className="space-y-6">
+          <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold">Physical Stock Count & Adjustment</h2>
+                <p className="text-xs text-muted">
+                  Count actual stock in your warehouse. AquaSync compares against system stock safely (locks out stale edits and requires owner confirmation).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="date"
+                  value={verifyDate}
+                  onChange={(e) => setVerifyDate(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                />
+                <InventorySearchSelect
+                  value=""
+                  onSelect={(item) => {
+                    if (!item) return;
+                    if (verifyRows.some((r) => r.item.id === item.id)) {
+                      toast.error("Product already added to this verification sheet");
+                      return;
+                    }
+                    setVerifyRows((prev) => [
+                      ...prev,
+                      {
+                        item,
+                        countedStr: formatMilli(item.currentStockMilli),
+                        reason: "COUNTING_ERROR",
+                        notes: "",
+                      },
+                    ]);
+                  }}
+                  placeholder="+ Add product to count..."
+                />
+              </div>
+            </div>
+
+            {verifyRows.length === 0 ? (
+              <div className="py-8 text-center text-xs text-muted border border-dashed border-border rounded-xl">
+                Pick a product above to enter its actual physical quantity.
+              </div>
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="text-xs text-muted border-b border-border">
+                      <tr>
+                        <th className="py-2 text-left">Product</th>
+                        <th className="py-2 text-right">System Qty</th>
+                        <th className="py-2 text-right">Physical Count</th>
+                        <th className="py-2 text-right">Difference</th>
+                        <th className="py-2 text-left pl-3">Reason</th>
+                        <th className="py-2 text-right">Remove</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/50">
+                      {verifyRows.map((row, idx) => {
+                        const diff = parseQtyMilli(row.countedStr) - row.item.currentStockMilli;
+                        return (
+                          <tr key={row.item.id}>
+                            <td className="py-2.5">
+                              <div className="font-medium">{row.item.name}</div>
+                              <div className="text-[11px] text-muted">v{row.item.version} · Avg {formatRupees(row.item.avgCostPaise ?? 0)}</div>
+                            </td>
+                            <td className="py-2.5 text-right font-mono">
+                              {formatMilli(row.item.currentStockMilli)} {row.item.unit}
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <input
+                                type="number"
+                                step="0.001"
+                                min="0"
+                                value={row.countedStr}
+                                onChange={(e) =>
+                                  setVerifyRows((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, countedStr: e.target.value } : r)),
+                                  )
+                                }
+                                className="w-28 px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm text-right font-mono"
+                              />
+                            </td>
+                            <td className={`py-2.5 text-right font-mono font-semibold ${diff === 0 ? "text-muted" : diff > 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                              {diff > 0 ? "+" : ""}
+                              {formatMilli(diff)} {row.item.unit}
+                            </td>
+                            <td className="py-2.5 pl-3">
+                              <select
+                                value={row.reason}
+                                onChange={(e) =>
+                                  setVerifyRows((prev) =>
+                                    prev.map((r, i) => (i === idx ? { ...r, reason: e.target.value } : r)),
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
+                              >
+                                <option value="COUNTING_ERROR">Counting Difference</option>
+                                <option value="DAMAGE">Damaged Stock</option>
+                                <option value="SHRINKAGE">Shrinkage / Loss</option>
+                                <option value="THEFT">Missing / Theft</option>
+                                <option value="FOUND_STOCK">Found Extra Stock</option>
+                                <option value="EXPIRED">Expired</option>
+                                <option value="OTHER">Other</option>
+                              </select>
+                            </td>
+                            <td className="py-2.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => setVerifyRows((prev) => prev.filter((_, i) => i !== idx))}
+                                className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border">
+                  <input
+                    value={verifyNotes}
+                    onChange={(e) => setVerifyNotes(e.target.value)}
+                    placeholder="Verification notes (e.g. Monthly Godown Audit)..."
+                    className="flex-1 min-w-[240px] px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setVerifyAuthOpen(true)}
+                    className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:bg-brand-hover"
+                  >
+                    Authorize & Adjust Stock
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Past Verifications */}
+          <div className="rounded-2xl bg-surface border border-border overflow-hidden">
+            <div className="px-4 py-3 border-b border-border text-xs font-semibold uppercase text-muted">
+              Verification Audit History
+            </div>
+            <table className="w-full text-sm">
+              <thead className="text-xs text-muted bg-background/50 border-b border-border">
+                <tr>
+                  <th className="p-3 text-left">Ref #</th>
+                  <th className="p-3 text-left">Date</th>
+                  <th className="p-3 text-left">Items Counted</th>
+                  <th className="p-3 text-right">Value Variance</th>
+                  <th className="p-3 text-center">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50">
+                {(verifyHistoryQuery.data ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-6 text-center text-xs text-muted">
+                      No physical stock verifications recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  (verifyHistoryQuery.data ?? []).map((sv) => (
+                    <tr key={sv.id}>
+                      <td className="p-3 font-mono text-xs">{sv.verificationNo}</td>
+                      <td className="p-3 text-xs">{sv.verificationDate}</td>
+                      <td className="p-3 text-xs">
+                        {sv.items.map((it) => `${it.itemName} (${it.diffQtyMilli >= 0 ? "+" : ""}${formatMilli(it.diffQtyMilli)})`).join(", ")}
+                      </td>
+                      <td className={`p-3 text-right font-mono font-semibold ${sv.totalVariancePaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                        {formatRupees(sv.totalVariancePaise)}
+                      </td>
+                      <td className="p-3 text-center text-xs font-semibold">{sv.status}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Owner Authorization Modal for Physical Stock Adjustment */}
+      <Modal
+        open={verifyAuthOpen}
+        onClose={() => setVerifyAuthOpen(false)}
+        title="Confirm Stock Adjustment"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-muted">
+            You are authorizing AquaSync to update physical inventory quantities and post stock variance entries to your accounts for {verifyRows.length} item(s).
+          </p>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setVerifyAuthOpen(false)} className="px-4 py-2 rounded-xl border border-border text-sm">
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={applyVerifyMut.isPending}
+              onClick={() => applyVerifyMut.mutate()}
+              className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold"
+            >
+              {applyVerifyMut.isPending ? "Applying..." : "Confirm & Apply Adjustment"}
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Add Item Modal */}
       <Modal open={showAdd} onClose={() => setShowAdd(false)} title="Add Inventory Product">

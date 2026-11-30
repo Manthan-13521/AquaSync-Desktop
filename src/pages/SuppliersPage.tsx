@@ -111,7 +111,7 @@ export function SuppliersPage() {
             <Building2 className="w-6 h-6 text-brand" /> Suppliers & Vendors
           </h1>
           <p className="text-sm text-muted">
-            Manage raw-material/fan vendors, check money you owe them, and record supplier payments
+            Manage material and product vendors, check money you owe them, and record supplier payments
           </p>
         </div>
         <button

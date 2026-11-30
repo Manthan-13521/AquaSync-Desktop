@@ -18,7 +18,10 @@ import toast from "react-hot-toast";
 import {
   formatRupees,
   ipc,
+  paiseToRupeesInput,
   parseIpcError,
+  parseQtyMilli,
+  rupeesToPaise,
   type ProposalItemRecord,
   type ProposalReceipt,
 } from "../lib/ipc";
@@ -105,12 +108,18 @@ export function ApprovalsPage() {
       if (args.overrides && Object.keys(args.overrides).length > 0) {
         const clone = { ...args.item.payloadJson };
         for (const [k, raw] of Object.entries(args.overrides)) {
-          if (k.endsWith("Paise") || k.endsWith("Milli")) {
-            const num = Number(raw);
-            if (!Number.isFinite(num) || num < 0) {
-              throw new Error(`Invalid numeric value for ${k}`);
+          if (k.endsWith("Paise")) {
+            const paise = rupeesToPaise(raw);
+            if (!Number.isFinite(paise) || paise < 0) {
+              throw new Error(`Invalid Rupee amount for ${k}`);
             }
-            clone[k] = Math.round(num);
+            clone[k] = paise;
+          } else if (k.endsWith("Milli")) {
+            const milli = parseQtyMilli(raw);
+            if (!Number.isFinite(milli) || milli < 0) {
+              throw new Error(`Invalid quantity for ${k}`);
+            }
+            clone[k] = milli;
           } else {
             clone[k] = raw;
           }
@@ -189,7 +198,13 @@ export function ApprovalsPage() {
     const init: Record<string, string> = {};
     for (const u of it.uncertainFields) {
       const cur = it.payloadJson[u.field];
-      init[u.field] = cur !== undefined && cur !== null ? String(cur) : "";
+      if (u.field.endsWith("Paise") && typeof cur === "number") {
+        init[u.field] = paiseToRupeesInput(cur);
+      } else if (u.field.endsWith("Milli") && typeof cur === "number") {
+        init[u.field] = (cur / 1000).toString();
+      } else {
+        init[u.field] = cur !== undefined && cur !== null ? String(cur) : "";
+      }
     }
     setEditFieldValues(init);
     setEditingItemId(it.id);
@@ -609,19 +624,28 @@ export function ApprovalsPage() {
                           <div className="p-3 rounded-xl bg-surface border border-brand/40 space-y-3 text-xs">
                             <div className="font-semibold text-brand">Verify or Correct Exact Field Values</div>
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                              {Object.entries(editFieldValues).map(([field, val]) => (
-                                <div key={field}>
-                                  <label className="block text-muted mb-1 font-mono">{field}</label>
-                                  <input
-                                    type="text"
-                                    value={val}
-                                    onChange={(e) =>
-                                      setEditFieldValues((prev) => ({ ...prev, [field]: e.target.value }))
-                                    }
-                                    className="w-full px-2.5 py-1.5 rounded-lg bg-input border border-input-border font-mono"
-                                  />
-                                </div>
-                              ))}
+                              {Object.entries(editFieldValues).map(([field, val]) => {
+                                const friendlyLabel = field.endsWith("Paise")
+                                  ? `${field.replace(/Paise$/, "")} (₹)`
+                                  : field.endsWith("Milli")
+                                    ? `${field.replace(/Milli$/, "")} (Units)`
+                                    : field;
+                                return (
+                                  <div key={field}>
+                                    <label className="block text-muted mb-1 font-medium">{friendlyLabel}</label>
+                                    <input
+                                      type={field.endsWith("Paise") || field.endsWith("Milli") ? "number" : "text"}
+                                      step={field.endsWith("Paise") ? "0.01" : field.endsWith("Milli") ? "0.001" : undefined}
+                                      min={field.endsWith("Paise") || field.endsWith("Milli") ? "0" : undefined}
+                                      value={val}
+                                      onChange={(e) =>
+                                        setEditFieldValues((prev) => ({ ...prev, [field]: e.target.value }))
+                                      }
+                                      className="w-full px-2.5 py-1.5 rounded-lg bg-input border border-input-border font-mono"
+                                    />
+                                  </div>
+                                );
+                              })}
                             </div>
                             <div className="flex gap-2 justify-end">
                               <button
@@ -695,6 +719,31 @@ export function ApprovalsPage() {
               ))
             )}
           </div>
+          {(auditQuery.data?.totalPages ?? 1) > 1 && (
+            <div className="pt-3 border-t border-border flex items-center justify-between text-xs text-muted">
+              <span>
+                Page {auditPage} of {auditQuery.data?.totalPages ?? 1}
+              </span>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={auditPage <= 1}
+                  onClick={() => setAuditPage((p) => p - 1)}
+                  className="p-1.5 rounded-lg border border-border disabled:opacity-40"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={auditPage >= (auditQuery.data?.totalPages ?? 1)}
+                  onClick={() => setAuditPage((p) => p + 1)}
+                  className="p-1.5 rounded-lg border border-border disabled:opacity-40"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

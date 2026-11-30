@@ -65,7 +65,7 @@ export function DashboardPage() {
       accent: "text-brand bg-brand/10",
     },
     {
-      label: "Total Receivables",
+      label: "Money to Receive (Receivables)",
       value: formatRupees(data.totalReceivablesPaise),
       icon: Wallet,
       accent: "text-amber-400 bg-amber-500/10",
@@ -92,6 +92,18 @@ export function DashboardPage() {
             className="px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
           >
             + New Sale
+          </Link>
+          <Link
+            to="/orders"
+            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
+          >
+            + Order
+          </Link>
+          <Link
+            to="/manufacturing"
+            className="px-4 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
+          >
+            Make Products
           </Link>
           <Link
             to="/purchases?shortcut=new"

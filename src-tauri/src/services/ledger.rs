@@ -197,13 +197,21 @@ pub fn create_sale_in_tx(
         return Ok((existing, false));
     }
 
-    let cust_exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1",
-        [&input.customer_id],
-        |r| r.get(0),
-    )?;
-    if !cust_exists {
-        return Err(AppError::NotFound("Customer not found".into()));
+    let party_role: Option<String> = conn
+        .query_row(
+            "SELECT party_role FROM customers WHERE id = ?1",
+            [&input.customer_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match party_role.as_deref() {
+        None => return Err(AppError::NotFound("Customer not found".into())),
+        Some("SUPPLIER") => {
+            return Err(AppError::Validation(
+                "Selected party is marked as Supplier only. Use Supplier Payment instead.".into(),
+            ));
+        }
+        _ => {}
     }
 
     if let Some(ref att_id) = input.receipt_attachment_id {
@@ -290,6 +298,72 @@ pub fn create_sale_in_tx(
         ],
     )?;
 
+    // Post balanced Double-Entry GL journal entry (legacy create_sale path)
+    let cash_acc = crate::services::accounting::cash_or_bank_account(payment_method.as_deref());
+    let mut gl_lines = Vec::new();
+    if input.sale_type == "sent" {
+        let ar_delta = (total_paise - input.paid_amount_paise).max(0);
+        if input.paid_amount_paise > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::debit(
+                cash_acc,
+                Some(input.customer_id.clone()),
+                input.paid_amount_paise,
+            ));
+        }
+        if ar_delta > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::debit(
+                crate::services::accounting::ACC_AR,
+                Some(input.customer_id.clone()),
+                ar_delta,
+            ));
+        }
+        gl_lines.push(crate::services::accounting::JournalLineInput::credit(
+            crate::services::accounting::ACC_SALES,
+            None,
+            total_paise,
+        ));
+    } else {
+        let ar_delta = (total_paise - input.paid_amount_paise).max(0);
+        gl_lines.push(crate::services::accounting::JournalLineInput::debit(
+            crate::services::accounting::ACC_INVENTORY,
+            None,
+            total_paise,
+        ));
+        if input.paid_amount_paise > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
+                cash_acc,
+                Some(input.customer_id.clone()),
+                input.paid_amount_paise,
+            ));
+        }
+        if ar_delta > 0 {
+            gl_lines.push(crate::services::accounting::JournalLineInput::credit(
+                crate::services::accounting::ACC_AR,
+                Some(input.customer_id.clone()),
+                ar_delta,
+            ));
+        }
+    }
+    if total_paise > 0 && gl_lines.len() >= 2 {
+        crate::services::accounting::post_journal_entry_in_tx(
+            conn,
+            crate::services::accounting::PostJournalInput {
+                entry_date: tx_date,
+                entry_date_epoch_ms: tx_date_epoch_ms,
+                source_type: if input.sale_type == "sent" {
+                    "SALE".into()
+                } else {
+                    "PURCHASE".into()
+                },
+                source_id: Some(tx_id.clone()),
+                narration: format!("Sale ({})", input.sale_type),
+                is_complete_cost: input.sale_type != "sent",
+                idempotency_key: Some(format!("gl_sale_leg_{}", tx_id)),
+                lines: gl_lines,
+            },
+        )?;
+    }
+
     let created = get_transaction_by_id(conn, &tx_id)?;
     Ok((created, true))
 }
@@ -351,13 +425,21 @@ pub fn create_payment_in_tx(
         return Ok((existing, false));
     }
 
-    let cust_exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1",
-        [&input.customer_id],
-        |r| r.get(0),
-    )?;
-    if !cust_exists {
-        return Err(AppError::NotFound("Customer not found".into()));
+    let party_role: Option<String> = conn
+        .query_row(
+            "SELECT party_role FROM customers WHERE id = ?1",
+            [&input.customer_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match party_role.as_deref() {
+        None => return Err(AppError::NotFound("Customer not found".into())),
+        Some("SUPPLIER") => {
+            return Err(AppError::Validation(
+                "Selected party is marked as Supplier only. Use Supplier Payment instead.".into(),
+            ));
+        }
+        _ => {}
     }
 
     if let Some(ref att_id) = input.receipt_attachment_id {
@@ -431,6 +513,37 @@ pub fn create_payment_in_tx(
             .to_string(),
             now_str
         ],
+    )?;
+
+    // Post balanced Double-Entry GL journal entry
+    let cash_acc = crate::services::accounting::cash_or_bank_account(Some(&input.payment_method));
+    let gl_lines = if input.payment_type == "received" {
+        vec![
+            crate::services::accounting::JournalLineInput::debit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+            crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+        ]
+    } else {
+        vec![
+            crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_AR, Some(input.customer_id.clone()), input.amount_paise),
+            crate::services::accounting::JournalLineInput::credit(cash_acc, Some(input.customer_id.clone()), input.amount_paise),
+        ]
+    };
+    crate::services::accounting::post_journal_entry_in_tx(
+        conn,
+        crate::services::accounting::PostJournalInput {
+            entry_date: tx_date,
+            entry_date_epoch_ms: tx_date_epoch_ms,
+            source_type: "PAYMENT".into(),
+            source_id: Some(tx_id.clone()),
+            narration: if input.payment_type == "received" {
+                "Customer payment received".into()
+            } else {
+                "Customer payment / refund paid".into()
+            },
+            is_complete_cost: true,
+            idempotency_key: Some(format!("gl_pay_{}", tx_id)),
+            lines: gl_lines,
+        },
     )?;
 
     let created = get_transaction_by_id(conn, &tx_id)?;

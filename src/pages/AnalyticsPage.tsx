@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { BarChart3, Loader2 } from "lucide-react";
 import {
   Area,
@@ -121,28 +122,14 @@ export function AnalyticsPage() {
         </div>
       )}
 
-      {/* 6 Metric Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3.5">
+      {/* Complementary Liquidity & Balances Strip (No duplicates from Profit strip) */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Revenue</div>
-          <div className="text-lg font-bold font-mono text-emerald-400 mt-1">{formatRupees(data.totalRevenuePaise)}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Expenses</div>
-          <div className="text-lg font-bold font-mono text-rose-400 mt-1">{formatRupees(data.totalExpensesPaise)}</div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Net Profit</div>
-          <div className={`text-lg font-bold font-mono mt-1 ${data.netProfitPaise >= 0 ? "text-brand" : "text-rose-400"}`}>
-            {formatRupees(data.netProfitPaise)}
-          </div>
-        </div>
-        <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Receivables</div>
+          <div className="text-xs text-muted">Money to Receive (Receivables)</div>
           <div className="text-lg font-bold font-mono text-amber-400 mt-1">{formatRupees(data.totalReceivablesPaise)}</div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
-          <div className="text-xs text-muted">Payables</div>
+          <div className="text-xs text-muted">Money to Pay (Payables)</div>
           <div className="text-lg font-bold font-mono mt-1">{formatRupees(data.totalPayablesPaise)}</div>
         </div>
         <div className="p-4 rounded-2xl bg-surface border border-border">
@@ -166,7 +153,10 @@ export function AnalyticsPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
                 <XAxis dataKey="date" tick={{ fontSize: 11, fill: "var(--muted)" }} />
                 <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  formatter={(v: unknown) => formatRupees(Math.round(Number(v ?? 0) * 100))}
+                />
                 <Area type="monotone" dataKey="Revenue" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.2} />
                 <Area type="monotone" dataKey="Expenses" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.12} />
                 <Area type="monotone" dataKey="Profit" stroke="#22c55e" fill="#22c55e" fillOpacity={0.15} />
@@ -183,7 +173,10 @@ export function AnalyticsPage() {
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
                 <XAxis dataKey="month" tick={{ fontSize: 11, fill: "var(--muted)" }} />
                 <YAxis tick={{ fontSize: 11, fill: "var(--muted)" }} />
-                <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                <Tooltip
+                  contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  formatter={(v: unknown) => formatRupees(Math.round(Number(v ?? 0) * 100))}
+                />
                 <Bar dataKey="Revenue" fill="#8b5cf6" radius={[6, 6, 0, 0]} />
                 <Bar dataKey="Profit" fill="#22c55e" radius={[6, 6, 0, 0]} />
               </BarChart>
@@ -203,7 +196,9 @@ export function AnalyticsPage() {
             ) : (
               data.topCustomers.map((c) => (
                 <div key={c.id} className="flex justify-between text-xs py-1.5 border-b border-border last:border-0">
-                  <span className="font-medium truncate">{c.name}</span>
+                  <Link to={`/customers/${c.id}`} className="font-medium truncate hover:text-brand">
+                    {c.name}
+                  </Link>
                   <span className="font-mono">{formatRupees(c.totalPurchasePaise)}</span>
                 </div>
               ))
@@ -213,7 +208,9 @@ export function AnalyticsPage() {
           <div className="space-y-2">
             {data.highestPending.map((c) => (
               <div key={c.id} className="flex justify-between text-xs py-1 border-b border-border last:border-0">
-                <span className="truncate">{c.name}</span>
+                <Link to={`/customers/${c.id}`} className="truncate hover:text-brand">
+                  {c.name}
+                </Link>
                 <span className="font-mono text-amber-400">{formatRupees(c.currentDuePaise)}</span>
               </div>
             ))}

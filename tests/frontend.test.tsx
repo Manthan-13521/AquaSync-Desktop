@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ReactElement } from "react";
@@ -20,6 +20,10 @@ import { PurchasesPage } from "../src/pages/PurchasesPage";
 import { ReturnsPage } from "../src/pages/ReturnsPage";
 import { ExpensesPage } from "../src/pages/ExpensesPage";
 import { AnalyticsPage } from "../src/pages/AnalyticsPage";
+import { ManufacturingPage } from "../src/pages/ManufacturingPage";
+import { OrdersPage } from "../src/pages/OrdersPage";
+import { AccountsPage } from "../src/pages/AccountsPage";
+import { BusinessHealthPage } from "../src/pages/BusinessHealthPage";
 import { ShortcutsProvider } from "../src/lib/shortcuts";
 import { ShortcutHelpModal } from "../src/components/ShortcutHelpModal";
 import { QuickNavModal } from "../src/components/QuickNavModal";
@@ -44,6 +48,27 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => invokeMock(...args),
 }));
 
+const mockTestProfile = {
+  businessId: "biz_primary",
+  name: "AquaSync Waters",
+  slug: "aquasync-waters",
+  phone: "9876543210",
+  address: "Bengaluru",
+  gstNumber: "29AAAAA0000A1Z5",
+  invoiceDescription: "Packaged Drinking Water",
+  cgstBps: 900,
+  sgstBps: 900,
+  igstBps: 0,
+  bankName: "SBI",
+  bankBranch: "MG Road",
+  bankAccount: "12345",
+  bankIfsc: "SBIN0001",
+  theme: "dark" as const,
+  autoBackupEnabled: true,
+  backupDir: "",
+  backupRetentionDays: 30,
+};
+
 vi.mock("../src/lib/auth", () => ({
   useAuth: () => ({
     session: { token: "test_tok", username: "business", mustChangePassword: false, expiresAt: "2099-01-01" },
@@ -54,26 +79,7 @@ vi.mock("../src/lib/auth", () => ({
       dbIntegrityOk: true,
       startupWarnings: [],
     },
-    profile: {
-      businessId: "biz_primary",
-      name: "AquaSync Waters",
-      slug: "aquasync-waters",
-      phone: "9876543210",
-      address: "Bengaluru",
-      gstNumber: "29AAAAA0000A1Z5",
-      invoiceDescription: "Packaged Drinking Water",
-      cgstBps: 900,
-      sgstBps: 900,
-      igstBps: 0,
-      bankName: "SBI",
-      bankBranch: "MG Road",
-      bankAccount: "12345",
-      bankIfsc: "SBIN0001",
-      theme: "dark",
-      autoBackupEnabled: true,
-      backupDir: "",
-      backupRetentionDays: 30,
-    },
+    profile: mockTestProfile,
     theme: "dark",
     loading: false,
     login: loginMock,
@@ -937,6 +943,16 @@ describe("V1.2 Business Logic & Modules UI", () => {
           totalPages: 1,
         });
       }
+      if (cmd === "cmd_get_product_price_context") {
+        return Promise.resolve({
+          itemId: "item-fan",
+          itemName: "Ceiling Fan",
+          defaultSellPricePaise: 100000,
+          avgCostPaise: 70000,
+          lastCustomerPricePaise: 95000,
+          lastCustomerSaleDate: "2026-11-20",
+        });
+      }
       if (cmd === "cmd_post_sale_v2") return Promise.resolve({ id: "tx-sale-2" });
       if (cmd === "cmd_reverse_transaction") return Promise.resolve({ id: "tx-rev-1" });
       return Promise.resolve(null);
@@ -945,10 +961,10 @@ describe("V1.2 Business Logic & Modules UI", () => {
     wrap(<SalesPage />);
     expect(await screen.findByText("Apex Dealers")).toBeInTheDocument();
 
-    // Open New Sale Entry, pick SKU, check profit estimate, submit cmd_post_sale_v2
+    // Open New Sale Entry, pick SKU via InventorySearchSelect, check price context & profit estimate
     fireEvent.click(screen.getByText("New Sale Entry"));
-    expect(await screen.findByLabelText("Select inventory product 1")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Select inventory product 1"), { target: { value: "item-fan" } });
+    fireEvent.click(await screen.findByText("Search stock product (or leave empty for custom)"));
+    fireEvent.click(await screen.findByText("Ceiling Fan"));
     expect(await screen.findByText(/Est\. Gross Profit:/)).toBeInTheDocument();
 
     // Reverse existing sale via detail drawer + in-app confirmation modal
@@ -1047,6 +1063,328 @@ describe("V1.2 Business Logic & Modules UI", () => {
       expect(invokeMock).toHaveBeenCalledWith(
         "cmd_get_advanced_analytics",
         expect.objectContaining({ timeframe: "fy" }),
+      );
+    });
+  });
+});
+
+describe("V1.3 Complete ERP Modules & UX", () => {
+  const wrap = (node: ReactElement) => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>{node}</MemoryRouter>
+      </QueryClientProvider>,
+    );
+  };
+
+  it("renders Manufacturing, Orders, Accounts, Business Health, Stock Verification, and Settings V1.3 policy", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_boms") {
+        return Promise.resolve([
+          {
+            id: "bom-1",
+            name: "Standard Fan BOM",
+            finishedItemId: "item-fan",
+            finishedItemName: "Ceiling Fan",
+            finishedItemSku: "FAN-01",
+            finishedItemUnit: "Pcs",
+            outputQtyMilli: 1000,
+            standardLabourPaise: 5000,
+            standardOverheadPaise: 2500,
+            notes: "",
+            isActive: true,
+            estimatedMaterialCostPaise: 40000,
+            estimatedUnitCostPaise: 47500,
+            createdAt: "2026-11-30",
+            updatedAt: "2026-11-30",
+            items: [
+              {
+                id: "bc-1",
+                bomId: "bom-1",
+                materialItemId: "item-motor",
+                materialName: "Motor Core",
+                materialSku: "MTR-01",
+                materialUnit: "Pcs",
+                qtyPerBatchMilli: 1000,
+                defaultScrapPctBps: 0,
+                currentAvgCostPaise: 40000,
+                physicalStockMilli: 50000,
+                reservedStockMilli: 0,
+                availableStockMilli: 50000,
+                notes: "",
+              },
+            ],
+          },
+        ]);
+      }
+      if (cmd === "cmd_list_production_batches") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [
+            {
+              id: "item-fan",
+              name: "Ceiling Fan",
+              sku: "FAN-01",
+              category: "Fans",
+              unit: "Pcs",
+              currentStockMilli: 20000,
+              reservedStockMilli: 5000,
+              availableStockMilli: 15000,
+              minimumStockMilli: 2000,
+              version: 3,
+              updatedAt: "2026-11-30",
+              defaultSellPricePaise: 120000,
+              avgCostPaise: 70000,
+              totalStockValuePaise: 1400000,
+            },
+          ],
+          kpis: { totalProducts: 1, healthy: 1, nearMinimum: 0, lowStock: 0, outOfStock: 0, todaysConsumptionMilli: 0 },
+          total: 1,
+          page: 1,
+          limit: 200,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_list_orders") {
+        return Promise.resolve([
+          {
+            id: "ord-1",
+            orderNo: "ORD-20261130-001",
+            customerId: "c1",
+            customerName: "Ramesh Traders",
+            orderDate: "2026-11-30",
+            expectedDeliveryDate: "2026-12-05",
+            status: "CONFIRMED",
+            reserveStock: true,
+            totalAmountPaise: 240000,
+            advancePaidPaise: 50000,
+            dispatchedAmountPaise: 0,
+            notes: "",
+            createdAt: "2026-11-30",
+            updatedAt: "2026-11-30",
+            items: [],
+            dispatches: [],
+          },
+        ]);
+      }
+      if (cmd === "cmd_list_accounts") {
+        return Promise.resolve([
+          {
+            id: "acc-cash",
+            code: "1000",
+            name: "Cash in Hand",
+            accountType: "ASSET",
+            subType: "CASH",
+            isSystem: true,
+            isActive: true,
+            debitTotalPaise: 100000,
+            creditTotalPaise: 0,
+            balancePaise: 100000,
+          },
+        ]);
+      }
+      if (cmd === "cmd_get_profit_and_loss") {
+        return Promise.resolve({
+          startDate: "2026-04-01",
+          endDate: "2026-11-30",
+          salesRevenuePaise: 200000,
+          salesReturnsPaise: 0,
+          otherIncomePaise: 0,
+          netRevenuePaise: 200000,
+          cogsPaise: 120000,
+          grossProfitPaise: 80000,
+          operatingExpenses: [],
+          totalOperatingExpensesPaise: 20000,
+          netProfitPaise: 60000,
+          uncostedEntriesCount: 0,
+          gstPolicyPending: false,
+        });
+      }
+      if (cmd === "cmd_get_balance_sheet") {
+        return Promise.resolve({
+          asOfDate: "2026-11-30",
+          assets: [],
+          totalAssetsPaise: 500000,
+          liabilities: [],
+          totalLiabilitiesPaise: 100000,
+          equity: [],
+          currentNetProfitPaise: 60000,
+          totalEquityAndProfitPaise: 400000,
+          isBalanced: true,
+          differencePaise: 0,
+        });
+      }
+      if (cmd === "cmd_get_trial_balance") {
+        return Promise.resolve({
+          asOfDate: "2026-11-30",
+          rows: [],
+          totalDebitsPaise: 500000,
+          totalCreditsPaise: 500000,
+          isBalanced: true,
+        });
+      }
+      if (cmd === "cmd_get_day_book") return Promise.resolve({ data: [], total: 0, page: 1, limit: 50, totalPages: 1 });
+      if (cmd === "cmd_get_cash_flow_statement") {
+        return Promise.resolve({
+          startDate: "2026-04-01",
+          endDate: "2026-11-30",
+          cashInflowsPaise: 100000,
+          cashOutflowsPaise: 40000,
+          netCashFlowPaise: 60000,
+          cashInHandPaise: 60000,
+          bankAndUpiPaise: 0,
+          totalCashAndBankPaise: 60000,
+          breakdown: [],
+        });
+      }
+      if (cmd === "cmd_get_general_ledger") {
+        return Promise.resolve({
+          account: {
+            id: "acc-cash",
+            code: "1000",
+            name: "Cash in Hand",
+            accountType: "ASSET",
+            subType: "CASH",
+            isSystem: true,
+            isActive: true,
+            debitTotalPaise: 100000,
+            creditTotalPaise: 0,
+            balancePaise: 100000,
+          },
+          openingBalancePaise: 0,
+          closingBalancePaise: 100000,
+          lines: [],
+        });
+      }
+      if (cmd === "cmd_list_health_issues") {
+        return Promise.resolve([
+          {
+            id: "hi-1",
+            scanId: "scan-1",
+            ruleCode: "LOW_STOCK_ITEM",
+            severity: "WARNING",
+            title: "Low stock alert",
+            whatHappened: "Motor Core is below minimum threshold.",
+            whyItMatters: "Production may stop cleanly if replenishment slips.",
+            howToResolve: "Create a supplier purchase entry.",
+            entityType: "INVENTORY",
+            entityId: "item-motor",
+            navRoute: "/stock",
+            status: "OPEN",
+            detectedAt: "2026-11-30",
+          },
+        ]);
+      }
+      if (cmd === "cmd_get_health_rules") {
+        return Promise.resolve({
+          unusualExpenseMultiplierBps: 25000,
+          unusualExpenseAbsPaise: 1000000,
+          lowMarginThresholdBps: 500,
+          duplicateWindowDays: 7,
+          scanOnStartup: true,
+          updatedAt: "2026-11-30",
+        });
+      }
+      if (cmd === "cmd_run_business_health_scan") {
+        return Promise.resolve({
+          scanId: "scan-2",
+          scannedAt: "2026-11-30T10:05:00Z",
+          healthScore: 95,
+          criticalCount: 0,
+          warningCount: 1,
+          infoCount: 0,
+          openCount: 1,
+          issues: [
+            {
+              id: "hi-1",
+              scanId: "scan-2",
+              ruleCode: "LOW_STOCK_ITEM",
+              severity: "WARNING",
+              title: "Low stock alert",
+              whatHappened: "Motor Core is below minimum threshold.",
+              whyItMatters: "Production may stop cleanly if replenishment slips.",
+              howToResolve: "Create a supplier purchase entry.",
+              entityType: "INVENTORY",
+              entityId: "item-motor",
+              navRoute: "/stock",
+              status: "OPEN",
+              detectedAt: "2026-11-30",
+            },
+          ],
+        });
+      }
+      if (cmd === "cmd_list_stock_verifications") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "cmd_list_parties") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 100, totalPages: 1 });
+      }
+      if (cmd === "cmd_list_backups") return Promise.resolve([]);
+      if (cmd === "cmd_get_diagnostics") {
+        return Promise.resolve({
+          sqliteVersion: "3.46.0",
+          schemaVersion: 6,
+          journalMode: "wal",
+          quickCheckOk: true,
+          dbSizeBytes: 1024,
+          customersCount: 1,
+          transactionsCount: 1,
+          inventoryItemsCount: 1,
+          balanceMismatches: 0,
+        });
+      }
+      if (cmd === "cmd_list_agent_sessions") return Promise.resolve([]);
+      if (cmd === "cmd_get_shortcut_preferences") return Promise.resolve([]);
+      if (cmd === "cmd_update_business_profile") return Promise.resolve({});
+      return Promise.resolve(null);
+    });
+
+    wrap(<ManufacturingPage />);
+    expect(await screen.findByText(/Manufacturing \(Make Products\)/)).toBeInTheDocument();
+    expect(await screen.findByText(/Standard Fan BOM/)).toBeInTheDocument();
+
+    cleanup();
+    wrap(<OrdersPage />);
+    expect(await screen.findByText(/Orders & Delivery/)).toBeInTheDocument();
+    expect(await screen.findByText("ORD-20261130-001")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("New Customer Order"));
+    expect(await screen.findByText(/Order Products/)).toBeInTheDocument();
+
+    cleanup();
+    wrap(<AccountsPage />);
+    expect(await screen.findByText(/Accounts & Financial Books/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Balance Sheet"));
+    expect(await screen.findByText(/Assets = Liabilities \+ Equity/)).toBeInTheDocument();
+
+    cleanup();
+    wrap(<BusinessHealthPage />);
+    expect(await screen.findByText("Business Health Check")).toBeInTheDocument();
+    expect(await screen.findByText("Low stock alert")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Scan Now"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_run_business_health_scan", expect.any(Object));
+    });
+
+    cleanup();
+    wrap(<StockPage />);
+    expect(await screen.findByText(/Physical Verification/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Physical Verification"));
+    fireEvent.click(await screen.findByText("+ Add product to count..."));
+    fireEvent.click(await screen.findByText("Ceiling Fan"));
+    expect(await screen.findByPlaceholderText(/Verification notes/)).toBeInTheDocument();
+
+    cleanup();
+    wrap(<SettingsPage />);
+    const negToggle = await screen.findByLabelText(/Allow selling items with insufficient stock/);
+    fireEvent.click(negToggle);
+    fireEvent.submit(screen.getByText("Save Settings").closest("form")!);
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_update_business_profile",
+        expect.objectContaining({ input: expect.objectContaining({ allowNegativeStock: true }) }),
       );
     });
   });

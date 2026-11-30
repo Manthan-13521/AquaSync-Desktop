@@ -24,6 +24,11 @@ import {
   Building2,
   RotateCcw,
   Receipt,
+  Factory,
+  ClipboardCheck,
+  BookOpen,
+  Activity,
+  ChevronDown,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../lib/auth";
@@ -37,34 +42,43 @@ const NAV_GROUPS = [
     items: [{ to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, shortcutId: "dashboard" }],
   },
   {
-    group: "Business",
+    group: "Sales & Orders",
     items: [
       { to: "/customers", label: "Customers", icon: Users, shortcutId: "customer_search" },
+      { to: "/orders", label: "Orders", icon: ClipboardCheck, shortcutId: "" },
       { to: "/sales", label: "Sales", icon: ShoppingCart, shortcutId: "new_sale" },
+      { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },
+      { to: "/returns", label: "Returns", icon: RotateCcw, shortcutId: "" },
+    ],
+  },
+  {
+    group: "Stock & Making",
+    items: [
+      { to: "/manufacturing", label: "Manufacturing", icon: Factory, shortcutId: "" },
+      { to: "/stock", label: "Stock", icon: Package, shortcutId: "stock_entry" },
       { to: "/purchases", label: "Purchases", icon: Truck, shortcutId: "new_purchase" },
       { to: "/suppliers", label: "Suppliers", icon: Building2, shortcutId: "" },
-      { to: "/payments", label: "Payments", icon: CreditCard, shortcutId: "new_payment" },
     ],
   },
   {
-    group: "Operations",
+    group: "Workers & Costs",
     items: [
-      { to: "/stock", label: "Stock", icon: Package, shortcutId: "stock_entry" },
-      { to: "/returns", label: "Returns", icon: RotateCcw, shortcutId: "" },
       { to: "/expenses", label: "Expenses", icon: Receipt, shortcutId: "" },
-      { to: "/labour", label: "Labour", icon: HardHat, shortcutId: "labour_entry" },
+      { to: "/labour", label: "Workers", icon: HardHat, shortcutId: "labour_entry" },
     ],
   },
   {
-    group: "Documents & Reports",
+    group: "Books & Reports",
     items: [
+      { to: "/accounts", label: "Accounts", icon: BookOpen, shortcutId: "" },
       { to: "/invoice", label: "Invoices", icon: FileText, shortcutId: "invoice" },
       { to: "/analytics", label: "Analytics", icon: BarChart3, shortcutId: "" },
     ],
   },
   {
-    group: "Management",
+    group: "System & Checks",
     items: [
+      { to: "/health", label: "Business Health", icon: Activity, shortcutId: "" },
       { to: "/approvals", label: "Approvals", icon: ShieldCheck, shortcutId: "" },
       { to: "/settings", label: "Settings", icon: Settings, shortcutId: "" },
     ],
@@ -83,6 +97,7 @@ export function AppShell({
   const { status, profile, theme, applyTheme, logout } = useAuth();
   const { getKeyFor, setHelpOpen } = useShortcuts();
   const [collapsed, setCollapsed] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [localCalc, setLocalCalc] = useState(false);
   const showCalc = calcOpen ?? localCalc;
   const toggleCalc = onToggleCalc ?? (() => setLocalCalc((s) => !s));
@@ -100,6 +115,23 @@ export function AppShell({
     refetchInterval: 15000,
   });
   const pendingCount = pendingQuery.data ?? 0;
+
+  const healthPulseQuery = useQuery({
+    queryKey: ["quick-health-pulse"],
+    queryFn: async () => {
+      try {
+        return await ipc.runQuickHealthPulse();
+      } catch {
+        return null;
+      }
+    },
+    refetchInterval: 30000,
+  });
+  const healthAlertCount =
+    (healthPulseQuery.data?.criticalCount ?? 0) + (healthPulseQuery.data?.warningCount ?? 0);
+  const gstPolicyPending =
+    profile?.gstRegistrationType === "PENDING_CONFIRMATION" ||
+    profile?.gstPriceMode === "PENDING_CONFIRMATION";
 
   const toggleTheme = () => {
     const next = theme === "dark" ? "light" : "dark";
@@ -135,43 +167,61 @@ export function AppShell({
           </button>
         </div>
 
-        <nav className="flex-1 p-2.5 space-y-3 overflow-y-auto custom-scrollbar">
-          {NAV_GROUPS.map(({ group, items }) => (
-            <div key={group} className="space-y-0.5">
-              {!collapsed && (
-                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted/70">
-                  {group}
-                </div>
-              )}
-              {items.map(({ to, label, icon: Icon, shortcutId }) => {
-                const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
-                return (
-                  <NavLink
-                    key={to}
-                    to={to}
-                    title={keyHint ? `${label} (${keyHint})` : label}
-                    className={({ isActive }) =>
-                      `flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-sm font-medium transition-colors ${
-                        isActive
-                          ? "bg-sidebar-accent text-brand"
-                          : "text-muted hover:text-foreground hover:bg-surface-hover"
-                      }`
+        <nav className="flex-1 p-2.5 space-y-2.5 overflow-y-auto custom-scrollbar">
+          {NAV_GROUPS.map(({ group, items }) => {
+            const isGroupCollapsed = Boolean(collapsedGroups[group]) && !collapsed;
+            return (
+              <div key={group} className="space-y-0.5">
+                {!collapsed && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCollapsedGroups((prev) => ({ ...prev, [group]: !prev[group] }))
                     }
+                    className="w-full px-3 py-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-muted/70 hover:text-foreground"
                   >
-                    <span className="flex items-center gap-3 min-w-0">
-                      <Icon className="w-4 h-4 shrink-0" />
-                      {!collapsed && <span className="truncate">{label}</span>}
-                    </span>
-                    {!collapsed && to === "/approvals" && pendingCount > 0 && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500 text-black font-bold">
-                        {pendingCount}
-                      </span>
-                    )}
-                  </NavLink>
-                );
-              })}
-            </div>
-          ))}
+                    <span>{group}</span>
+                    <ChevronDown
+                      className={`w-3 h-3 transition-transform ${isGroupCollapsed ? "-rotate-90" : ""}`}
+                    />
+                  </button>
+                )}
+                {!isGroupCollapsed &&
+                  items.map(({ to, label, icon: Icon, shortcutId }) => {
+                    const keyHint = shortcutId ? getKeyFor(shortcutId) : "";
+                    return (
+                      <NavLink
+                        key={to}
+                        to={to}
+                        title={keyHint ? `${label} (${keyHint})` : label}
+                        className={({ isActive }) =>
+                          `flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl text-sm font-medium transition-colors ${
+                            isActive
+                              ? "bg-sidebar-accent text-brand"
+                              : "text-muted hover:text-foreground hover:bg-surface-hover"
+                          }`
+                        }
+                      >
+                        <span className="flex items-center gap-3 min-w-0">
+                          <Icon className="w-4 h-4 shrink-0" />
+                          {!collapsed && <span className="truncate">{label}</span>}
+                        </span>
+                        {!collapsed && to === "/approvals" && pendingCount > 0 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500 text-black font-bold">
+                            {pendingCount}
+                          </span>
+                        )}
+                        {!collapsed && to === "/health" && healthAlertCount > 0 && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-rose-500 text-white font-bold">
+                            {healthAlertCount}
+                          </span>
+                        )}
+                      </NavLink>
+                    );
+                  })}
+              </div>
+            );
+          })}
         </nav>
 
         <div className="p-2.5 border-t border-sidebar-border space-y-1">
@@ -205,7 +255,16 @@ export function AppShell({
                 className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/20 hover:bg-amber-500/20"
               >
                 <AlertTriangle className="w-3.5 h-3.5" />
-                Default PIN active — change password in Settings
+                Default PIN active — change PIN in Settings
+              </NavLink>
+            )}
+            {gstPolicyPending && (
+              <NavLink
+                to="/settings"
+                className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/20 hover:bg-sky-500/20"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Confirm GST Settings
               </NavLink>
             )}
           </div>

@@ -13,6 +13,14 @@ Every command outputs structured JSON (`{ ok, command, appVersion, schemaVersion
 ## Read-Only Bounded Queries
 - `aquasync-agent dashboard`
 - `aquasync-agent profit summary [--timeframe 7d|30d|yearly|fy]`
+- `aquasync-agent accounts trial-balance [--as-of YYYY-MM-DD]`
+- `aquasync-agent accounts pnl [--start YYYY-MM-DD --end YYYY-MM-DD]`
+- `aquasync-agent accounts balance-sheet [--as-of YYYY-MM-DD]`
+- `aquasync-agent orders list [--status <STATUS>] [--customer-id <ID>] [--limit 25]`
+- `aquasync-agent production list [--status <STATUS>] [--limit 25]`
+- `aquasync-agent production boms`
+- `aquasync-agent health scan`
+- `aquasync-agent price-context --item-id <ID> [--customer-id <ID>]`
 - `aquasync-agent customers search --name "<q>" [--phone "<p>"] [--has-due] [--page 1 --limit 20]`
 - `aquasync-agent customers get --id <CUSTOMER_ID>`
 - `aquasync-agent customers ledger --id <CUSTOMER_ID> [--page 1 --limit 25]`
@@ -31,7 +39,8 @@ Every command outputs structured JSON (`{ ok, command, appVersion, schemaVersion
 ## Proposal Lifecycle (Permitted Operations)
 Allowed `operation.type` tags:
 `create_customer`, `update_customer`, `create_sale`, `create_payment`, `create_purchase`,
-`create_sales_return`, `create_purchase_return`, `create_expense`, `attach_receipt`,
+`create_sales_return`, `create_purchase_return`, `create_expense`, `create_order`,
+`create_production_batch`, `attach_receipt`,
 `create_inventory_item`, `update_inventory_item`, `stock_in`, `stock_out`, `archive_inventory_item`,
 `create_labour_staff`, `update_labour_staff`, `archive_labour_staff`, `mark_attendance`,
 `pay_labour`, `update_advance`, `create_vehicle`, `compensating_reversal`.

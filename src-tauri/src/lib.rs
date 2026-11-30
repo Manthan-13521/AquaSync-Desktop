@@ -13,8 +13,8 @@ pub mod storage;
 
 use crate::models::*;
 use crate::services::{
-    analytics, business, customers, engine, expenses, exports, inventory, labour, ledger,
-    parse_tx_date,
+    accounting, analytics, business, customers, engine, expenses, exports, health, inventory,
+    labour, ledger, manufacturing, orders, parse_tx_date, pricing, stock_verify,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -1441,6 +1441,551 @@ fn cmd_get_next_invoice_number(
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// V1.3 — ACCOUNTING, MANUFACTURING, PRICE CONTEXT, ORDERS, STOCK VERIFY, HEALTH
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[tauri::command]
+fn cmd_list_accounts(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<accounting::AccountRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::list_accounts(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_account(
+    token: String,
+    input: accounting::CreateAccountInput,
+    state: tauri::State<AppState>,
+) -> Result<accounting::AccountRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::create_account(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_post_manual_journal(
+    token: String,
+    input: accounting::ManualJournalInput,
+    state: tauri::State<AppState>,
+) -> Result<String, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::post_manual_journal(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_day_book(
+    token: String,
+    filter: accounting::DayBookFilter,
+    state: tauri::State<AppState>,
+) -> Result<accounting::DayBookResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_day_book(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_general_ledger(
+    token: String,
+    account_id: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<accounting::GeneralLedgerResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_general_ledger(conn, &account_id, start_date.as_deref(), end_date.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_trial_balance(
+    token: String,
+    as_of_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<accounting::TrialBalanceResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_trial_balance(conn, as_of_date.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_profit_and_loss(
+    token: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<accounting::ProfitAndLossStatement, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_profit_and_loss(conn, start_date.as_deref(), end_date.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_balance_sheet(
+    token: String,
+    as_of_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<accounting::BalanceSheetStatement, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_balance_sheet(conn, as_of_date.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_cash_flow_statement(
+    token: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<accounting::CashFlowStatement, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            accounting::get_cash_flow_statement(conn, start_date.as_deref(), end_date.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_bom(
+    token: String,
+    input: manufacturing::CreateBomInput,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::BomRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::create_bom(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_bom(
+    token: String,
+    input: manufacturing::UpdateBomInput,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::BomRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::update_bom(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_archive_bom(
+    token: String,
+    bom_id: String,
+    state: tauri::State<AppState>,
+) -> Result<(), String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::archive_bom(conn, &bom_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_boms(
+    token: String,
+    include_inactive: Option<bool>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<manufacturing::BomRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::list_boms(conn, include_inactive.unwrap_or(false))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_bom_detail(
+    token: String,
+    bom_id: String,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::BomRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::get_bom_detail(conn, &bom_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_check_bom_availability(
+    token: String,
+    bom_id: String,
+    planned_qty_milli: i64,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::BomAvailabilityCheck, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::check_bom_availability(conn, &bom_id, planned_qty_milli)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_production_batch(
+    token: String,
+    input: manufacturing::CreateProductionBatchInput,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::ProductionBatchRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::create_production_batch(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_complete_production_batch(
+    token: String,
+    input: manufacturing::CompleteProductionBatchInput,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::ProductionBatchRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::complete_production_batch(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reverse_production_batch(
+    token: String,
+    batch_id: String,
+    reason: String,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::ProductionBatchRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::reverse_production_batch(conn, &batch_id, &reason)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_production_batches(
+    token: String,
+    status_filter: Option<String>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<manufacturing::ProductionBatchRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::list_production_batches(conn, status_filter.as_deref(), limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_production_batch_detail(
+    token: String,
+    batch_id: String,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::ProductionBatchRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            manufacturing::get_production_batch_detail(conn, &batch_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_product_price_context(
+    token: String,
+    customer_id: Option<String>,
+    item_id: String,
+    state: tauri::State<AppState>,
+) -> Result<pricing::ProductPriceContext, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            pricing::get_product_price_context(conn, customer_id.as_deref(), &item_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_order(
+    token: String,
+    input: orders::CreateOrderInput,
+    state: tauri::State<AppState>,
+) -> Result<orders::OrderRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::create_order(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_dispatch_order(
+    token: String,
+    input: orders::DispatchOrderInput,
+    state: tauri::State<AppState>,
+) -> Result<orders::OrderRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::dispatch_order(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_confirm_order_delivery(
+    token: String,
+    order_id: String,
+    state: tauri::State<AppState>,
+) -> Result<orders::OrderRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::confirm_order_delivery(conn, &order_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_cancel_order(
+    token: String,
+    input: orders::CancelOrderInput,
+    state: tauri::State<AppState>,
+) -> Result<orders::OrderRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::cancel_order(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_orders(
+    token: String,
+    status_filter: Option<String>,
+    customer_id: Option<String>,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<orders::OrderRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::list_orders(conn, status_filter.as_deref(), customer_id.as_deref(), limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_order_detail(
+    token: String,
+    order_id: String,
+    state: tauri::State<AppState>,
+) -> Result<orders::OrderRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            orders::get_order_detail(conn, &order_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_stock_verification(
+    token: String,
+    input: stock_verify::CreateStockVerificationInput,
+    state: tauri::State<AppState>,
+) -> Result<stock_verify::StockVerificationRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            stock_verify::create_stock_verification(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_apply_stock_verification(
+    token: String,
+    verification_id: String,
+    authorized_by_owner: bool,
+    state: tauri::State<AppState>,
+) -> Result<stock_verify::StockVerificationRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            stock_verify::apply_stock_verification(conn, &verification_id, authorized_by_owner)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_reject_stock_verification(
+    token: String,
+    verification_id: String,
+    state: tauri::State<AppState>,
+) -> Result<stock_verify::StockVerificationRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            stock_verify::reject_stock_verification(conn, &verification_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_stock_verifications(
+    token: String,
+    limit: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<stock_verify::StockVerificationRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            stock_verify::list_stock_verifications(conn, limit)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_stock_verification_detail(
+    token: String,
+    verification_id: String,
+    state: tauri::State<AppState>,
+) -> Result<stock_verify::StockVerificationRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            stock_verify::get_stock_verification_detail(conn, &verification_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_get_health_rules(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<health::HealthRulesConfig, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::get_health_rules(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_health_rules(
+    token: String,
+    input: health::UpdateHealthRulesInput,
+    state: tauri::State<AppState>,
+) -> Result<health::HealthRulesConfig, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::update_health_rules(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_run_business_health_scan(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<health::BusinessHealthScanResult, String> {
+    let bdir = state.paths.backups_dir.clone();
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::run_business_health_scan(conn, Some(&bdir))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_run_quick_health_pulse(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<health::QuickHealthPulse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::run_quick_post_write_checks(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_health_issues(
+    token: String,
+    status_filter: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<health::BusinessHealthIssue>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::list_health_issues(conn, status_filter.as_deref())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_health_issue_status(
+    token: String,
+    issue_id: String,
+    status: String,
+    state: tauri::State<AppState>,
+) -> Result<health::BusinessHealthIssue, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            health::update_health_issue_status(conn, &issue_id, &status)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1574,6 +2119,45 @@ pub fn run() {
             cmd_list_labour_advance_entries,
             cmd_generate_linked_invoice_pdf,
             cmd_get_next_invoice_number,
+            // V1.3 Accounting, Manufacturing, Price History, Orders, Stock Verification & Health
+            cmd_list_accounts,
+            cmd_create_account,
+            cmd_post_manual_journal,
+            cmd_get_day_book,
+            cmd_get_general_ledger,
+            cmd_get_trial_balance,
+            cmd_get_profit_and_loss,
+            cmd_get_balance_sheet,
+            cmd_get_cash_flow_statement,
+            cmd_create_bom,
+            cmd_update_bom,
+            cmd_archive_bom,
+            cmd_list_boms,
+            cmd_get_bom_detail,
+            cmd_check_bom_availability,
+            cmd_create_production_batch,
+            cmd_complete_production_batch,
+            cmd_reverse_production_batch,
+            cmd_list_production_batches,
+            cmd_get_production_batch_detail,
+            cmd_get_product_price_context,
+            cmd_create_order,
+            cmd_dispatch_order,
+            cmd_confirm_order_delivery,
+            cmd_cancel_order,
+            cmd_list_orders,
+            cmd_get_order_detail,
+            cmd_create_stock_verification,
+            cmd_apply_stock_verification,
+            cmd_reject_stock_verification,
+            cmd_list_stock_verifications,
+            cmd_get_stock_verification_detail,
+            cmd_get_health_rules,
+            cmd_update_health_rules,
+            cmd_run_business_health_scan,
+            cmd_run_quick_health_pulse,
+            cmd_list_health_issues,
+            cmd_update_health_issue_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AquaSync Business Desktop");

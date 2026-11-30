@@ -25,5 +25,9 @@ Preserve all V1 calculations in integer `i64` paise (`₹1 = 100`) and milli-uni
    - Attendance snapshots `daily_rate_snapshot_paise` per day so future salary edits do not rewrite past payroll. Half-day rounding uses `(rate + 1) / 2`.
 6. **GST Tax Rates:**
    - Stored in integer basis points (`9% = 900`, `18% = 1800`): `tax_paise = (taxable_paise * rate_bps + 5000) / 10000`.
-7. **Corrections:**
-   - Never hard-delete committed transactions. Use `compensating_reversal` pointing to `originalTransactionId` (duplicate reversals are blocked and reversed rows are excluded from revenue/profit analytics).
+7. **Corrections & Double-Entry GL (V1.3):**
+   - Every transaction, order advance, manufacturing batch, physical stock adjustment, labour payment, and operating expense automatically writes balanced Double-Entry GL journal rows (`SUM(debit_paise) == SUM(credit_paise)`).
+   - Selling price defaults to `inventory_items.default_sell_price_paise`, shows the latest customer-specific actual price from history without overriding product defaults, and warns on below-cost prices without dealer/bulk price rules.
+   - Manufacturing transfers value strictly from consumed materials (`ACC_INVENTORY` -> `ACC_WIP`) and capitalized conversion costs into finished products without creating artificial sales revenue or profit.
+   - Confirmed orders reserve `inventory_items.reserved_stock_milli` so unreserved sales cannot oversell committed stock.
+   - Never hard-delete committed transactions, expenses, or production batches. Use `compensating_reversal` pointing to `originalTransactionId` (duplicate reversals are blocked and reversed rows are excluded from revenue/profit analytics and GL balances).

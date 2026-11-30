@@ -1,4 +1,4 @@
-# Database Data Dictionary (Schema v5)
+# Database Data Dictionary (Schema v6)
 
 All monetary columns ending in `_paise` store `INTEGER` paise (`₹1.00 = 100`).
 All quantity columns ending in `_milli` store `INTEGER` milli-units (`1.000 = 1000`).
@@ -26,3 +26,10 @@ All tax rates ending in `_bps` store `INTEGER` basis points (`1% = 100 bps`).
 - `proposal_approvals`: Single-use owner approval binding (`id`, `batch_id`, `approved_item_ids_json`, `bound_content_sha256`, `bound_db_instance_id`, `bound_preconditions_json`, `approved_by_account_id`, `expires_at`, `consumed_at`, `revoked_at`).
 - `ai_audit_events`: Immutable indexed AI/proposal lifecycle log (`before_json`, `after_json`, `proposal_snapshot_sha256`, `attachment_refs_json`, `reversal_of_id`, `approved_at`, `executed_at`).
 - `keyboard_shortcuts`: Owner shortcut key overrides (`action_id`, `keys`).
+
+## V1.3 Tables (`006_v1_3_erp_core.sql`)
+- `accounts`, `journal_entries`, `journal_lines`: Double-Entry Chart of Accounts & immutable balanced General Ledger powering Trial Balance, P&L, Balance Sheet, Cash Flow, and Day Book.
+- `boms`, `bom_items`, `production_batches`, `production_consumptions`: Reusable Bills of Materials, material availability, WIP, finished goods costing, wastage/scrap, and `ABSORBED_INTERNAL | CASH_PAID_DIRECT | ACCRUED_LABOUR` wage sources.
+- `orders`, `order_items`, `order_dispatches`, `order_dispatch_items`: Customer orders, `inventory_items.reserved_stock_milli` reservations, advance deposits, partial/full dispatches, and delivery confirmation.
+- `stock_verifications`, `stock_verification_items`: Concurrency-guarded physical stock counts (`system_version_at_count`) with owner authorization and GL variance posting.
+- `business_health_rules`, `business_health_issues`: Deterministic offline accounting/operational anomaly rules and explainable issue records (`CRITICAL | WARNING | INFO`).

@@ -543,26 +543,32 @@ pub fn archive_labour_staff(conn: &Connection, labour_id: &str) -> AppResult<()>
 }
 
 pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    pay_labour_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn pay_labour_in_tx(tx: &Connection, input: PayLabourInput) -> AppResult<()> {
     if input.amount_paise <= 0 {
         return Err(AppError::Validation(
             "Payment amount must be positive".into(),
         ));
     }
-    let exists: bool = conn.query_row(
-        "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
-        [&input.labour_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
+    let staff_name: Option<String> = tx
+        .query_row(
+            "SELECT name FROM labour_staff WHERE id = ?1 AND is_active = 1",
+            [&input.labour_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(staff_name) = staff_name else {
         return Err(AppError::NotFound("Active labour staff not found".into()));
-    }
+    };
 
-    let paid_at = match input.paid_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(d) => {
-            parse_date_key(d)?;
-            d.to_string()
-        }
-        None => ist_today_str(),
+    let (paid_at, paid_epoch_ms) = match input.paid_at.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => crate::services::parse_tx_date(Some(d))?,
+        None => crate::services::parse_tx_date(None)?,
     };
     let notes = input
         .notes
@@ -574,12 +580,12 @@ pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
 
-    conn.execute(
-        "INSERT INTO labour_payments (id, labour_id, amount_paise, notes, paid_at, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    tx.execute(
+        "INSERT INTO labour_payments (id, labour_id, amount_paise, notes, paid_at, payment_method, is_reversed, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'cash', 0, ?6)",
         params![id, input.labour_id, input.amount_paise, notes, paid_at, now_str],
     )?;
-    conn.execute(
+    tx.execute(
         "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
          VALUES ('LABOUR_PAID', 'labour_payments', ?1, ?2, ?3)",
         params![
@@ -588,6 +594,32 @@ pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
             now_str
         ],
     )?;
+
+    crate::services::accounting::post_journal_entry_in_tx(
+        tx,
+        crate::services::accounting::PostJournalInput {
+            entry_date: paid_at,
+            entry_date_epoch_ms: paid_epoch_ms,
+            source_type: "LABOUR_PAYMENT".into(),
+            source_id: Some(id.clone()),
+            narration: format!("Worker wage paid — {}", staff_name),
+            is_complete_cost: true,
+            idempotency_key: Some(format!("gl_lab_{}", id)),
+            lines: vec![
+                crate::services::accounting::JournalLineInput::debit(
+                    crate::services::accounting::ACC_DIRECT_LABOUR,
+                    None,
+                    input.amount_paise,
+                ),
+                crate::services::accounting::JournalLineInput::credit(
+                    crate::services::accounting::ACC_CASH,
+                    None,
+                    input.amount_paise,
+                ),
+            ],
+        },
+    )?;
+
     Ok(())
 }
 
@@ -656,6 +688,33 @@ pub fn add_labour_advance_entry(
          ON CONFLICT(labour_id, month) DO UPDATE SET amount_paise = excluded.amount_paise, updated_at = excluded.updated_at",
         params![sum_id, input.labour_id, year_month, month_sum, now_str],
     )?;
+
+    let cash_acc = crate::services::accounting::cash_or_bank_account(Some(&method));
+    crate::services::accounting::post_journal_entry_in_tx(
+        &tx,
+        crate::services::accounting::PostJournalInput {
+            entry_date: entry_date.clone(),
+            entry_date_epoch_ms: entry_epoch_ms,
+            source_type: "LABOUR_ADVANCE".into(),
+            source_id: Some(id.clone()),
+            narration: format!("Worker advance — {}", staff_name),
+            is_complete_cost: true,
+            idempotency_key: Some(format!("gl_adv_{}", id)),
+            lines: vec![
+                crate::services::accounting::JournalLineInput::debit(
+                    crate::services::accounting::ACC_STAFF_ADVANCE,
+                    None,
+                    input.amount_paise,
+                ),
+                crate::services::accounting::JournalLineInput::credit(
+                    cash_acc,
+                    None,
+                    input.amount_paise,
+                ),
+            ],
+        },
+    )?;
+
     tx.commit()?;
 
     Ok(LabourAdvanceEntryRecord {
@@ -723,13 +782,20 @@ pub fn list_labour_advance_entries(
 
 /// Legacy monthly advance setter preserved for V1/V1.1 compatibility, synced cleanly with `labour_advance_entries`.
 pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    update_advance_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn update_advance_in_tx(tx: &Connection, input: UpdateAdvanceInput) -> AppResult<()> {
     if input.amount_paise < 0 {
         return Err(AppError::Validation(
             "Advance amount cannot be negative".into(),
         ));
     }
     let (_, _, month_key) = validate_month_key(&input.month)?;
-    let exists: bool = conn.query_row(
+    let exists: bool = tx.query_row(
         "SELECT COUNT(*) > 0 FROM labour_staff WHERE id = ?1 AND is_active = 1",
         [&input.labour_id],
         |r| r.get(0),
@@ -740,23 +806,30 @@ pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult
 
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
-    conn.execute(
+    tx.execute(
         "INSERT INTO labour_advances (id, labour_id, month, amount_paise, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(labour_id, month) DO UPDATE SET amount_paise = excluded.amount_paise, updated_at = excluded.updated_at",
         params![id, input.labour_id, month_key, input.amount_paise, now_str],
     )?;
 
-    // Synchronize labour_advance_entries for this month cleanly
-    conn.execute(
+    // Reverse any prior monthly adjustment journal and synchronize cleanly inside TX
+    let prev_month_sum: i64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
+            params![input.labour_id, month_key],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    tx.execute(
         "DELETE FROM labour_advance_entries WHERE staff_id = ?1 AND year_month = ?2",
         params![input.labour_id, month_key],
     )?;
+    let entry_date = format!("{month_key}-01");
+    let (_, entry_epoch) = parse_tx_date(Some(&entry_date))?;
     if input.amount_paise > 0 {
-        let entry_date = format!("{month_key}-01");
-        let (_, entry_epoch) = parse_tx_date(Some(&entry_date))?;
         let eid = uuid::Uuid::new_v4().to_string();
-        conn.execute(
+        tx.execute(
             "INSERT INTO labour_advance_entries (
                 id, staff_id, entry_date, entry_date_epoch_ms, year_month,
                 amount_paise, payment_method, notes, created_at, updated_at
@@ -770,6 +843,32 @@ pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult
                 input.amount_paise,
                 now_str
             ],
+        )?;
+    }
+    let adv_delta = input.amount_paise - prev_month_sum;
+    if adv_delta != 0 {
+        let abs_delta = adv_delta.abs();
+        let uid = uuid::Uuid::new_v4().to_string();
+        let (dr, cr) = if adv_delta > 0 {
+            (crate::services::accounting::ACC_STAFF_ADVANCE, crate::services::accounting::ACC_CASH)
+        } else {
+            (crate::services::accounting::ACC_CASH, crate::services::accounting::ACC_STAFF_ADVANCE)
+        };
+        crate::services::accounting::post_journal_entry_in_tx(
+            tx,
+            crate::services::accounting::PostJournalInput {
+                entry_date,
+                entry_date_epoch_ms: entry_epoch,
+                source_type: "LABOUR_ADVANCE".into(),
+                source_id: Some(format!("{}_{}", input.labour_id, month_key)),
+                narration: format!("Worker advance adjustment ({})", month_key),
+                is_complete_cost: true,
+                idempotency_key: Some(format!("gl_adv_upd_{}", uid)),
+                lines: vec![
+                    crate::services::accounting::JournalLineInput::debit(dr, None, abs_delta),
+                    crate::services::accounting::JournalLineInput::credit(cr, None, abs_delta),
+                ],
+            },
         )?;
     }
 

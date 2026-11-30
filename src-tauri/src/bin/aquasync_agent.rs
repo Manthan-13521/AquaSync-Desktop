@@ -15,7 +15,10 @@ use aquasync_business_desktop_lib::models::{
 use aquasync_business_desktop_lib::proposals::{
     self, CreateProposalBatchInput,
 };
-use aquasync_business_desktop_lib::services::{analytics, customers, expenses, inventory, labour, ledger};
+use aquasync_business_desktop_lib::services::{
+    accounting, analytics, customers, expenses, health, inventory, labour, ledger,
+    manufacturing, orders, pricing,
+};
 use chrono::Utc;
 use rusqlite::Connection;
 use serde::Serialize;
@@ -25,9 +28,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const EXPECTED_SCHEMA_VERSION: i64 = 5;
+const EXPECTED_SCHEMA_VERSION: i64 = 6;
 
-const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.2 — Runtime Agent Guide
+const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.3 — Runtime Agent Guide
 
 ## Hard Safety Rules
 1. Never invent, extrapolate, or silently alter unreadable/ambiguous handwritten values. Mark them in `uncertainFields` so the owner verifies inside AquaSync UI.
@@ -570,6 +573,75 @@ fn dispatch_db_command(
             auth::require_agent_session(conn, &tok, "read")?;
             let stats = analytics::get_dashboard_stats(conn)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), stats);
+        }
+        ["accounts", "trial-balance"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let as_of = parsed.flags.get("as-of").map(String::as_str);
+            let res = accounting::get_trial_balance(conn, as_of)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["accounts", "pnl"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let start = parsed.flags.get("start").map(String::as_str);
+            let end = parsed.flags.get("end").map(String::as_str);
+            let res = accounting::get_profit_and_loss(conn, start, end)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["accounts", "balance-sheet"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let as_of = parsed.flags.get("as-of").map(String::as_str);
+            let res = accounting::get_balance_sheet(conn, as_of)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["orders", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let status = parsed.flags.get("status").map(String::as_str);
+            let cid = parsed.flags.get("customer-id").map(String::as_str);
+            let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(25).clamp(1, 100);
+            let res = orders::list_orders(conn, status, cid, Some(limit))?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["production", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let status = parsed.flags.get("status").map(String::as_str);
+            let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(25).clamp(1, 100);
+            let res = manufacturing::list_production_batches(conn, status, Some(limit))?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["production", "boms"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let res = manufacturing::list_boms(conn, false)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["health", "scan"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let res = health::list_health_issues(conn, None)?;
+            let pulse = health::run_quick_post_write_checks(conn)?;
+            emit_ok(
+                cmd_joined,
+                Some(schema_ver),
+                Some(db_id.to_string()),
+                Some(&paths.data_dir),
+                serde_json::json!({ "pulse": pulse, "issues": res }),
+            );
+        }
+        ["price-context"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let item_id = parsed
+                .flags
+                .get("item-id")
+                .ok_or_else(|| AppError::Validation("--item-id <ITEM_ID> is required".into()))?;
+            let cid = parsed.flags.get("customer-id").map(String::as_str);
+            let res = pricing::get_product_price_context(conn, cid, item_id)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
         }
         ["profit", "summary"] => {
             let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;

@@ -463,6 +463,7 @@ pub fn compute_customer_financials(conn: &Connection, customer_id: &str) -> AppR
                 COALESCE(SUM(paid_amount_paise), 0)
          FROM transactions
          WHERE customer_id = ?1
+           AND is_reversed = 0 AND doc_kind != 'REVERSAL'
          GROUP BY category, transaction_type",
     )?;
     let mut product_sent: i64 = 0;
@@ -600,6 +601,7 @@ pub fn count_balance_mismatches(conn: &Connection) -> AppResult<i64> {
                                   WHEN category='PURCHASE' AND transaction_type='purchase_out' THEN amount_paise ELSE 0 END), 0) AS sup_paid,
                 COALESCE(SUM(CASE WHEN category='PURCHASE_RETURN' AND transaction_type='return_out' THEN amount_paise ELSE 0 END), 0) AS sup_ret
             FROM transactions
+            WHERE is_reversed = 0 AND doc_kind != 'REVERSAL'
             GROUP BY customer_id
         )
         SELECT COUNT(*)

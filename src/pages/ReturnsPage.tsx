@@ -325,7 +325,7 @@ export function ReturnsPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block text-xs text-muted mb-1">3. Condition of Returned Fans</label>
+                <label className="block text-xs text-muted mb-1">3. Condition of Returned Items</label>
                 <div className="flex gap-2">
                   <button
                     type="button"

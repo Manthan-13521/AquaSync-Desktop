@@ -470,8 +470,10 @@ pub fn generate_linked_invoice_pdf(
         .iter()
         .map(|it| {
             let eff_rate = if it.qty_milli > 0 && it.discount_paise > 0 {
-                let net_line = (it.qty_milli * it.price_paise / 1000) - it.discount_paise;
-                (net_line * 1000 / it.qty_milli).max(0)
+                let gross = calc_line_amount_paise(it.qty_milli, it.price_paise).unwrap_or(0);
+                let net_line = (gross - it.discount_paise).max(0);
+                let denom = it.qty_milli as i128;
+                (((net_line as i128 * 1000) + (denom / 2)) / denom).max(0) as i64
             } else {
                 it.price_paise
             };
@@ -545,6 +547,14 @@ fn generate_invoice_pdf_internal(
     }
 
     let biz = get_business_profile(conn)?;
+    if matches!(biz.gst_registration_type.as_str(), "UNREGISTERED" | "COMPOSITION")
+        && (input.cgst_bps > 0 || input.sgst_bps > 0 || input.igst_bps > 0)
+    {
+        return Err(AppError::Validation(format!(
+            "GST registration type '{}' cannot charge CGST/SGST/IGST on invoices.",
+            biz.gst_registration_type
+        )));
+    }
 
     let mut subtotal_paise = 0i64;
     let mut line_subtotals = Vec::with_capacity(input.products.len());
@@ -813,7 +823,6 @@ fn generate_invoice_pdf_internal(
         .save_to_bytes()
         .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
 
-    // Persist invoice record + increment sequence atomically
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
     let payload_json = serde_json::to_string(&input)
@@ -826,7 +835,9 @@ fn generate_invoice_pdf_internal(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    conn.execute(
+    // Persist invoice record + increment sequence atomically under BEGIN IMMEDIATE
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
         "INSERT INTO invoices (
             id, invoice_number, invoice_date, customer_id, customer_name, payload_json,
             subtotal_paise, cgst_paise, sgst_paise, igst_paise, grand_total_paise,
@@ -850,10 +861,11 @@ fn generate_invoice_pdf_internal(
         ],
     )?;
 
-    let _ = conn.execute(
+    tx.execute(
         "UPDATE business_profile SET invoice_next_seq = invoice_next_seq + 1 WHERE id = 1",
         [],
-    );
+    )?;
+    tx.commit()?;
 
     let safe_num: String = input
         .invoice_number

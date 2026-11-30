@@ -59,6 +59,8 @@ pub const PERMITTED_OPERATION_TYPES: &[&str] = &[
     "create_purchase_return",
     "create_expense",
     "create_payment",
+    "create_order",
+    "create_production_batch",
     "attach_receipt",
     "create_inventory_item",
     "update_inventory_item",
@@ -232,6 +234,49 @@ pub enum ProposalOperation {
         #[serde(rename = "idempotencyKey")]
         idempotency_key: Option<String>,
     },
+    CreateOrder {
+        #[serde(rename = "customerId")]
+        customer_id: Option<String>,
+        #[serde(rename = "tempCustomerRef")]
+        temp_customer_ref: Option<String>,
+        #[serde(rename = "orderDate")]
+        order_date: Option<String>,
+        #[serde(rename = "expectedDeliveryDate")]
+        expected_delivery_date: Option<String>,
+        #[serde(rename = "reserveStock")]
+        reserve_stock: Option<bool>,
+        #[serde(rename = "advancePaidPaise")]
+        advance_paid_paise: Option<i64>,
+        #[serde(rename = "advancePaymentMethod")]
+        advance_payment_method: Option<String>,
+        items: Vec<crate::services::orders::OrderItemInput>,
+        notes: Option<String>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+    },
+    CreateProductionBatch {
+        #[serde(rename = "bomId")]
+        bom_id: Option<String>,
+        #[serde(rename = "finishedItemId")]
+        finished_item_id: String,
+        #[serde(rename = "batchDate")]
+        batch_date: Option<String>,
+        mode: Option<String>,
+        #[serde(rename = "plannedQtyMilli")]
+        planned_qty_milli: i64,
+        #[serde(rename = "goodQtyMilli")]
+        good_qty_milli: Option<i64>,
+        #[serde(rename = "labourCostPaise")]
+        labour_cost_paise: Option<i64>,
+        #[serde(rename = "overheadCostPaise")]
+        overhead_cost_paise: Option<i64>,
+        #[serde(rename = "labourSource")]
+        labour_source: Option<String>,
+        consumptions: Vec<crate::services::manufacturing::ProductionConsumptionInput>,
+        notes: Option<String>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+    },
     AttachReceipt {
         #[serde(rename = "transactionId")]
         transaction_id: String,
@@ -344,6 +389,8 @@ impl ProposalOperation {
             ProposalOperation::CreatePurchaseReturn { .. } => "create_purchase_return",
             ProposalOperation::CreateExpense { .. } => "create_expense",
             ProposalOperation::CreatePayment { .. } => "create_payment",
+            ProposalOperation::CreateOrder { .. } => "create_order",
+            ProposalOperation::CreateProductionBatch { .. } => "create_production_batch",
             ProposalOperation::AttachReceipt { .. } => "attach_receipt",
             ProposalOperation::CreateInventoryItem { .. } => "create_inventory_item",
             ProposalOperation::UpdateInventoryItem { .. } => "update_inventory_item",
@@ -842,7 +889,7 @@ fn evaluate_batch_items(
                         let cur_stock = running_stock
                             .get(iid)
                             .map(|(_, s, _)| *s)
-                            .unwrap_or(item_rec.current_stock_milli);
+                            .unwrap_or(item_rec.available_stock_milli);
                         preconditions.inventory.entry(iid.clone()).or_insert_with(|| InventoryPrecondition {
                             item_id: iid.clone(),
                             current_stock_milli: item_rec.current_stock_milli,
@@ -851,11 +898,18 @@ fn evaluate_batch_items(
                         if sale_type == "sent" {
                             if cur_stock < li.qty_milli {
                                 return Err(AppError::InsufficientStock(format!(
-                                    "Insufficient stock for '{}': available {:.3}, requested {:.3}",
+                                    "Insufficient available stock for '{}': available {:.3}, requested {:.3}",
                                     item_rec.name,
                                     cur_stock as f64 / 1000.0,
                                     li.qty_milli as f64 / 1000.0
                                 )));
+                            }
+                            let net_unit_sell = ((line_val - li.discount_paise) as i128 * 1000 / li.qty_milli.max(1) as i128) as i64;
+                            if item_rec.avg_cost_paise > 0 && net_unit_sell < item_rec.avg_cost_paise {
+                                warnings.push(format!(
+                                    "BELOW_COST_WARNING: '{}' net selling price ({} paise) is below average cost ({} paise)",
+                                    item_rec.name, net_unit_sell, item_rec.avg_cost_paise
+                                ));
                             }
                             let after_stock = cur_stock - li.qty_milli;
                             running_stock.insert(iid.clone(), (item_rec.name.clone(), after_stock, item_rec.unit.clone()));
@@ -1130,6 +1184,84 @@ fn evaluate_batch_items(
                     "summary": format!("Expense ({}) on {} [{}]: {} paise via {}", category, expense_date, description, amount_paise, payment_method),
                     "amountPaise": amount_paise,
                     "category": category,
+                })
+            }
+            ProposalOperation::CreateOrder {
+                customer_id,
+                temp_customer_ref,
+                reserve_stock,
+                advance_paid_paise,
+                items: o_items,
+                ..
+            } => {
+                if o_items.is_empty() || o_items.len() > 100 {
+                    return Err(AppError::Validation("1-100 order items required".into()));
+                }
+                let mut total_paise = 0i64;
+                for it in o_items {
+                    if it.name.trim().is_empty() || it.ordered_qty_milli <= 0 || it.agreed_price_paise < 0 {
+                        return Err(AppError::Validation("Order items need positive qty and non-negative price".into()));
+                    }
+                    total_paise += calc_line_amount_paise(it.ordered_qty_milli, it.agreed_price_paise)?;
+                    if reserve_stock.unwrap_or(true) {
+                        if let Some(ref iid) = it.item_id {
+                            let irec = inventory::get_inventory_item(conn, iid)?;
+                            if irec.available_stock_milli < it.ordered_qty_milli {
+                                return Err(AppError::InsufficientStock(format!(
+                                    "Insufficient available stock to reserve '{}' (available {:.3}, ordered {:.3})",
+                                    irec.name, irec.available_stock_milli as f64 / 1000.0, it.ordered_qty_milli as f64 / 1000.0
+                                )));
+                            }
+                        }
+                    }
+                }
+                let cname = if let Some(cid) = customer_id {
+                    let (n, _) = load_cust(cid, &mut running_cust_balances, &mut preconditions)?;
+                    target_id = Some(cid.clone());
+                    n
+                } else if let Some(tref) = temp_customer_ref {
+                    temp_cust_balances.get(tref).map(|(n, _)| n.clone()).unwrap_or_else(|| tref.clone())
+                } else {
+                    return Err(AppError::Validation("customerId or tempCustomerRef is required".into()));
+                };
+                target_type = Some("orders".into());
+                serde_json::json!({
+                    "summary": format!("Order for '{}': {} items, total {} paise, advance {} paise, reserve={}", cname, o_items.len(), total_paise, advance_paid_paise.unwrap_or(0), reserve_stock.unwrap_or(true)),
+                    "totalAmountPaise": total_paise,
+                    "advancePaidPaise": advance_paid_paise.unwrap_or(0),
+                    "reserveStock": reserve_stock.unwrap_or(true),
+                })
+            }
+            ProposalOperation::CreateProductionBatch {
+                finished_item_id,
+                planned_qty_milli,
+                consumptions,
+                labour_cost_paise,
+                overhead_cost_paise,
+                ..
+            } => {
+                if *planned_qty_milli <= 0 || consumptions.is_empty() {
+                    return Err(AppError::Validation("Positive planned qty and >= 1 consumed material required".into()));
+                }
+                let fin = inventory::get_inventory_item(conn, finished_item_id)?;
+                for c in consumptions {
+                    let mat = inventory::get_inventory_item(conn, &c.material_item_id)?;
+                    let req = c.actual_qty_milli + c.wastage_qty_milli.unwrap_or(0);
+                    if mat.available_stock_milli < req {
+                        return Err(AppError::InsufficientStock(format!(
+                            "Insufficient material '{}' for production (available {:.3}, needed {:.3})",
+                            mat.name, mat.available_stock_milli as f64 / 1000.0, req as f64 / 1000.0
+                        )));
+                    }
+                }
+                target_type = Some("production_batches".into());
+                target_id = Some(finished_item_id.clone());
+                serde_json::json!({
+                    "summary": format!("Manufacture {:.3} {} of '{}' ({} raw materials)", *planned_qty_milli as f64 / 1000.0, fin.unit, fin.name, consumptions.len()),
+                    "finishedItemName": fin.name,
+                    "plannedQtyMilli": planned_qty_milli,
+                    "labourCostPaise": labour_cost_paise.unwrap_or(0),
+                    "overheadCostPaise": overhead_cost_paise.unwrap_or(0),
                 })
             }
             ProposalOperation::CreatePayment {
@@ -2752,7 +2884,7 @@ pub fn apply_approved_batch(
                 notes,
             } => {
                 let (_, exp_ms) = parse_tx_date(Some(&expense_date))?;
-                let rec = expenses::create_expense(
+                let rec = expenses::create_expense_in_tx(
                     &tx,
                     expenses::CreateExpenseInput {
                         expense_date,
@@ -2768,6 +2900,94 @@ pub fn apply_approved_batch(
                 )?;
                 (
                     "expenses".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    vec![],
+                    None,
+                )
+            }
+            ProposalOperation::CreateOrder {
+                customer_id,
+                temp_customer_ref,
+                order_date,
+                expected_delivery_date,
+                reserve_stock,
+                advance_paid_paise,
+                advance_payment_method,
+                items,
+                notes,
+                idempotency_key,
+            } => {
+                let resolved_cid = if let Some(cid) = customer_id {
+                    cid
+                } else if let Some(ref tref) = temp_customer_ref {
+                    temp_ref_to_customer_id.get(tref).cloned().ok_or_else(|| {
+                        AppError::PreconditionFailed(format!("Unresolved tempCustomerRef '{}'", tref))
+                    })?
+                } else {
+                    return Err(AppError::Validation("Missing customerId".into()));
+                };
+                let rec = crate::services::orders::create_order_in_tx(
+                    &tx,
+                    crate::services::orders::CreateOrderInput {
+                        customer_id: resolved_cid,
+                        order_date,
+                        expected_delivery_date,
+                        reserve_stock: reserve_stock.unwrap_or(true),
+                        advance_paid_paise,
+                        advance_payment_method,
+                        items,
+                        notes,
+                        idempotency_key: idempotency_key.unwrap_or_else(|| format!("prop_{}", it.id)),
+                    },
+                )?;
+                (
+                    "orders".into(),
+                    rec.id.clone(),
+                    None,
+                    serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
+                    vec![],
+                    None,
+                )
+            }
+            ProposalOperation::CreateProductionBatch {
+                bom_id,
+                finished_item_id,
+                batch_date,
+                mode,
+                planned_qty_milli,
+                good_qty_milli,
+                labour_cost_paise,
+                overhead_cost_paise,
+                labour_source,
+                consumptions,
+                notes,
+                idempotency_key,
+            } => {
+                let rec = crate::services::manufacturing::create_production_batch_in_tx(
+                    &tx,
+                    crate::services::manufacturing::CreateProductionBatchInput {
+                        bom_id,
+                        finished_item_id,
+                        batch_date,
+                        mode,
+                        planned_qty_milli,
+                        good_qty_milli,
+                        wastage_qty_milli: None,
+                        damaged_qty_milli: None,
+                        scrap_qty_milli: None,
+                        scrap_recovery_paise: None,
+                        labour_cost_paise,
+                        overhead_cost_paise,
+                        labour_source,
+                        consumptions,
+                        notes,
+                        idempotency_key: idempotency_key.unwrap_or_else(|| format!("prop_{}", it.id)),
+                    },
+                )?;
+                (
+                    "production_batches".into(),
                     rec.id.clone(),
                     None,
                     serde_json::to_value(&rec).unwrap_or(serde_json::Value::Null),
@@ -3048,7 +3268,7 @@ pub fn apply_approved_batch(
                 notes,
                 paid_at,
             } => {
-                labour::pay_labour(
+                labour::pay_labour_in_tx(
                     &tx,
                     PayLabourInput {
                         labour_id: labour_id.clone(),
@@ -3071,7 +3291,7 @@ pub fn apply_approved_batch(
                 month,
                 amount_paise,
             } => {
-                labour::update_advance(
+                labour::update_advance_in_tx(
                     &tx,
                     UpdateAdvanceInput {
                         labour_id: labour_id.clone(),
@@ -3299,9 +3519,9 @@ pub fn list_ai_audit_events(
 /// Generates machine-readable CLI & JSON proposal operation schema directly from Rust implementation constants.
 pub fn generated_cli_schema_json() -> serde_json::Value {
     serde_json::json!({
-        "schemaVersion": "1.2.0",
-        "appVersion": "1.2.0",
-        "databaseTargetSchemaVersion": 5,
+        "schemaVersion": "1.3.0",
+        "appVersion": "1.3.0",
+        "databaseTargetSchemaVersion": 6,
         "permittedOperations": PERMITTED_OPERATION_TYPES,
         "prohibitedOperationPrefixes": PROHIBITED_OP_PREFIXES,
         "securityModel": {
@@ -3342,6 +3562,13 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
                 "payments list [--customer-id <ID>] [--page <n>] [--limit <n>]",
                 "expenses list [--category <CAT>] [--page <n>] [--limit <n>]",
                 "profit summary [--timeframe 7d|30d|yearly|fy]",
+                "accounts trial-balance",
+                "accounts pnl",
+                "accounts balance-sheet",
+                "orders list [--status <STATUS>]",
+                "production list [--status <STATUS>]",
+                "health scan",
+                "price-context --item-id <ID> [--customer-id <ID>]",
                 "labour list [--search <q>] [--page <n>] [--limit <n>]",
                 "vehicles list",
                 "dashboard",
@@ -3365,6 +3592,8 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
             "create_sales_return": { "required": ["type", "originalTransactionId", "returnItems"], "optional": ["isDamaged", "date", "notes", "idempotencyKey"] },
             "create_purchase_return": { "required": ["type", "supplierId", "items"], "optional": ["originalPurchaseTxId", "date", "notes", "idempotencyKey"] },
             "create_expense": { "required": ["type", "expenseDate", "category", "description", "amountPaise", "paymentMethod"], "optional": ["vendorName", "notes"] },
+            "create_order": { "required": ["type", "items"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["orderDate", "expectedDeliveryDate", "reserveStock", "advancePaidPaise", "advancePaymentMethod", "notes", "idempotencyKey"] },
+            "create_production_batch": { "required": ["type", "finishedItemId", "plannedQtyMilli", "consumptions"], "optional": ["bomId", "batchDate", "mode", "goodQtyMilli", "labourCostPaise", "overheadCostPaise", "labourSource", "notes", "idempotencyKey"] },
             "create_payment": { "required": ["type", "paymentType", "paymentMethod", "amountPaise"], "oneOf": ["customerId", "tempCustomerRef"], "optional": ["date", "notes", "sourceAttachmentPath", "idempotencyKey"] },
             "attach_receipt": { "required": ["type", "transactionId", "sourceAttachmentPath"] },
             "create_inventory_item": { "required": ["type", "name", "sku", "unit"], "optional": ["category", "minimumStockMilli"] },

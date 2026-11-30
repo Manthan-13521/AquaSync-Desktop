@@ -14,6 +14,7 @@ import {
 import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
+import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
 import { Modal } from "../components/Modal";
 import {
   fileToBase64,
@@ -30,6 +31,8 @@ export function PaymentsPage() {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const [filterCustomerId, setFilterCustomerId] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [page, setPage] = useState(1);
   const [showModal, setShowModal] = useState(false);
 
@@ -47,15 +50,31 @@ export function PaymentsPage() {
 
   const [customerId, setCustomerId] = useState("");
   const [payType, setPayType] = useState<"received" | "paid">("received");
-  const [method, setMethod] = useState<"cash" | "upi">("cash");
+  const [method, setMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(todayIST());
   const [notes, setNotes] = useState("");
   const [attId, setAttId] = useState<string | undefined>();
 
+  const hasDateFilter = Boolean(startDate || endDate);
+
   const payQuery = useQuery({
     queryKey: ["payments-list", filterCustomerId, page],
     queryFn: () => ipc.listPayments(filterCustomerId || undefined, page, 25),
+  });
+
+  const filteredTxQuery = useQuery({
+    queryKey: ["payments-filtered", filterCustomerId, startDate, endDate, page],
+    queryFn: () =>
+      ipc.listTransactions({
+        customerId: filterCustomerId || undefined,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+        onlyPayments: true,
+        page,
+        limit: 25,
+      }),
+    enabled: hasDateFilter,
   });
 
   const createMut = useMutation({
@@ -129,6 +148,15 @@ export function PaymentsPage() {
               placeholder="Filter by customer..."
             />
           </div>
+          <DateRangePickerPopover
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => {
+              setStartDate(s);
+              setEndDate(e);
+              setPage(1);
+            }}
+          />
           <button
             onClick={() => setShowModal(true)}
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500"
@@ -190,16 +218,16 @@ export function PaymentsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {payQuery.isLoading ? (
+              {(hasDateFilter ? filteredTxQuery.isLoading : payQuery.isLoading) ? (
                 <tr>
                   <td colSpan={7} className="p-8 text-center text-muted">Loading cashflow...</td>
                 </tr>
-              ) : !payQuery.data || payQuery.data.data.length === 0 ? (
+              ) : ((hasDateFilter ? filteredTxQuery.data?.data : payQuery.data?.data) ?? []).length === 0 ? (
                 <tr>
                   <td colSpan={7} className="p-8 text-center text-muted">No payment entries yet.</td>
                 </tr>
               ) : (
-                payQuery.data.data.map((tx) => {
+                ((hasDateFilter ? filteredTxQuery.data?.data : payQuery.data?.data) ?? []).map((tx) => {
                   const isReceipt =
                     (tx.category === "PAYMENT" && tx.transactionType === "received") ||
                     (tx.category === "SALE" && tx.transactionType === "sent");
@@ -265,10 +293,12 @@ export function PaymentsPage() {
             </tbody>
           </table>
         </div>
-        {payQuery.data && payQuery.data.totalPages > 1 && (
+        {((hasDateFilter ? filteredTxQuery.data?.totalPages : payQuery.data?.totalPages) ?? 1) > 1 && (
           <div className="px-4 py-3 border-t border-border flex items-center justify-between text-xs text-muted">
             <span>
-              Page {payQuery.data.page} of {payQuery.data.totalPages} ({payQuery.data.total} entries)
+              Page {(hasDateFilter ? filteredTxQuery.data?.page : payQuery.data?.page) ?? page} of{" "}
+              {(hasDateFilter ? filteredTxQuery.data?.totalPages : payQuery.data?.totalPages) ?? 1} (
+              {(hasDateFilter ? filteredTxQuery.data?.total : payQuery.data?.total) ?? 0} entries)
             </span>
             <div className="flex gap-1.5">
               <button
@@ -279,7 +309,7 @@ export function PaymentsPage() {
                 <ChevronLeft className="w-4 h-4" />
               </button>
               <button
-                disabled={page >= payQuery.data.totalPages}
+                disabled={page >= ((hasDateFilter ? filteredTxQuery.data?.totalPages : payQuery.data?.totalPages) ?? 1)}
                 onClick={() => setPage((p) => p + 1)}
                 className="p-1.5 rounded-lg border border-border disabled:opacity-40 hover:bg-surface-hover"
               >
@@ -318,11 +348,12 @@ export function PaymentsPage() {
               <label className="block text-xs text-muted mb-1">Method</label>
               <select
                 value={method}
-                onChange={(e) => setMethod(e.target.value as "cash" | "upi")}
+                onChange={(e) => setMethod(e.target.value as "cash" | "upi" | "bank")}
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               >
                 <option value="cash">Cash</option>
                 <option value="upi">UPI</option>
+                <option value="bank">Bank Transfer</option>
               </select>
             </div>
           </div>

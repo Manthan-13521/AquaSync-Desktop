@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import {
@@ -9,12 +9,16 @@ import {
   RotateCcw,
   ChevronLeft,
   ChevronRight,
+  Paperclip,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
+import { SupplierSearchSelect } from "../components/SupplierSearchSelect";
 import {
   calcLineAmountPaise,
+  fileToBase64,
   formatMilli,
   formatRupees,
   generateIdempotencyKey,
@@ -56,6 +60,7 @@ export function PurchasesPage() {
   const [paidAmt, setPaidAmt] = useState("0");
   const [paymentMethod, setPaymentMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [notes, setNotes] = useState("");
+  const [attId, setAttId] = useState<string | undefined>();
   const [showMore, setShowMore] = useState(false);
   const [draftIdemKey, setDraftIdemKey] = useState(() => generateIdempotencyKey());
 
@@ -121,6 +126,7 @@ export function PurchasesPage() {
         paidAmountPaise: rupeesToPaise(paidAmt),
         paymentMethod: rupeesToPaise(paidAmt) > 0 ? paymentMethod : undefined,
         date: purchaseDate,
+        receiptAttachmentId: attId,
         notes,
         idempotencyKey: draftIdemKey,
       }),
@@ -132,6 +138,7 @@ export function PurchasesPage() {
       setInwardFreight("0");
       setPaidAmt("0");
       setNotes("");
+      setAttId(undefined);
       setDraftIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
@@ -217,7 +224,13 @@ export function PurchasesPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
-              {(purchasesQuery.data?.data ?? []).length === 0 ? (
+              {purchasesQuery.isLoading ? (
+                <tr>
+                  <td colSpan={8} className="px-4 py-10 text-center text-muted">
+                    Loading purchases...
+                  </td>
+                </tr>
+              ) : (purchasesQuery.data?.data ?? []).length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-muted">
                     No purchases recorded yet. Click "+ New Purchase" when you buy stock or parts from a supplier.
@@ -299,6 +312,10 @@ export function PurchasesPage() {
           <form
             onSubmit={(e: FormEvent) => {
               e.preventDefault();
+              if (paidPaise > grandTotalPaise) {
+                toast.error("Paid amount cannot exceed purchase bill total");
+                return;
+              }
               createMut.mutate();
             }}
             className="space-y-4"
@@ -306,19 +323,12 @@ export function PurchasesPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs text-muted mb-1">Supplier *</label>
-                <select
-                  required
+                <SupplierSearchSelect
                   value={supplierId}
-                  onChange={(e) => setSupplierId(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
-                >
-                  <option value="">Select supplier...</option>
-                  {suppliers.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} {s.businessName ? `(${s.businessName})` : ""}
-                    </option>
-                  ))}
-                </select>
+                  required
+                  allowClear={false}
+                  onSelect={(s) => setSupplierId(s?.id || "")}
+                />
                 {suppliers.length === 0 && (
                   <p className="text-[11px] text-amber-400 mt-1">
                     No suppliers added yet. Add one in Suppliers page first.
@@ -353,35 +363,30 @@ export function PurchasesPage() {
                 const selectedItem = invItems.find((i) => i.id === it.itemId);
                 return (
                   <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                    <select
-                      required
-                      value={it.itemId}
-                      onChange={(e) => {
-                        const found = invItems.find((x) => x.id === e.target.value);
-                        setItems((p) =>
-                          p.map((r, i) =>
-                            i === idx
-                              ? {
-                                  ...r,
-                                  itemId: e.target.value,
-                                  name: found?.name ?? "",
-                                  unitCost:
-                                    r.unitCost ||
-                                    (found?.avgCostPaise ? (found.avgCostPaise / 100).toString() : ""),
-                                }
-                              : r,
-                          ),
-                        );
-                      }}
-                      className="col-span-5 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
-                    >
-                      <option value="">Choose stock item...</option>
-                      {invItems.map((inv) => (
-                        <option key={inv.id} value={inv.id}>
-                          {inv.name} ({formatMilli(inv.currentStockMilli)} {inv.unit})
-                        </option>
-                      ))}
-                    </select>
+                    <div className="col-span-5">
+                      <InventorySearchSelect
+                        value={it.itemId}
+                        required
+                        allowClear={false}
+                        onSelect={(found) => {
+                          setItems((p) =>
+                            p.map((r, i) =>
+                              i === idx
+                                ? {
+                                    ...r,
+                                    itemId: found?.id ?? "",
+                                    name: found?.name ?? "",
+                                    unitCost:
+                                      r.unitCost ||
+                                      (found?.avgCostPaise ? (found.avgCostPaise / 100).toString() : ""),
+                                  }
+                                : r,
+                            ),
+                          );
+                        }}
+                        placeholder="Search stock item..."
+                      />
+                    </div>
                     <input
                       required
                       type="number"
@@ -391,18 +396,29 @@ export function PurchasesPage() {
                       onChange={(e) =>
                         setItems((p) => p.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
                       }
-                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
+                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
                     />
                     <input
                       required
                       type="number"
                       step="0.01"
-                      placeholder="Cost ₹/unit"
+                      placeholder="Cost ₹"
                       value={it.unitCost}
                       onChange={(e) =>
                         setItems((p) => p.map((r, i) => (i === idx ? { ...r, unitCost: e.target.value } : r)))
                       }
-                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
+                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="Disc ₹"
+                      value={it.discount}
+                      onChange={(e) =>
+                        setItems((p) => p.map((r, i) => (i === idx ? { ...r, discount: e.target.value } : r)))
+                      }
+                      className="col-span-2 px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
                     />
                     {items.length > 1 && (
                       <button
@@ -417,6 +433,29 @@ export function PurchasesPage() {
                 );
               })}
             </div>
+
+            <label className="flex items-center gap-2 text-xs cursor-pointer bg-background/60 p-2.5 rounded-xl border border-border">
+              <Paperclip className="w-4 h-4 text-brand" />
+              <span>{attId ? "Supplier bill attached ✓" : "Attach Supplier Bill Photo / PDF (optional)"}</span>
+              <input
+                type="file"
+                accept="image/*,application/pdf"
+                className="hidden"
+                onChange={async (e: ChangeEvent<HTMLInputElement>) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  try {
+                    const b64 = await fileToBase64(file);
+                    const info = await ipc.storeAttachmentBase64(file.name, b64);
+                    setAttId(info.id);
+                    toast.success(`Attached ${info.originalFilename}`);
+                  } catch (err) {
+                    toast.error(parseIpcError(err));
+                  }
+                }}
+              />
+            </label>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>

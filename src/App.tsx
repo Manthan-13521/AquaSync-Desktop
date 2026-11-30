@@ -18,6 +18,10 @@ import { AnalyticsPage } from "./pages/AnalyticsPage";
 import { InvoicePage } from "./pages/InvoicePage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { ManufacturingPage } from "./pages/ManufacturingPage";
+import { OrdersPage } from "./pages/OrdersPage";
+import { AccountsPage } from "./pages/AccountsPage";
+import { BusinessHealthPage } from "./pages/BusinessHealthPage";
 import { ShortcutsProvider } from "./lib/shortcuts";
 import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
 import { QuickNavModal } from "./components/QuickNavModal";
@@ -49,16 +53,20 @@ function RootRouter() {
           <Route path="/customers" element={<CustomersPage />} />
           <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
           <Route path="/sales" element={<SalesPage />} />
+          <Route path="/orders" element={<OrdersPage />} />
           <Route path="/purchases" element={<PurchasesPage />} />
           <Route path="/suppliers" element={<SuppliersPage />} />
           <Route path="/returns" element={<ReturnsPage />} />
           <Route path="/expenses" element={<ExpensesPage />} />
           <Route path="/payments" element={<PaymentsPage />} />
           <Route path="/labour" element={<LabourPage />} />
+          <Route path="/manufacturing" element={<ManufacturingPage />} />
           <Route path="/stock" element={<StockPage />} />
+          <Route path="/accounts" element={<AccountsPage />} />
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/invoice" element={<InvoicePage />} />
           <Route path="/approvals" element={<ApprovalsPage />} />
+          <Route path="/health" element={<BusinessHealthPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

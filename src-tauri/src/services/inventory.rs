@@ -72,27 +72,32 @@ fn validate_item_type(raw: &str) -> AppResult<String> {
 
 pub fn get_inventory_item(conn: &Connection, id: &str) -> AppResult<InventoryItemRecord> {
     conn.query_row(
-        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at,
+        "SELECT id, name, sku, category, unit, current_stock_milli, COALESCE(reserved_stock_milli, 0),
+                minimum_stock_milli, version, updated_at,
                 item_type, hsn_code, default_gst_bps, default_sell_price_paise, avg_cost_paise, total_stock_value_paise
          FROM inventory_items WHERE id = ?1 AND is_archived = 0",
         [id],
         |r| {
+            let cur: i64 = r.get(5)?;
+            let res: i64 = r.get(6)?;
             Ok(InventoryItemRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 sku: r.get(2)?,
                 category: r.get(3)?,
                 unit: r.get(4)?,
-                current_stock_milli: r.get(5)?,
-                minimum_stock_milli: r.get(6)?,
-                version: r.get(7)?,
-                updated_at: r.get(8)?,
-                item_type: r.get(9)?,
-                hsn_code: r.get(10)?,
-                default_gst_bps: r.get(11)?,
-                default_sell_price_paise: r.get(12)?,
-                avg_cost_paise: r.get(13)?,
-                total_stock_value_paise: r.get(14)?,
+                current_stock_milli: cur,
+                reserved_stock_milli: res,
+                available_stock_milli: (cur - res).max(0),
+                minimum_stock_milli: r.get(7)?,
+                version: r.get(8)?,
+                updated_at: r.get(9)?,
+                item_type: r.get(10)?,
+                hsn_code: r.get(11)?,
+                default_gst_bps: r.get(12)?,
+                default_sell_price_paise: r.get(13)?,
+                avg_cost_paise: r.get(14)?,
+                total_stock_value_paise: r.get(15)?,
             })
         },
     )
@@ -140,7 +145,8 @@ pub fn get_inventory_page(
     page_params.push(SqlValue::Integer(offset));
 
     let sql = format!(
-        "SELECT id, name, sku, category, unit, current_stock_milli, minimum_stock_milli, version, updated_at,
+        "SELECT id, name, sku, category, unit, current_stock_milli, COALESCE(reserved_stock_milli, 0),
+                minimum_stock_milli, version, updated_at,
                 item_type, hsn_code, default_gst_bps, default_sell_price_paise, avg_cost_paise, total_stock_value_paise
          FROM inventory_items
          {where_sql}
@@ -150,22 +156,26 @@ pub fn get_inventory_page(
     let mut stmt = conn.prepare(&sql)?;
     let items = stmt
         .query_map(rusqlite::params_from_iter(page_params.iter()), |r| {
+            let cur: i64 = r.get(5)?;
+            let res: i64 = r.get(6)?;
             Ok(InventoryItemRecord {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 sku: r.get(2)?,
                 category: r.get(3)?,
                 unit: r.get(4)?,
-                current_stock_milli: r.get(5)?,
-                minimum_stock_milli: r.get(6)?,
-                version: r.get(7)?,
-                updated_at: r.get(8)?,
-                item_type: r.get(9)?,
-                hsn_code: r.get(10)?,
-                default_gst_bps: r.get(11)?,
-                default_sell_price_paise: r.get(12)?,
-                avg_cost_paise: r.get(13)?,
-                total_stock_value_paise: r.get(14)?,
+                current_stock_milli: cur,
+                reserved_stock_milli: res,
+                available_stock_milli: (cur - res).max(0),
+                minimum_stock_milli: r.get(7)?,
+                version: r.get(8)?,
+                updated_at: r.get(9)?,
+                item_type: r.get(10)?,
+                hsn_code: r.get(11)?,
+                default_gst_bps: r.get(12)?,
+                default_sell_price_paise: r.get(13)?,
+                avg_cost_paise: r.get(14)?,
+                total_stock_value_paise: r.get(15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -476,15 +486,15 @@ pub fn apply_stock_movement_v2_in_tx(
         .take(500)
         .collect::<String>();
 
-    let row: Option<(i64, i64, i64)> = tx
+    let row: Option<(String, i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT current_stock_milli, version, avg_cost_paise
+            "SELECT name, current_stock_milli, version, avg_cost_paise, total_stock_value_paise
              FROM inventory_items WHERE id = ?1 AND is_archived = 0",
             [&input.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((_, cur_version, cur_avg_cost)) = row else {
+    let Some((item_name, _, cur_version, cur_avg_cost, prior_val)) = row else {
         return Err(AppError::NotFound("Inventory item not found".into()));
     };
 
@@ -512,7 +522,7 @@ pub fn apply_stock_movement_v2_in_tx(
         0
     };
 
-    costing_apply_in_tx(
+    let cost_res = costing_apply_in_tx(
         tx,
         CostingMovementInput {
             item_id: input.item_id.clone(),
@@ -524,8 +534,8 @@ pub fn apply_stock_movement_v2_in_tx(
             unit_cost_paise: unit_cost,
             exact_value_paise: None,
             linked_tx_id: None,
-            reason,
-            movement_date: mv_date,
+            reason: reason.clone(),
+            movement_date: mv_date.clone(),
             movement_date_epoch_ms: mv_epoch,
             notes,
         },
@@ -533,6 +543,48 @@ pub fn apply_stock_movement_v2_in_tx(
 
     if prior_max > mv_epoch {
         replay_item_chronology_in_tx(tx, &input.item_id)?;
+    }
+
+    // Post GL entry for standalone stock adjustments/opening/damage/wastage
+    let gl_amt = if is_in {
+        (cost_res.stock_value_after_paise - prior_val).max(0)
+    } else {
+        cost_res.cogs_paise
+    };
+    if gl_amt > 0 {
+        let je_uid = uuid::Uuid::new_v4().to_string();
+        let (dr_acc, cr_acc) = if is_in {
+            let cr = if reason == "OPENING_STOCK" {
+                crate::services::accounting::ACC_OPENING_EQUITY
+            } else {
+                crate::services::accounting::ACC_INV_ADJ
+            };
+            (crate::services::accounting::ACC_INVENTORY, cr)
+        } else {
+            let dr = match reason.as_str() {
+                "DAMAGE" | "WASTAGE" => crate::services::accounting::ACC_DAMAGED_LOSS,
+                "CONSUMPTION" => crate::services::accounting::ACC_WIP,
+                "SALE" => crate::services::accounting::ACC_COGS,
+                _ => crate::services::accounting::ACC_INV_ADJ,
+            };
+            (dr, crate::services::accounting::ACC_INVENTORY)
+        };
+        crate::services::accounting::post_journal_entry_in_tx(
+            tx,
+            crate::services::accounting::PostJournalInput {
+                entry_date: mv_date,
+                entry_date_epoch_ms: mv_epoch,
+                source_type: "STOCK_MOVEMENT".into(),
+                source_id: Some(input.item_id.clone()),
+                narration: format!("Stock {} ({}) — {}", if is_in { "In" } else { "Out" }, reason, item_name),
+                is_complete_cost: true,
+                idempotency_key: Some(format!("gl_stk_{}_{}", input.item_id, je_uid)),
+                lines: vec![
+                    crate::services::accounting::JournalLineInput::debit(dr_acc, None, gl_amt),
+                    crate::services::accounting::JournalLineInput::credit(cr_acc, None, gl_amt),
+                ],
+            },
+        )?;
     }
 
     get_inventory_item(tx, &input.item_id)

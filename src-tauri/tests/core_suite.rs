@@ -918,7 +918,7 @@ fn test_persistence_across_restart_and_audit_log() {
             .with_conn(|conn| {
                 let schema_ver: i64 =
                     conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-                assert_eq!(schema_ver, 5);
+                assert_eq!(schema_ver, 6);
                 let list = customers::list_customers(
                     conn,
                     &CustomerListFilter {

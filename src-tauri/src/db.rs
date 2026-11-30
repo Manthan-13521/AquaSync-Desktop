@@ -9,6 +9,7 @@ pub const PERF_INDEXES_MIGRATION_SQL: &str = include_str!("../migrations/002_per
 pub const ANALYTICS_COV_MIGRATION_SQL: &str = include_str!("../migrations/003_analytics_cov.sql");
 pub const V1_1_AI_MIGRATION_SQL: &str = include_str!("../migrations/004_v1_1_ai_automation.sql");
 pub const V1_2_BUSINESS_LOGIC_SQL: &str = include_str!("../migrations/005_v1_2_business_logic.sql");
+pub const V1_3_ERP_CORE_SQL: &str = include_str!("../migrations/006_v1_3_erp_core.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -138,7 +139,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 5;
+    const TARGET_VERSION: i64 = 6;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -211,6 +212,19 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                 rusqlite::params![5, "005_v1_2_business_logic", now_str],
             )?;
+        }
+        if current_version < 6 {
+            tx.execute_batch(V1_3_ERP_CORE_SQL)?;
+            let now_str = Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE app_metadata SET value = '1.3.0' WHERE key = 'app_version'",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![6, "006_v1_3_erp_core", now_str],
+            )?;
+            crate::services::accounting::ensure_gl_backfilled_in_tx(&tx)?;
         }
         tx.commit()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -294,6 +308,17 @@ pub fn seed_defaults(conn: &Connection, initial_password_hash: &str) -> AppResul
             ) VALUES (?1, 'business', ?2, 1, 0, NULL, NULL, ?3, ?3)",
             rusqlite::params![id, initial_password_hash, now],
         )?;
+    }
+
+    let has_accounts_table: bool = conn
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_accounts_table {
+        crate::services::accounting::ensure_gl_backfilled_in_tx(conn)?;
     }
 
     Ok(())

@@ -50,7 +50,7 @@ fn floor_div(num: i128, den: i128) -> i64 {
 
 /// Half-up rounding integer division using i128 to prevent overflow.
 #[inline]
-fn half_up_div(num: i128, den: i128) -> i64 {
+pub fn half_up_div(num: i128, den: i128) -> i64 {
     if den <= 0 {
         return 0;
     }
@@ -147,10 +147,18 @@ pub fn apply_stock_movement_in_tx(
         )
         .unwrap_or_else(|_| "WEIGHTED_AVG".to_string());
 
+    let allow_negative_stock: i64 = tx
+        .query_row(
+            "SELECT COALESCE(allow_negative_stock, 0) FROM business_profile WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
     let is_incoming = input.qty_milli_delta > 0;
     let abs_qty = input.qty_milli_delta.abs();
 
-    if !is_incoming && current_stock_milli < abs_qty {
+    if !is_incoming && allow_negative_stock == 0 && current_stock_milli < abs_qty {
         return Err(AppError::InsufficientStock(format!(
             "Insufficient stock for item. Available: {:.3}, Requested: {:.3}",
             current_stock_milli as f64 / 1000.0,
@@ -296,7 +304,16 @@ pub fn apply_stock_movement_in_tx(
             )
         } else {
             // ── Outgoing MWA (Default) ────────────────────────
-            let cogs = compute_cogs_mwa(total_stock_value_paise, current_stock_milli, abs_qty);
+            let eff_qty = if current_stock_milli > 0 {
+                abs_qty.min(current_stock_milli)
+            } else {
+                0
+            };
+            let cogs = if eff_qty > 0 {
+                compute_cogs_mwa(total_stock_value_paise, current_stock_milli, eff_qty)
+            } else {
+                0
+            };
             let new_value = (total_stock_value_paise - cogs).max(0);
             let new_stock_qty = current_stock_milli - abs_qty;
             let new_avg = if new_stock_qty > 0 {
@@ -422,7 +439,7 @@ pub fn record_opening_stock_in_tx(
         ));
     }
 
-    apply_stock_movement_in_tx(
+    let res = apply_stock_movement_in_tx(
         tx,
         StockMovementInput {
             item_id: item_id.to_string(),
@@ -435,7 +452,31 @@ pub fn record_opening_stock_in_tx(
             movement_date_epoch_ms,
             notes: "Opening Stock".to_string(),
         },
-    )
+    )?;
+
+    if res.stock_value_after_paise > 0 {
+        let item_name: String = tx
+            .query_row("SELECT name FROM inventory_items WHERE id = ?1", params![item_id], |r| r.get(0))
+            .unwrap_or_else(|_| item_id.to_string());
+        let _ = crate::services::accounting::post_journal_entry_in_tx(
+            tx,
+            crate::services::accounting::PostJournalInput {
+                entry_date: movement_date.to_string(),
+                entry_date_epoch_ms: movement_date_epoch_ms,
+                source_type: "OPENING_STOCK".into(),
+                source_id: Some(item_id.to_string()),
+                narration: format!("Opening stock — {}", item_name),
+                is_complete_cost: true,
+                idempotency_key: Some(format!("gl_open_stk_{}_{}", item_id, res.stock_value_after_paise)),
+                lines: vec![
+                    crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_INVENTORY, None, res.stock_value_after_paise),
+                    crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_OPENING_EQUITY, None, res.stock_value_after_paise),
+                ],
+            },
+        )?;
+    }
+
+    Ok(res)
 }
 
 /// Explicitly confirms opening unit cost for legacy V1/V1.1 items that already had
@@ -486,6 +527,28 @@ pub fn assign_legacy_opening_cost_in_tx(
         params![lot_id, item_id, as_of_date, as_of_epoch_ms, stock_milli, unit_cost_paise, total_val, now],
     )?;
 
+    if total_val > 0 {
+        let item_name: String = tx
+            .query_row("SELECT name FROM inventory_items WHERE id = ?1", params![item_id], |r| r.get(0))
+            .unwrap_or_else(|_| item_id.to_string());
+        let _ = crate::services::accounting::post_journal_entry_in_tx(
+            tx,
+            crate::services::accounting::PostJournalInput {
+                entry_date: as_of_date.to_string(),
+                entry_date_epoch_ms: as_of_epoch_ms,
+                source_type: "LEGACY_OPENING_COST".into(),
+                source_id: Some(item_id.to_string()),
+                narration: format!("Legacy opening cost assigned — {}", item_name),
+                is_complete_cost: true,
+                idempotency_key: Some(format!("gl_legacy_open_{}_{}", item_id, total_val)),
+                lines: vec![
+                    crate::services::accounting::JournalLineInput::debit(crate::services::accounting::ACC_INVENTORY, None, total_val),
+                    crate::services::accounting::JournalLineInput::credit(crate::services::accounting::ACC_OPENING_EQUITY, None, total_val),
+                ],
+            },
+        )?;
+    }
+
     Ok(total_val)
 }
 
@@ -493,20 +556,33 @@ pub fn assign_legacy_opening_cost_in_tx(
 /// Replays all movements for `item_id` sorted by `(tx_date_epoch_ms ASC, created_at ASC, id ASC)`,
 /// failing cleanly if any historical point dips below zero physical stock.
 pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult<()> {
-    let valuation_method: String = tx
+    let (valuation_method, allow_negative_stock): (String, i64) = tx
         .query_row(
-            "SELECT inventory_valuation_method FROM business_profile WHERE id = 1",
+            "SELECT inventory_valuation_method, COALESCE(allow_negative_stock, 0) FROM business_profile WHERE id = 1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .unwrap_or_else(|_| "WEIGHTED_AVG".to_string());
+        .unwrap_or_else(|_| ("WEIGHTED_AVG".to_string(), 0));
 
-    // Fetch all movements chronologically
+    // Preserve manual legacy opening lot (which has no inventory_transactions row) across rebuilds
+    let legacy_opening_lot: Option<(String, i64, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT lot_date, lot_date_epoch_ms, initial_qty_milli, unit_cost_paise, total_lot_value_paise
+             FROM inventory_lots
+             WHERE item_id = ?1 AND source_type = 'OPENING_STOCK' AND source_tx_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM inventory_transactions it WHERE it.item_id = ?1 AND it.reason = 'OPENING_STOCK')
+             ORDER BY created_at ASC LIMIT 1",
+            params![item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+
+    // Fetch all movements chronologically (OPENING_STOCK precedes same-day issues)
     let mut stmt = tx.prepare(
-        "SELECT id, action, reason, quantity_milli, unit_cost_paise, tx_date, tx_date_epoch_ms, linked_transaction_id
+        "SELECT id, action, reason, quantity_milli, unit_cost_paise, tx_date, tx_date_epoch_ms, linked_transaction_id, value_delta_paise
          FROM inventory_transactions
          WHERE item_id = ?1
-         ORDER BY tx_date_epoch_ms ASC, created_at ASC, id ASC",
+         ORDER BY tx_date ASC, CASE WHEN reason = 'OPENING_STOCK' THEN 0 ELSE 1 END ASC, tx_date_epoch_ms ASC, created_at ASC, id ASC",
     )?;
     let movements = stmt
         .query_map(params![item_id], |r| {
@@ -519,6 +595,7 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -533,10 +610,30 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
     let mut fifo_lots: Vec<(String, i64, i64, i64)> = Vec::new(); // (id, rem_qty, unit_cost, rem_val)
     let now = chrono::Utc::now().to_rfc3339();
 
-    for (mv_id, action, reason, qty, unit_cost, mv_date, mv_epoch, linked_tx) in movements {
+    if let Some((lot_date, lot_epoch, qty, ucost, lot_val)) = legacy_opening_lot {
+        let lot_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO inventory_lots (
+                id, item_id, lot_date, lot_date_epoch_ms, source_tx_id, source_type,
+                initial_qty_milli, remaining_qty_milli, unit_cost_paise,
+                total_lot_value_paise, remaining_value_paise, reason, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,NULL,'OPENING_STOCK',?5,?5,?6,?7,?7,'OPENING_STOCK',?8,?8)",
+            params![lot_id, item_id, lot_date, lot_epoch, qty, ucost, lot_val, now],
+        )?;
+        running_qty = qty;
+        running_val = lot_val;
+        running_avg = ucost;
+        fifo_lots.push((lot_id, qty, ucost, lot_val));
+    }
+
+    for (mv_id, action, reason, qty, unit_cost, mv_date, mv_epoch, linked_tx, orig_value_delta) in movements {
         let prev_qty = running_qty;
         if action == "STOCK_IN" {
-            let added_val = calc_line_amount_paise_safe(qty, unit_cost.max(0));
+            let added_val = if orig_value_delta > 0 {
+                orig_value_delta
+            } else {
+                calc_line_amount_paise_safe(qty, unit_cost.max(0))
+            };
             running_avg = compute_mwa_avg_cost(running_val, running_qty, added_val, qty);
             running_qty += qty;
             running_val += added_val;
@@ -568,7 +665,7 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
             )?;
         } else {
             // STOCK_OUT
-            if running_qty < qty {
+            if allow_negative_stock == 0 && running_qty < qty {
                 return Err(AppError::InsufficientStock(format!(
                     "Historical stock on {} cannot go negative during chronological replay (available {:.3}, needed {:.3})",
                     mv_date,
@@ -604,7 +701,12 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                 }
                 acc
             } else {
-                compute_cogs_mwa(running_val, running_qty, qty)
+                let eff_qty = if running_qty > 0 { qty.min(running_qty) } else { 0 };
+                if eff_qty > 0 {
+                    compute_cogs_mwa(running_val, running_qty, eff_qty)
+                } else {
+                    0
+                }
             };
 
             running_qty -= qty;
@@ -628,23 +730,24 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                 params![prev_qty, running_qty, eff_unit, -cogs, running_val, mv_id],
             )?;
 
-            // Update linked sale transaction COGS + GP if linked
-            if let Some(ref tx_id) = linked_tx {
-                tx.execute(
-                    "UPDATE transaction_items
-                     SET cogs_paise = ?1, unit_cost_paise = ?2
-                     WHERE transaction_id = ?3 AND item_id = ?4",
-                    params![cogs, eff_unit, tx_id, item_id],
-                )?;
-                // Recompute parent transaction total_cogs_paise and gross_profit_paise
-                tx.execute(
-                    "UPDATE transactions
-                     SET total_cogs_paise = COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
-                         gross_profit_paise = subtotal_paise - COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
-                         updated_at = ?2
-                     WHERE id = ?1",
-                    params![tx_id, now],
-                )?;
+            // Update linked SALE transaction COGS + GP only when movement came from a SALE
+            if reason == "SALE" {
+                if let Some(ref tx_id) = linked_tx {
+                    tx.execute(
+                        "UPDATE transaction_items
+                         SET cogs_paise = ?1, unit_cost_paise = ?2
+                         WHERE transaction_id = ?3 AND item_id = ?4",
+                        params![cogs, eff_unit, tx_id, item_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE transactions
+                         SET total_cogs_paise = COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
+                             gross_profit_paise = subtotal_paise - COALESCE((SELECT SUM(COALESCE(cogs_paise,0)) FROM transaction_items WHERE transaction_id = ?1), 0),
+                             updated_at = ?2
+                         WHERE id = ?1",
+                        params![tx_id, now],
+                    )?;
+                }
             }
         }
     }

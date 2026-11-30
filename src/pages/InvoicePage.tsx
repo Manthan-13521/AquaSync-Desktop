@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FileText, Plus, Trash2, Printer, Download, Eye, Edit3 } from "lucide-react";
+import { Link } from "react-router-dom";
+import { AlertTriangle, FileText, Plus, Trash2, Printer, Download, Eye, Edit3 } from "lucide-react";
 import toast from "react-hot-toast";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { useAuth } from "../lib/auth";
@@ -74,10 +75,18 @@ export function InvoicePage() {
     }
   }, [invNumTouched, nextNumQuery.data]);
 
+  const isNonTaxGst =
+    profile?.gstRegistrationType === "UNREGISTERED" || profile?.gstRegistrationType === "COMPOSITION";
+  const isGstPending = !profile?.gstRegistrationType || profile.gstRegistrationType === "PENDING_CONFIRMATION";
+
   useEffect(() => {
     if (!profile) return;
     setBdesc((prev) => prev || profile.invoiceDescription);
-    if (profile.igstBps > 0 && profile.cgstBps === 0 && profile.sgstBps === 0) {
+    if (profile.gstRegistrationType === "UNREGISTERED" || profile.gstRegistrationType === "COMPOSITION") {
+      setCgstPct("0");
+      setSgstPct("0");
+      setIgstPct("0");
+    } else if (profile.igstBps > 0 && profile.cgstBps === 0 && profile.sgstBps === 0) {
       setCgstPct("0");
       setSgstPct("0");
       setIgstPct((profile.igstBps / 100).toString());
@@ -469,6 +478,17 @@ export function InvoicePage() {
                   </button>
                 )}
               </div>
+              {isGstPending && (
+                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-300 flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    GST registration &amp; tax mode are still <strong>Pending Confirmation</strong>.
+                  </span>
+                  <Link to="/settings" className="underline font-medium shrink-0">
+                    Confirm GST Settings →
+                  </Link>
+                </div>
+              )}
               <select
                 aria-label="Link to recorded sale"
                 value={linkedSaleId}
@@ -686,6 +706,13 @@ export function InvoicePage() {
           <div className="space-y-5">
             <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
               <h2 className="font-semibold text-sm">GST Tax & Summary</h2>
+              {isNonTaxGst && (
+                <div className="p-2.5 rounded-xl bg-sky-500/10 border border-sky-500/25 text-[11px] text-sky-300">
+                  {profile?.gstRegistrationType === "UNREGISTERED"
+                    ? "Unregistered supplier: Bill of Supply Mode (0% GST enforced)."
+                    : "Composition Scheme: 0% GST collection enforced on invoices."}
+                </div>
+              )}
               <div className="grid grid-cols-3 gap-2">
                 <div>
                   <label className="block text-[11px] text-muted mb-1">CGST %</label>
@@ -693,12 +720,13 @@ export function InvoicePage() {
                     type="number"
                     step="0.01"
                     min="0"
+                    disabled={isNonTaxGst}
                     value={cgstPct}
                     onChange={(e) => {
                       setCgstPct(e.target.value);
                       if (parseFloat(e.target.value) > 0) setIgstPct("0");
                     }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
                   />
                 </div>
                 <div>
@@ -707,12 +735,13 @@ export function InvoicePage() {
                     type="number"
                     step="0.01"
                     min="0"
+                    disabled={isNonTaxGst}
                     value={sgstPct}
                     onChange={(e) => {
                       setSgstPct(e.target.value);
                       if (parseFloat(e.target.value) > 0) setIgstPct("0");
                     }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
                   />
                 </div>
                 <div>
@@ -721,6 +750,7 @@ export function InvoicePage() {
                     type="number"
                     step="0.01"
                     min="0"
+                    disabled={isNonTaxGst}
                     value={igstPct}
                     onChange={(e) => {
                       setIgstPct(e.target.value);
@@ -729,7 +759,7 @@ export function InvoicePage() {
                         setSgstPct("0");
                       }
                     }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-sm disabled:opacity-50"
                   />
                 </div>
               </div>

@@ -1,3 +1,4 @@
+pub mod accounting;
 pub mod analytics;
 pub mod business;
 pub mod costing;
@@ -5,9 +6,14 @@ pub mod customers;
 pub mod engine;
 pub mod expenses;
 pub mod exports;
+pub mod health;
 pub mod inventory;
 pub mod labour;
 pub mod ledger;
+pub mod manufacturing;
+pub mod orders;
+pub mod pricing;
+pub mod stock_verify;
 
 use crate::error::{AppError, AppResult};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveTime, TimeZone, Utc};
@@ -86,7 +92,11 @@ pub fn parse_tx_date(input: Option<&str>) -> AppResult<(String, i64)> {
         }
         Some(raw) if raw.len() == 10 => {
             let d = parse_date_key(raw)?;
-            // Anchor mid-day IST (12:00:00) for date-only entries so TZ edge cases never shift day
+            let now_utc = Utc::now();
+            if d == now_utc.with_timezone(&Kolkata).date_naive() {
+                return Ok((d.format("%Y-%m-%d").to_string(), now_utc.timestamp_millis()));
+            }
+            // Anchor mid-day IST (12:00:00) for historical/future date-only entries
             let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
             let dt = Kolkata
                 .from_local_datetime(&d.and_time(noon))

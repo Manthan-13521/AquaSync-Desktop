@@ -408,6 +408,8 @@ export interface InventoryItemRecord {
   category: string;
   unit: string;
   currentStockMilli: number;
+  reservedStockMilli: number;
+  availableStockMilli: number;
   minimumStockMilli: number;
   version: number;
   updatedAt: string;
@@ -966,6 +968,90 @@ export const ipc = {
     authedInvoke<ShortcutBinding[]>("cmd_save_shortcuts", { updates }),
   resetShortcuts: () => authedInvoke<ShortcutBinding[]>("cmd_reset_shortcuts"),
   getDbInstanceInfo: () => authedInvoke<DbInstanceInfo>("cmd_get_db_instance_info"),
+
+  // V1.3 Double-Entry Accounting
+  listAccounts: () => authedInvoke<AccountRecord[]>("cmd_list_accounts"),
+  createAccount: (input: CreateAccountInput) =>
+    authedInvoke<AccountRecord>("cmd_create_account", { input }),
+  postManualJournal: (input: ManualJournalInput) =>
+    authedInvoke<string>("cmd_post_manual_journal", { input }),
+  getDayBook: (filter: DayBookFilter) =>
+    authedInvoke<DayBookResponse>("cmd_get_day_book", { filter }),
+  getGeneralLedger: (accountId: string, startDate?: string, endDate?: string) =>
+    authedInvoke<GeneralLedgerResponse>("cmd_get_general_ledger", { accountId, startDate, endDate }),
+  getTrialBalance: (asOfDate?: string) =>
+    authedInvoke<TrialBalanceResponse>("cmd_get_trial_balance", { asOfDate }),
+  getProfitAndLoss: (startDate?: string, endDate?: string) =>
+    authedInvoke<ProfitAndLossStatement>("cmd_get_profit_and_loss", { startDate, endDate }),
+  getBalanceSheet: (asOfDate?: string) =>
+    authedInvoke<BalanceSheetStatement>("cmd_get_balance_sheet", { asOfDate }),
+  getCashFlowStatement: (startDate?: string, endDate?: string) =>
+    authedInvoke<CashFlowStatement>("cmd_get_cash_flow_statement", { startDate, endDate }),
+
+  // V1.3 Manufacturing
+  createBom: (input: CreateBomInput) => authedInvoke<BomRecord>("cmd_create_bom", { input }),
+  updateBom: (input: UpdateBomInput) => authedInvoke<BomRecord>("cmd_update_bom", { input }),
+  archiveBom: (bomId: string) => authedInvoke<void>("cmd_archive_bom", { bomId }),
+  listBoms: (includeInactive?: boolean) =>
+    authedInvoke<BomRecord[]>("cmd_list_boms", { includeInactive }),
+  getBomDetail: (bomId: string) => authedInvoke<BomRecord>("cmd_get_bom_detail", { bomId }),
+  checkBomAvailability: (bomId: string, plannedQtyMilli: number) =>
+    authedInvoke<BomAvailabilityCheck>("cmd_check_bom_availability", { bomId, plannedQtyMilli }),
+  createProductionBatch: (input: CreateProductionBatchInput) =>
+    authedInvoke<ProductionBatchRecord>("cmd_create_production_batch", { input }),
+  completeProductionBatch: (input: CompleteProductionBatchInput) =>
+    authedInvoke<ProductionBatchRecord>("cmd_complete_production_batch", { input }),
+  reverseProductionBatch: (batchId: string, reason: string) =>
+    authedInvoke<ProductionBatchRecord>("cmd_reverse_production_batch", { batchId, reason }),
+  listProductionBatches: (statusFilter?: string, limit?: number) =>
+    authedInvoke<ProductionBatchRecord[]>("cmd_list_production_batches", { statusFilter, limit }),
+  getProductionBatchDetail: (batchId: string) =>
+    authedInvoke<ProductionBatchRecord>("cmd_get_production_batch_detail", { batchId }),
+
+  // V1.3 Product Price History & Stock Context
+  getProductPriceContext: (customerId: string | null | undefined, itemId: string) =>
+    authedInvoke<ProductPriceContext>("cmd_get_product_price_context", {
+      customerId: customerId || undefined,
+      itemId,
+    }),
+
+  // V1.3 Orders & Delivery
+  createOrder: (input: CreateOrderInput) => authedInvoke<OrderRecord>("cmd_create_order", { input }),
+  dispatchOrder: (input: DispatchOrderInput) =>
+    authedInvoke<OrderRecord>("cmd_dispatch_order", { input }),
+  confirmOrderDelivery: (orderId: string) =>
+    authedInvoke<OrderRecord>("cmd_confirm_order_delivery", { orderId }),
+  cancelOrder: (input: CancelOrderInput) => authedInvoke<OrderRecord>("cmd_cancel_order", { input }),
+  listOrders: (statusFilter?: string, customerId?: string, limit?: number) =>
+    authedInvoke<OrderRecord[]>("cmd_list_orders", { statusFilter, customerId, limit }),
+  getOrderDetail: (orderId: string) => authedInvoke<OrderRecord>("cmd_get_order_detail", { orderId }),
+
+  // V1.3 Physical Stock Verification
+  createStockVerification: (input: CreateStockVerificationInput) =>
+    authedInvoke<StockVerificationRecord>("cmd_create_stock_verification", { input }),
+  applyStockVerification: (verificationId: string, authorizedByOwner: boolean) =>
+    authedInvoke<StockVerificationRecord>("cmd_apply_stock_verification", {
+      verificationId,
+      authorizedByOwner,
+    }),
+  rejectStockVerification: (verificationId: string) =>
+    authedInvoke<StockVerificationRecord>("cmd_reject_stock_verification", { verificationId }),
+  listStockVerifications: (limit?: number) =>
+    authedInvoke<StockVerificationRecord[]>("cmd_list_stock_verifications", { limit }),
+  getStockVerificationDetail: (verificationId: string) =>
+    authedInvoke<StockVerificationRecord>("cmd_get_stock_verification_detail", { verificationId }),
+
+  // V1.3 Business Health Auditing Engine
+  getHealthRules: () => authedInvoke<HealthRulesConfig>("cmd_get_health_rules"),
+  updateHealthRules: (input: UpdateHealthRulesInput) =>
+    authedInvoke<HealthRulesConfig>("cmd_update_health_rules", { input }),
+  runBusinessHealthScan: () =>
+    authedInvoke<BusinessHealthScanResult>("cmd_run_business_health_scan"),
+  runQuickHealthPulse: () => authedInvoke<QuickHealthPulse>("cmd_run_quick_health_pulse"),
+  listHealthIssues: (statusFilter?: string) =>
+    authedInvoke<BusinessHealthIssue[]>("cmd_list_health_issues", { statusFilter }),
+  updateHealthIssueStatus: (issueId: string, status: string) =>
+    authedInvoke<BusinessHealthIssue>("cmd_update_health_issue_status", { issueId, status }),
 } as const;
 
 // ─── V1.1 Types ────────────────────────────────────────────────────────────
@@ -1107,6 +1193,554 @@ export interface ShortcutBinding {
 export interface DbInstanceInfo {
   dbInstanceId: string;
   appVersion: string;
+}
+
+// ─── V1.3 Types ────────────────────────────────────────────────────────────
+
+export interface AccountRecord {
+  id: string;
+  code: string;
+  name: string;
+  accountType: string;
+  subType: string;
+  isSystem: boolean;
+  isActive: boolean;
+  debitTotalPaise: number;
+  creditTotalPaise: number;
+  balancePaise: number;
+}
+
+export interface CreateAccountInput {
+  code: string;
+  name: string;
+  accountType: string;
+  subType?: string;
+}
+
+export interface ManualJournalLineInput {
+  accountId: string;
+  partyId?: string;
+  debitPaise: number;
+  creditPaise: number;
+}
+
+export interface ManualJournalInput {
+  entryDate?: string;
+  narration: string;
+  lines: ManualJournalLineInput[];
+  idempotencyKey: string;
+}
+
+export interface JournalLineView {
+  id: string;
+  accountId: string;
+  accountCode: string;
+  accountName: string;
+  accountType: string;
+  partyId?: string;
+  partyName?: string;
+  debitPaise: number;
+  creditPaise: number;
+}
+
+export interface JournalEntryView {
+  id: string;
+  entryNo: number;
+  entryDate: string;
+  sourceType: string;
+  sourceId?: string;
+  narration: string;
+  isReversed: boolean;
+  isCompleteCost: boolean;
+  totalPaise: number;
+  lines: JournalLineView[];
+  createdAt: string;
+}
+
+export interface DayBookFilter {
+  startDate?: string;
+  endDate?: string;
+  sourceType?: string;
+  search?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface DayBookResponse {
+  data: JournalEntryView[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
+export interface GeneralLedgerLine {
+  entryId: string;
+  entryNo: number;
+  entryDate: string;
+  sourceType: string;
+  narration: string;
+  debitPaise: number;
+  creditPaise: number;
+  runningBalancePaise: number;
+}
+
+export interface GeneralLedgerResponse {
+  account: AccountRecord;
+  openingBalancePaise: number;
+  closingBalancePaise: number;
+  lines: GeneralLedgerLine[];
+}
+
+export interface TrialBalanceRow {
+  accountId: string;
+  code: string;
+  name: string;
+  accountType: string;
+  debitPaise: number;
+  creditPaise: number;
+}
+
+export interface TrialBalanceResponse {
+  asOfDate: string;
+  rows: TrialBalanceRow[];
+  totalDebitsPaise: number;
+  totalCreditsPaise: number;
+  isBalanced: boolean;
+}
+
+export interface ProfitAndLossLine {
+  accountId: string;
+  name: string;
+  amountPaise: number;
+}
+
+export interface ProfitAndLossStatement {
+  startDate: string;
+  endDate: string;
+  salesRevenuePaise: number;
+  salesReturnsPaise: number;
+  otherIncomePaise: number;
+  netRevenuePaise: number;
+  cogsPaise: number;
+  grossProfitPaise: number;
+  operatingExpenses: ProfitAndLossLine[];
+  totalOperatingExpensesPaise: number;
+  netProfitPaise: number;
+  uncostedEntriesCount: number;
+  gstPolicyPending: boolean;
+  completenessWarning?: string;
+}
+
+export interface BalanceSheetSectionRow {
+  accountId: string;
+  code: string;
+  name: string;
+  amountPaise: number;
+}
+
+export interface BalanceSheetStatement {
+  asOfDate: string;
+  assets: BalanceSheetSectionRow[];
+  totalAssetsPaise: number;
+  liabilities: BalanceSheetSectionRow[];
+  totalLiabilitiesPaise: number;
+  equity: BalanceSheetSectionRow[];
+  currentNetProfitPaise: number;
+  totalEquityAndProfitPaise: number;
+  isBalanced: boolean;
+  differencePaise: number;
+  completenessWarning?: string;
+}
+
+export interface CashFlowStatement {
+  startDate: string;
+  endDate: string;
+  cashInflowsPaise: number;
+  cashOutflowsPaise: number;
+  netCashFlowPaise: number;
+  cashInHandPaise: number;
+  bankAndUpiPaise: number;
+  totalCashAndBankPaise: number;
+  breakdown: ProfitAndLossLine[];
+}
+
+export interface BomItemInput {
+  materialItemId: string;
+  qtyPerBatchMilli: number;
+  defaultScrapPctBps?: number;
+  notes?: string;
+}
+
+export interface CreateBomInput {
+  finishedItemId: string;
+  name: string;
+  outputQtyMilli: number;
+  standardLabourPaise?: number;
+  standardOverheadPaise?: number;
+  notes?: string;
+  items: BomItemInput[];
+}
+
+export interface UpdateBomInput {
+  id: string;
+  name: string;
+  outputQtyMilli: number;
+  standardLabourPaise: number;
+  standardOverheadPaise: number;
+  notes?: string;
+  items: BomItemInput[];
+}
+
+export interface BomItemView {
+  id: string;
+  bomId: string;
+  materialItemId: string;
+  materialName: string;
+  materialSku: string;
+  materialUnit: string;
+  qtyPerBatchMilli: number;
+  defaultScrapPctBps: number;
+  currentAvgCostPaise: number;
+  physicalStockMilli: number;
+  reservedStockMilli: number;
+  availableStockMilli: number;
+  notes: string;
+}
+
+export interface BomRecord {
+  id: string;
+  finishedItemId: string;
+  finishedItemName: string;
+  finishedItemSku: string;
+  finishedItemUnit: string;
+  name: string;
+  outputQtyMilli: number;
+  standardLabourPaise: number;
+  standardOverheadPaise: number;
+  notes: string;
+  isActive: boolean;
+  estimatedMaterialCostPaise: number;
+  estimatedUnitCostPaise: number;
+  items: BomItemView[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BomMaterialAvailabilityRow {
+  materialItemId: string;
+  materialName: string;
+  materialSku: string;
+  materialUnit: string;
+  requiredQtyMilli: number;
+  physicalStockMilli: number;
+  reservedStockMilli: number;
+  availableStockMilli: number;
+  shortageMilli: number;
+  avgCostPaise: number;
+  estimatedCostPaise: number;
+}
+
+export interface BomAvailabilityCheck {
+  bomId: string;
+  plannedQtyMilli: number;
+  allMaterialsAvailable: boolean;
+  estimatedMaterialCostPaise: number;
+  estimatedLabourPaise: number;
+  estimatedOverheadPaise: number;
+  estimatedTotalCostPaise: number;
+  estimatedUnitCostPaise: number;
+  materials: BomMaterialAvailabilityRow[];
+}
+
+export interface ProductionConsumptionInput {
+  materialItemId: string;
+  plannedQtyMilli: number;
+  actualQtyMilli: number;
+  wastageQtyMilli?: number;
+}
+
+export interface CreateProductionBatchInput {
+  bomId?: string;
+  finishedItemId: string;
+  batchDate?: string;
+  mode?: "DRAFT" | "START_WIP" | "PRODUCE_NOW";
+  plannedQtyMilli: number;
+  goodQtyMilli?: number;
+  wastageQtyMilli?: number;
+  damagedQtyMilli?: number;
+  scrapQtyMilli?: number;
+  scrapRecoveryPaise?: number;
+  labourCostPaise?: number;
+  overheadCostPaise?: number;
+  labourSource?: "ABSORBED_INTERNAL" | "CASH_PAID_DIRECT" | "ACCRUED_LABOUR";
+  consumptions: ProductionConsumptionInput[];
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface CompleteProductionBatchInput {
+  batchId: string;
+  goodQtyMilli: number;
+  wastageQtyMilli?: number;
+  damagedQtyMilli?: number;
+  scrapQtyMilli?: number;
+  scrapRecoveryPaise?: number;
+  labourCostPaise?: number;
+  overheadCostPaise?: number;
+  labourSource?: "ABSORBED_INTERNAL" | "CASH_PAID_DIRECT" | "ACCRUED_LABOUR";
+  completionDate?: string;
+  notes?: string;
+}
+
+export interface ProductionConsumptionRecord {
+  id: string;
+  batchId: string;
+  materialItemId: string;
+  materialName: string;
+  materialSku: string;
+  materialUnit: string;
+  plannedQtyMilli: number;
+  actualQtyMilli: number;
+  wastageQtyMilli: number;
+  unitCostPaise: number;
+  totalCostPaise: number;
+}
+
+export interface ProductionBatchRecord {
+  id: string;
+  batchNo: string;
+  bomId?: string;
+  finishedItemId: string;
+  finishedItemName: string;
+  finishedItemSku: string;
+  finishedItemUnit: string;
+  batchDate: string;
+  status: string;
+  plannedQtyMilli: number;
+  goodQtyMilli: number;
+  wastageQtyMilli: number;
+  damagedQtyMilli: number;
+  scrapQtyMilli: number;
+  scrapRecoveryPaise: number;
+  estimatedMaterialCostPaise: number;
+  actualMaterialCostPaise: number;
+  labourCostPaise: number;
+  overheadCostPaise: number;
+  totalActualCostPaise: number;
+  unitFinishedCostPaise: number;
+  labourSource: string;
+  isReversed: boolean;
+  notes: string;
+  consumptions: ProductionConsumptionRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProductPriceContext {
+  itemId: string;
+  itemName: string;
+  sku: string;
+  unit: string;
+  hsnCode: string;
+  defaultGstBps: number;
+  defaultSellPricePaise: number;
+  avgCostPaise: number;
+  physicalStockMilli: number;
+  reservedStockMilli: number;
+  availableStockMilli: number;
+  lastCustomerPricePaise?: number;
+  lastCustomerSaleDate?: string;
+  lastCustomerTxId?: string;
+}
+
+export interface OrderItemInput {
+  itemId?: string;
+  name: string;
+  orderedQtyMilli: number;
+  agreedPricePaise: number;
+  hsnCode?: string;
+}
+
+export interface CreateOrderInput {
+  customerId: string;
+  orderDate?: string;
+  expectedDeliveryDate?: string;
+  reserveStock: boolean;
+  advancePaidPaise?: number;
+  advancePaymentMethod?: string;
+  items: OrderItemInput[];
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface DispatchOrderItemInput {
+  orderItemId: string;
+  dispatchQtyMilli: number;
+}
+
+export interface DispatchOrderInput {
+  orderId: string;
+  dispatchDate?: string;
+  outwardFreightPaise?: number;
+  paidOnDispatchPaise?: number;
+  paymentMethod?: string;
+  items: DispatchOrderItemInput[];
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface CancelOrderInput {
+  orderId: string;
+  reason?: string;
+  refundAdvanceMethod?: string;
+}
+
+export interface OrderItemRecord {
+  id: string;
+  orderId: string;
+  itemId?: string;
+  name: string;
+  orderedQtyMilli: number;
+  dispatchedQtyMilli: number;
+  remainingQtyMilli: number;
+  reservedQtyMilli: number;
+  agreedPricePaise: number;
+  hsnCode: string;
+}
+
+export interface OrderDispatchRecord {
+  id: string;
+  orderId: string;
+  dispatchDate: string;
+  saleTransactionId?: string;
+  outwardFreightPaise: number;
+  deliveryStatus: string;
+  deliveredAt?: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface OrderRecord {
+  id: string;
+  orderNo: string;
+  customerId: string;
+  customerName: string;
+  orderDate: string;
+  expectedDeliveryDate: string;
+  status: string;
+  reserveStock: boolean;
+  totalAmountPaise: number;
+  advancePaidPaise: number;
+  advancePaymentMethod?: string;
+  dispatchedAmountPaise: number;
+  notes: string;
+  items: OrderItemRecord[];
+  dispatches: OrderDispatchRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StockVerificationItemInput {
+  itemId: string;
+  systemQtyAtCountMilli: number;
+  systemVersionAtCount: number;
+  countedQtyMilli: number;
+  reason: string;
+  notes?: string;
+}
+
+export interface CreateStockVerificationInput {
+  verificationDate?: string;
+  applyNow: boolean;
+  authorizedByOwner: boolean;
+  notes?: string;
+  items: StockVerificationItemInput[];
+  idempotencyKey: string;
+}
+
+export interface StockVerificationItemView {
+  id: string;
+  verificationId: string;
+  itemId: string;
+  itemName: string;
+  itemSku: string;
+  itemUnit: string;
+  systemQtyAtCountMilli: number;
+  systemVersionAtCount: number;
+  countedQtyMilli: number;
+  diffQtyMilli: number;
+  unitCostPaise: number;
+  varianceValuePaise: number;
+  reason: string;
+  notes: string;
+}
+
+export interface StockVerificationRecord {
+  id: string;
+  verificationNo: string;
+  verificationDate: string;
+  status: string;
+  totalVariancePaise: number;
+  authorizedByOwner: boolean;
+  notes: string;
+  items: StockVerificationItemView[];
+  createdAt: string;
+  appliedAt?: string;
+}
+
+export interface HealthRulesConfig {
+  unusualExpenseMultiplierBps: number;
+  unusualExpenseAbsPaise: number;
+  lowMarginThresholdBps: number;
+  duplicateWindowDays: number;
+  scanOnStartup: boolean;
+  updatedAt: string;
+}
+
+export interface UpdateHealthRulesInput {
+  unusualExpenseMultiplierBps: number;
+  unusualExpenseAbsPaise: number;
+  lowMarginThresholdBps: number;
+  duplicateWindowDays: number;
+  scanOnStartup: boolean;
+}
+
+export interface BusinessHealthIssue {
+  id: string;
+  scanId: string;
+  ruleCode: string;
+  severity: "CRITICAL" | "WARNING" | "INFO";
+  title: string;
+  whatHappened: string;
+  whyItMatters: string;
+  howToResolve: string;
+  entityType: string;
+  entityId: string;
+  navRoute: string;
+  status: "OPEN" | "ACKNOWLEDGED" | "RESOLVED";
+  detectedAt: string;
+  resolvedAt?: string;
+}
+
+export interface BusinessHealthScanResult {
+  scanId: string;
+  scannedAt: string;
+  healthScore: number;
+  criticalCount: number;
+  warningCount: number;
+  infoCount: number;
+  openCount: number;
+  issues: BusinessHealthIssue[];
+}
+
+export interface QuickHealthPulse {
+  criticalCount: number;
+  warningCount: number;
+  infoCount: number;
+  balanceMismatches: number;
+  unbalancedJournals: number;
+  gstPolicyPending: boolean;
 }
 
 // ─── Precision Formatting & Parsing Helpers ────────────────────────────────

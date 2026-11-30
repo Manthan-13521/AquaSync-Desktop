@@ -545,6 +545,8 @@ pub struct InventoryItemRecord {
     pub category: String,
     pub unit: String,
     pub current_stock_milli: i64,
+    pub reserved_stock_milli: i64,
+    pub available_stock_milli: i64,
     pub minimum_stock_milli: i64,
     pub version: i64,
     pub updated_at: String,

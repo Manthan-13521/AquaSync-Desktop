@@ -16,6 +16,7 @@ import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
 import {
   calcLineAmountPaise,
@@ -29,6 +30,7 @@ import {
   rupeesToPaise,
   todayIST,
   type InventoryItemRecord,
+  type ProductPriceContext,
   type TransactionRecord,
 } from "../lib/ipc";
 import { useShortcutListener } from "../lib/shortcuts";
@@ -67,6 +69,7 @@ export function SalesPage() {
   const [notes, setNotes] = useState("");
   const [attId, setAttId] = useState<string | undefined>();
   const [draftIdemKey, setDraftIdemKey] = useState(() => generateIdempotencyKey());
+  const [priceContexts, setPriceContexts] = useState<Record<string, ProductPriceContext>>({});
 
   const openNewSaleModal = (type: "sent" | "received" = "sent") => {
     setSaleType(type);
@@ -82,8 +85,20 @@ export function SalesPage() {
     }
   }, [searchParams, setSearchParams]);
 
+  useEffect(() => {
+    if (!showModal) return;
+    items.forEach(async (it) => {
+      if (!it.itemId) return;
+      try {
+        const ctx = await ipc.getProductPriceContext(customerId || undefined, it.itemId);
+        setPriceContexts((prev) => ({ ...prev, [it.itemId]: ctx }));
+      } catch {
+        // Ignore transient price context lookup error
+      }
+    });
+  }, [customerId, showModal, items]);
+
   useShortcutListener("new_sale", () => openNewSaleModal("sent"));
-  useShortcutListener("new_purchase", () => openNewSaleModal("received"));
   useShortcutListener("new_record", () => openNewSaleModal("sent"));
 
   const filter = {
@@ -202,8 +217,9 @@ export function SalesPage() {
     const inv = it.itemId ? invItems.find((x) => x.id === it.itemId) : undefined;
     if (inv) {
       const qtyMilli = parseQtyMilli(it.qty);
-      if (saleType === "sent" && qtyMilli > inv.currentStockMilli) {
-        stockShortfallMsg = `Only ${formatMilli(inv.currentStockMilli)} ${inv.unit} of ${inv.name} in stock`;
+      const availMilli = inv.availableStockMilli ?? inv.currentStockMilli;
+      if (saleType === "sent" && qtyMilli > availMilli) {
+        stockShortfallMsg = `Only ${formatMilli(availMilli)} ${inv.unit} of ${inv.name} available${inv.reservedStockMilli > 0 ? ` (${formatMilli(inv.reservedStockMilli)} reserved for orders)` : ""}`;
       }
       if ((inv.avgCostPaise ?? 0) > 0) {
         estCogsPaise += Math.round(((inv.avgCostPaise ?? 0) * qtyMilli) / 1000);
@@ -587,46 +603,39 @@ export function SalesPage() {
                 <div key={idx} className="space-y-1.5">
                   <div className="grid grid-cols-12 gap-2 items-center">
                     <div className="col-span-5 space-y-1">
-                      <select
-                        aria-label={`Select inventory product ${idx + 1}`}
+                      <InventorySearchSelect
                         value={it.itemId}
-                        onChange={(e) => {
-                          const pickedId = e.target.value;
-                          if (!pickedId) {
+                        onSelect={async (found) => {
+                          if (!found) {
                             setItems((p) =>
-                              p.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r))
+                              p.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r)),
                             );
                             return;
                           }
-                          const found = invItems.find((x) => x.id === pickedId);
-                          if (found) {
-                            setItems((p) =>
-                              p.map((r, i) =>
-                                i === idx
-                                  ? {
-                                      ...r,
-                                      itemId: found.id,
-                                      name: found.name,
-                                      hsnCode: found.hsnCode,
-                                      price:
-                                        (found.defaultSellPricePaise ?? 0) > 0
-                                          ? ((found.defaultSellPricePaise ?? 0) / 100).toFixed(2)
-                                          : r.price,
-                                    }
-                                  : r
-                              )
-                            );
+                          let ctx: ProductPriceContext | undefined;
+                          try {
+                            ctx = await ipc.getProductPriceContext(customerId || undefined, found.id);
+                            setPriceContexts((prev) => ({ ...prev, [found.id]: ctx! }));
+                          } catch {
+                            ctx = undefined;
                           }
+                          const defPrice = ctx?.defaultSellPricePaise ?? found.defaultSellPricePaise ?? 0;
+                          setItems((p) =>
+                            p.map((r, i) =>
+                              i === idx
+                                ? {
+                                    ...r,
+                                    itemId: found.id,
+                                    name: found.name,
+                                    hsnCode: found.hsnCode,
+                                    price: defPrice > 0 ? (defPrice / 100).toFixed(2) : r.price,
+                                  }
+                                : r,
+                            ),
+                          );
                         }}
-                        className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-xs"
-                      >
-                        <option value="">Custom / Service Item</option>
-                        {invItems.map((inv) => (
-                          <option key={inv.id} value={inv.id}>
-                            {inv.name} ({formatMilli(inv.currentStockMilli)} {inv.unit})
-                          </option>
-                        ))}
-                      </select>
+                        placeholder="Search stock product (or leave empty for custom)"
+                      />
                       <input
                         required
                         placeholder="Product"
@@ -670,14 +679,36 @@ export function SalesPage() {
                       <Trash2 className="w-4 h-4" />
                     </button>
                   </div>
-                  {linkedInv && (
-                    <div className="text-[11px] text-muted pl-1">
-                      In Stock: <span className="font-mono text-foreground">{formatMilli(linkedInv.currentStockMilli)} {linkedInv.unit}</span>
-                      {(linkedInv.avgCostPaise ?? 0) > 0 && (
-                        <> · Avg Cost: <span className="font-mono">{formatRupees(linkedInv.avgCostPaise ?? 0)}</span></>
-                      )}
-                    </div>
-                  )}
+                  {(linkedInv || (it.itemId && priceContexts[it.itemId])) && (() => {
+                    const ctx = it.itemId ? priceContexts[it.itemId] : undefined;
+                    const avgCost = ctx?.avgCostPaise ?? linkedInv?.avgCostPaise ?? 0;
+                    const defSell = ctx?.defaultSellPricePaise ?? linkedInv?.defaultSellPricePaise ?? 0;
+                    const avail = ctx?.availableStockMilli ?? linkedInv?.availableStockMilli ?? linkedInv?.currentStockMilli ?? 0;
+                    const unit = ctx?.unit ?? linkedInv?.unit ?? "";
+                    const sellPaise = rupeesToPaise(it.price);
+                    const belowCost = saleType === "sent" && avgCost > 0 && sellPaise > 0 && sellPaise < avgCost;
+                    return (
+                      <div className="p-2.5 rounded-xl bg-background/70 border border-border/70 text-[11px] space-y-1">
+                        <div className="flex flex-wrap items-center gap-3 text-muted">
+                          <span>Available: <strong className="font-mono text-foreground">{formatMilli(avail)} {unit}</strong></span>
+                          {defSell > 0 && <span>Default price: <strong className="font-mono text-foreground">{formatRupees(defSell)}</strong></span>}
+                          {avgCost > 0 && <span>Cost: <strong className="font-mono text-foreground">{formatRupees(avgCost)}</strong></span>}
+                          {ctx && (
+                            <span className="text-brand font-medium">
+                              {ctx.lastCustomerPricePaise !== undefined && ctx.lastCustomerPricePaise !== null
+                                ? `Last sold to this customer at ${formatRupees(ctx.lastCustomerPricePaise)} (${ctx.lastCustomerSaleDate})`
+                                : "First sale of this product to this customer"}
+                            </span>
+                          )}
+                        </div>
+                        {belowCost && (
+                          <div className="text-amber-400 font-semibold">
+                            Selling price ({formatRupees(sellPaise)}) is below product cost ({formatRupees(avgCost)}) — this line will make a loss.
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })}
@@ -696,7 +727,7 @@ export function SalesPage() {
               />
             </div>
             <div>
-              <label className="block text-xs text-muted mb-1">Paid Inline (₹)</label>
+              <label className="block text-xs text-muted mb-1">Paid Now (₹)</label>
               <input
                 type="number"
                 step="0.01"

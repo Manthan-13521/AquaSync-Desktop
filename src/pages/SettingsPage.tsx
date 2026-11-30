@@ -37,6 +37,7 @@ export function SettingsPage() {
   );
   const [fyStartMonth, setFyStartMonth] = useState("4");
   const [invoicePrefix, setInvoicePrefix] = useState("INV-");
+  const [allowNegativeStock, setAllowNegativeStock] = useState(false);
 
   const [confirmRestore, setConfirmRestore] = useState<{ backupId: string; path: string } | null>(null);
   const [confirmRevokeAgents, setConfirmRevokeAgents] = useState(false);
@@ -67,6 +68,7 @@ export function SettingsPage() {
     if (profile.gstPriceMode) setGstPriceMode(profile.gstPriceMode);
     if (profile.financialYearStartMonth) setFyStartMonth(String(profile.financialYearStartMonth));
     if (profile.invoicePrefix) setInvoicePrefix(profile.invoicePrefix);
+    setAllowNegativeStock(Boolean(profile.allowNegativeStock));
   }, [profile]);
 
   const backupsQuery = useQuery({
@@ -154,6 +156,7 @@ export function SettingsPage() {
         gstPriceMode,
         financialYearStartMonth: parseInt(fyStartMonth, 10) || 4,
         invoicePrefix: invoicePrefix.trim() || "INV-",
+        allowNegativeStock,
       }),
     onSuccess: async () => {
       toast.success("Business settings saved");
@@ -405,6 +408,27 @@ export function SettingsPage() {
               />
             </div>
           </div>
+          {(gstRegType === "UNREGISTERED" || gstRegType === "COMPOSITION") && (
+            <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs text-sky-300">
+              {gstRegType === "UNREGISTERED"
+                ? "Unregistered suppliers issue regular Bills of Supply with 0% GST tax charged on sales invoices."
+                : "Composition dealers cannot collect GST on outward invoices — GST rates are enforced at 0%."}
+            </div>
+          )}
+          <label className="flex items-start gap-2.5 p-3 rounded-xl bg-background/60 border border-border cursor-pointer text-xs">
+            <input
+              type="checkbox"
+              checked={allowNegativeStock}
+              onChange={(e) => setAllowNegativeStock(e.target.checked)}
+              className="mt-0.5 rounded border-input-border"
+            />
+            <div>
+              <span className="font-medium text-foreground">Allow selling items with insufficient stock</span>
+              <p className="text-muted mt-0.5">
+                Keep unchecked (recommended) so AquaSync prevents accidental negative physical stock and prompts stock purchases or manufacturing first.
+              </p>
+            </div>
+          </label>
         </div>
 
         <div className="flex justify-end">

@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import {
@@ -12,10 +12,12 @@ import {
   Eye,
   ChevronLeft,
   ChevronRight,
+  Truck,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
 import {
   calcLineAmountPaise,
@@ -30,6 +32,7 @@ import {
   rupeesToPaise,
   todayIST,
   type InventoryItemRecord,
+  type ProductPriceContext,
 } from "../lib/ipc";
 
 interface SaleDraftItem {
@@ -69,6 +72,21 @@ export function CustomerDetailPage() {
   const [salePaidAmt, setSalePaidAmt] = useState("0");
   const [salePayMethod, setSalePayMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [saleAttId, setSaleAttId] = useState<string | undefined>();
+  const [priceContexts, setPriceContexts] = useState<Record<string, ProductPriceContext>>({});
+
+  useEffect(() => {
+    if (!showSaleModal || !customerId || saleType !== "sent") return;
+    saleItems.forEach(async (it) => {
+      if (!it.itemId) return;
+      try {
+        const ctx = await ipc.getProductPriceContext(customerId, it.itemId);
+        setPriceContexts((prev) => ({ ...prev, [it.itemId]: ctx }));
+      } catch {
+        // Ignore transient lookup error
+      }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSaleModal, customerId, saleType]);
 
   // Payment modal
   const [showPayModal, setShowPayModal] = useState(false);
@@ -280,6 +298,12 @@ export function CustomerDetailPage() {
         </div>
 
         <div className="flex flex-wrap gap-2">
+          <Link
+            to="/orders"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-surface border border-border text-sm font-medium hover:bg-surface-hover"
+          >
+            <Truck className="w-4 h-4 text-brand" /> Orders
+          </Link>
           <button
             onClick={() => setShowSaleModal(true)}
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
@@ -535,93 +559,135 @@ export function CustomerDetailPage() {
                 + Add Item Row
               </button>
             </div>
-            {saleItems.map((it, idx) => (
-              <div key={idx} className="grid grid-cols-12 gap-2 items-center">
-                <div className="col-span-5 space-y-1">
-                  <select
-                    aria-label={`Select inventory product ${idx + 1}`}
-                    value={it.itemId}
-                    onChange={(e) => {
-                      const pickedId = e.target.value;
-                      if (!pickedId) {
-                        setSaleItems((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r)),
-                        );
-                        return;
+            {saleItems.map((it, idx) => {
+              const pickedInv = it.itemId ? invItems.find((x) => x.id === it.itemId) : undefined;
+              const pCtx = it.itemId ? priceContexts[it.itemId] : undefined;
+              const enteredRatePaise = rupeesToPaise(it.price || "0");
+              const enteredQtyMilli = parseQtyMilli(it.qty || "0");
+              const availMilli = pickedInv ? (pickedInv.availableStockMilli ?? pickedInv.currentStockMilli) : 0;
+              const belowCost =
+                saleType === "sent" &&
+                pCtx &&
+                pCtx.avgCostPaise > 0 &&
+                enteredRatePaise > 0 &&
+                enteredRatePaise < pCtx.avgCostPaise;
+              const exceedsAvail = saleType === "sent" && pickedInv && enteredQtyMilli > availMilli;
+              return (
+                <div key={idx} className="space-y-1.5 p-2.5 rounded-xl bg-background/40 border border-border">
+                  <div className="grid grid-cols-12 gap-2 items-start">
+                    <div className="col-span-5 space-y-1.5">
+                      <InventorySearchSelect
+                        value={it.itemId}
+                        placeholder="Search stock item or custom..."
+                        onSelect={async (found) => {
+                          if (!found) {
+                            setSaleItems((prev) =>
+                              prev.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r)),
+                            );
+                            return;
+                          }
+                          let ctx: ProductPriceContext | undefined;
+                          try {
+                            ctx = await ipc.getProductPriceContext(customerId, found.id);
+                            setPriceContexts((prev) => ({ ...prev, [found.id]: ctx! }));
+                          } catch {
+                            ctx = undefined;
+                          }
+                          const autoPricePaise = ctx?.defaultSellPricePaise ?? found.defaultSellPricePaise ?? 0;
+                          setSaleItems((prev) =>
+                            prev.map((r, i) =>
+                              i === idx
+                                ? {
+                                    ...r,
+                                    itemId: found.id,
+                                    name: found.name,
+                                    hsnCode: found.hsnCode,
+                                    price:
+                                      saleType === "sent" && autoPricePaise > 0
+                                        ? (autoPricePaise / 100).toFixed(2)
+                                        : r.price,
+                                  }
+                                : r,
+                            ),
+                          );
+                        }}
+                      />
+                      <input
+                        required
+                        placeholder="Product name"
+                        value={it.name}
+                        onChange={(e) =>
+                          setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
+                        }
+                        className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                      />
+                    </div>
+                    <input
+                      required
+                      type="number"
+                      step="0.001"
+                      min="0.001"
+                      placeholder="Qty"
+                      value={it.qty}
+                      onChange={(e) =>
+                        setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
                       }
-                      const found = invItems.find((x) => x.id === pickedId);
-                      if (found) {
-                        setSaleItems((prev) =>
-                          prev.map((r, i) =>
-                            i === idx
-                              ? {
-                                  ...r,
-                                  itemId: found.id,
-                                  name: found.name,
-                                  hsnCode: found.hsnCode,
-                                  price:
-                                    (found.defaultSellPricePaise ?? 0) > 0
-                                      ? ((found.defaultSellPricePaise ?? 0) / 100).toFixed(2)
-                                      : r.price,
-                                }
-                              : r,
-                          ),
-                        );
+                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                    />
+                    <input
+                      required
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      placeholder="Rate (₹)"
+                      value={it.price}
+                      onChange={(e) =>
+                        setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, price: e.target.value } : r)))
                       }
-                    }}
-                    className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border text-xs"
-                  >
-                    <option value="">Custom / Service Item</option>
-                    {invItems.map((inv) => (
-                      <option key={inv.id} value={inv.id}>
-                        {inv.name} ({formatMilli(inv.currentStockMilli)} {inv.unit})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    required
-                    placeholder="Product name"
-                    value={it.name}
-                    onChange={(e) =>
-                      setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, name: e.target.value } : r)))
-                    }
-                    className="w-full px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                  />
+                      className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
+                    />
+                    <button
+                      type="button"
+                      disabled={saleItems.length <= 1}
+                      onClick={() => setSaleItems((prev) => prev.filter((_, i) => i !== idx))}
+                      className="col-span-1 p-2 text-rose-400 disabled:opacity-30"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                  {saleType === "sent" && pCtx && (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] px-1">
+                      <span className="text-muted">
+                        Default Price: <strong className="text-foreground font-mono">{formatRupees(pCtx.defaultSellPricePaise)}</strong>
+                      </span>
+                      <span className="text-muted">
+                        {pCtx.lastCustomerPricePaise != null ? (
+                          <>
+                            Last Sold to {customer.name}:{" "}
+                            <strong className="text-emerald-400 font-mono">
+                              {formatRupees(pCtx.lastCustomerPricePaise)}
+                            </strong>
+                            {pCtx.lastCustomerSaleDate ? ` (${pCtx.lastCustomerSaleDate})` : ""}
+                          </>
+                        ) : (
+                          <span>First sale of this product to this customer</span>
+                        )}
+                      </span>
+                      {belowCost && (
+                        <span className="text-amber-400 font-medium">
+                          Selling below cost ({formatRupees(pCtx.avgCostPaise)} avg cost)
+                        </span>
+                      )}
+                      {exceedsAvail && pickedInv && (
+                        <span className="text-rose-400 font-medium">
+                          Only {formatMilli(availMilli)} {pickedInv.unit} available (after reservations)
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <input
-                  required
-                  type="number"
-                  step="0.001"
-                  min="0.001"
-                  placeholder="Qty"
-                  value={it.qty}
-                  onChange={(e) =>
-                    setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
-                  }
-                  className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <input
-                  required
-                  type="number"
-                  step="0.01"
-                  min="0.01"
-                  placeholder="Rate (₹)"
-                  value={it.price}
-                  onChange={(e) =>
-                    setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, price: e.target.value } : r)))
-                  }
-                  className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
-                />
-                <button
-                  type="button"
-                  disabled={saleItems.length <= 1}
-                  onClick={() => setSaleItems((prev) => prev.filter((_, i) => i !== idx))}
-                  className="col-span-1 p-2 text-rose-400 disabled:opacity-30"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className={`grid gap-3 ${salePaidPaise > 0 ? "grid-cols-3" : "grid-cols-2"}`}>
@@ -630,7 +696,7 @@ export function CustomerDetailPage() {
               <input type="number" step="0.01" min="0" value={transportCost} onChange={(e) => setTransportCost(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
             </div>
             <div>
-              <label className="block text-xs text-muted mb-1">Paid Inline (₹)</label>
+              <label className="block text-xs text-muted mb-1">Paid Now (₹)</label>
               <input type="number" step="0.01" min="0" value={salePaidAmt} onChange={(e) => setSalePaidAmt(e.target.value)} className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm" />
             </div>
             {salePaidPaise > 0 && (

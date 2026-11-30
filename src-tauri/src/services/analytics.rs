@@ -130,7 +130,7 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
 
     let (low_stock_alert_count, total_stock_value_paise): (i64, i64) = conn.query_row(
         "SELECT
-            COALESCE(SUM(CASE WHEN current_stock_milli <= minimum_stock_milli THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN (minimum_stock_milli > 0 AND current_stock_milli <= minimum_stock_milli) OR current_stock_milli <= 0 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(total_stock_value_paise), 0)
          FROM inventory_items
          WHERE is_archived = 0",
@@ -140,7 +140,7 @@ pub fn get_dashboard_stats(conn: &Connection) -> AppResult<DashboardStatsRespons
 
     let monthly_expenses_paise: i64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE expense_date_epoch_ms BETWEEN ?1 AND ?2",
+            "SELECT COALESCE(SUM(amount_paise), 0) FROM expenses WHERE is_reversed = 0 AND expense_date_epoch_ms BETWEEN ?1 AND ?2",
             params![month_start, now_ms],
             |r| r.get(0),
         )
@@ -280,7 +280,9 @@ fn query_analytics_aggregates(
                 COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALES_RETURN' THEN total_cogs_paise ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?3 AND ?4 AND category='SALES_RETURN' THEN gross_profit_paise ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALE' AND transaction_type='sent' THEN amount_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALE' AND transaction_type='sent' THEN total_cogs_paise ELSE 0 END), 0)
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALES_RETURN' THEN amount_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALE' AND transaction_type='sent' THEN total_cogs_paise ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN tx_date_epoch_ms BETWEEN ?5 AND ?6 AND category='SALES_RETURN' THEN total_cogs_paise ELSE 0 END), 0)
          FROM transactions
          WHERE category IN ('SALE', 'SALES_RETURN')
            AND is_reversed = 0 AND doc_kind != 'REVERSAL'
@@ -311,6 +313,8 @@ fn query_analytics_aggregates(
                 r.get::<_, i64>(10)?,
                 r.get::<_, i64>(11)?,
                 r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+                r.get::<_, i64>(14)?,
             ))
         },
     )?;
@@ -328,13 +332,15 @@ fn query_analytics_aggregates(
             ret_cogs,
             ret_gp,
             y_rev,
+            y_ret_rev,
             y_cogs,
+            y_ret_cogs,
         ) = r?;
 
         let net_rev = r_rev - ret_rev;
         let net_cogs = r_cogs - ret_cogs;
         agg.total_revenue_paise += net_rev;
-        agg.costed_revenue_paise += (r_costed_rev - ret_rev).max(0);
+        agg.costed_revenue_paise += r_costed_rev;
         agg.total_cogs_paise += net_cogs;
         agg.gross_profit_paise += r_gp + ret_gp;
         agg.purchase_in_paise += r_pur;
@@ -346,14 +352,16 @@ fn query_analytics_aggregates(
             de.0 += net_rev;
             de.1 += net_cogs + r_pur;
         }
-        if (y_rev != 0 || y_cogs != 0) && tx_date.len() >= 7 {
+        let y_net_rev = y_rev - y_ret_rev;
+        let y_net_cogs = y_cogs - y_ret_cogs;
+        if (y_net_rev != 0 || y_net_cogs != 0) && tx_date.len() >= 7 {
             let ye = agg.year_buckets.entry(tx_date[..7].to_string()).or_insert((0, 0));
-            ye.0 += y_rev;
-            ye.1 += y_cogs;
+            ye.0 += y_net_rev;
+            ye.1 += y_net_cogs;
         }
     }
 
-    // 2. Scan labour_payments
+    // 2. Scan labour_payments (active non-reversed)
     let min_date_str = if start_date_str < yr_start_str {
         start_date_str
     } else {
@@ -362,7 +370,7 @@ fn query_analytics_aggregates(
     let mut lab_stmt = conn.prepare(
         "SELECT substr(paid_at, 1, 10) AS dy, COALESCE(SUM(amount_paise), 0)
          FROM labour_payments
-         WHERE paid_at >= ?1 AND paid_at < ?2
+         WHERE is_reversed = 0 AND paid_at >= ?1 AND paid_at < ?2
          GROUP BY dy",
     )?;
     for r in lab_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {
@@ -398,11 +406,11 @@ fn query_analytics_aggregates(
         }
     }
 
-    // 4. Scan operating expenses (V1.2 expenses table)
+    // 4. Scan operating expenses (V1.2/V1.3 active non-reversed expenses)
     let mut exp_stmt = conn.prepare(
         "SELECT expense_date, COALESCE(SUM(amount_paise), 0)
          FROM expenses
-         WHERE expense_date >= ?1 AND expense_date < ?2
+         WHERE is_reversed = 0 AND expense_date >= ?1 AND expense_date < ?2
          GROUP BY expense_date",
     )?;
     for r in exp_stmt.query_map(params![min_date_str, max_scan_next_date], |r| {

@@ -1,13 +1,13 @@
 {
   "ok": true,
   "command": "schema",
-  "appVersion": "1.2.0",
-  "schemaVersion": 5,
+  "appVersion": "1.3.0",
+  "schemaVersion": 6,
   "dbInstanceId": null,
   "dataDir": null,
-  "timestamp": "2026-11-30T14:59:40.033301+00:00",
+  "timestamp": "2026-11-30T16:09:59.404472+00:00",
   "data": {
-    "appVersion": "1.2.0",
+    "appVersion": "1.3.0",
     "cliCommands": {
       "auth": [
         "auth login --username <id> --password-stdin [--scope read|propose] [--agent-source <name>]",
@@ -41,6 +41,13 @@
         "payments list [--customer-id <ID>] [--page <n>] [--limit <n>]",
         "expenses list [--category <CAT>] [--page <n>] [--limit <n>]",
         "profit summary [--timeframe 7d|30d|yearly|fy]",
+        "accounts trial-balance",
+        "accounts pnl",
+        "accounts balance-sheet",
+        "orders list [--status <STATUS>]",
+        "production list [--status <STATUS>]",
+        "health scan",
+        "price-context --item-id <ID> [--customer-id <ID>]",
         "labour list [--search <q>] [--page <n>] [--limit <n>]",
         "vehicles list",
         "dashboard",
@@ -48,7 +55,7 @@
         "audit list [--batch-id <ID>] [--page <n>] [--limit <n>]"
       ]
     },
-    "databaseTargetSchemaVersion": 5,
+    "databaseTargetSchemaVersion": 6,
     "operationSchemas": {
       "archive_inventory_item": {
         "required": [
@@ -131,6 +138,25 @@
           "salaryPaise"
         ]
       },
+      "create_order": {
+        "oneOf": [
+          "customerId",
+          "tempCustomerRef"
+        ],
+        "optional": [
+          "orderDate",
+          "expectedDeliveryDate",
+          "reserveStock",
+          "advancePaidPaise",
+          "advancePaymentMethod",
+          "notes",
+          "idempotencyKey"
+        ],
+        "required": [
+          "type",
+          "items"
+        ]
+      },
       "create_payment": {
         "oneOf": [
           "customerId",
@@ -147,6 +173,25 @@
           "paymentType",
           "paymentMethod",
           "amountPaise"
+        ]
+      },
+      "create_production_batch": {
+        "optional": [
+          "bomId",
+          "batchDate",
+          "mode",
+          "goodQtyMilli",
+          "labourCostPaise",
+          "overheadCostPaise",
+          "labourSource",
+          "notes",
+          "idempotencyKey"
+        ],
+        "required": [
+          "type",
+          "finishedItemId",
+          "plannedQtyMilli",
+          "consumptions"
         ]
       },
       "create_purchase": {
@@ -319,6 +364,8 @@
       "create_purchase_return",
       "create_expense",
       "create_payment",
+      "create_order",
+      "create_production_batch",
       "attach_receipt",
       "create_inventory_item",
       "update_inventory_item",
@@ -353,7 +400,7 @@
       "merge_customers",
       "disable_"
     ],
-    "schemaVersion": "1.2.0",
+    "schemaVersion": "1.3.0",
     "securityModel": {
       "agentScopes": [
         "read",

@@ -1,9 +1,11 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Receipt, Plus, Trash2 } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import { Receipt, Plus, RotateCcw } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
 import { formatRupees, ipc, parseIpcError, rupeesToPaise, todayIST } from "../lib/ipc";
+import { useShortcutListener } from "../lib/shortcuts";
 
 const EXPENSE_CATEGORIES = [
   { value: "RENT", label: "Factory / Shop Rent" },
@@ -18,8 +20,19 @@ const EXPENSE_CATEGORIES = [
 
 export function ExpensesPage() {
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [catFilter, setCatFilter] = useState("");
   const [showAdd, setShowAdd] = useState(false);
+  const [confirmReverseId, setConfirmReverseId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (searchParams.get("shortcut") === "new") {
+      setShowAdd(true);
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
+  useShortcutListener("new_record", () => setShowAdd(true));
 
   const [expDate, setExpDate] = useState(todayIST());
   const [category, setCategory] = useState("ELECTRICITY");
@@ -66,7 +79,8 @@ export function ExpensesPage() {
   const deleteMut = useMutation({
     mutationFn: (id: string) => ipc.deleteExpense(id),
     onSuccess: () => {
-      toast.success("Expense removed");
+      toast.success("Expense reversed cleanly");
+      setConfirmReverseId(null);
       invalidateAll();
     },
     onError: (e) => toast.error(parseIpcError(e)),
@@ -148,12 +162,13 @@ export function ExpensesPage() {
                   <td className="px-4 py-3 font-mono text-xs">{ex.expenseDate}</td>
                   <td className="px-4 py-3">
                     <span className="text-[11px] px-2 py-0.5 rounded-full bg-surface-hover text-foreground font-medium">
-                      {ex.category}
+                      {EXPENSE_CATEGORIES.find((c) => c.value === ex.category)?.label || ex.category}
                     </span>
                   </td>
                   <td className="px-4 py-3">
                     <div className="font-medium">{ex.description}</div>
                     {ex.vendorName && <div className="text-xs text-muted">Paid to: {ex.vendorName}</div>}
+                    {ex.notes && <div className="text-xs text-muted">{ex.notes}</div>}
                   </td>
                   <td className="px-4 py-3 uppercase text-xs text-muted">{ex.paymentMethod}</td>
                   <td className="px-4 py-3 text-right font-mono font-semibold text-rose-400">
@@ -161,11 +176,12 @@ export function ExpensesPage() {
                   </td>
                   <td className="px-4 py-3 text-right">
                     <button
-                      onClick={() => deleteMut.mutate(ex.id)}
-                      className="p-1.5 rounded-lg text-rose-400 hover:bg-rose-500/10"
-                      title="Remove expense"
+                      onClick={() => setConfirmReverseId(ex.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-rose-400 hover:bg-rose-500/10"
+                      title="Reverse expense"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reverse
                     </button>
                   </td>
                 </tr>
@@ -252,6 +268,15 @@ export function ExpensesPage() {
                 className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
               />
             </div>
+            <div>
+              <label className="block text-xs text-muted mb-1">Notes (Optional)</label>
+              <input
+                placeholder="Bill reference or remarks"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl bg-input border border-input-border text-sm"
+              />
+            </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -270,6 +295,36 @@ export function ExpensesPage() {
             </div>
           </form>
         </Modal>
+
+      <Modal
+        open={Boolean(confirmReverseId)}
+        onClose={() => setConfirmReverseId(null)}
+        title="Reverse Expense Entry"
+        maxWidthClass="max-w-md"
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-muted">
+            Reversing this expense posts an audit-safe reversal in your accounts and excludes it from operating expenses and P&L.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmReverseId(null)}
+              className="px-4 py-2 rounded-xl border border-border text-sm"
+            >
+              Keep Expense
+            </button>
+            <button
+              type="button"
+              disabled={deleteMut.isPending}
+              onClick={() => confirmReverseId && deleteMut.mutate(confirmReverseId)}
+              className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold"
+            >
+              {deleteMut.isPending ? "Reversing..." : "Confirm Reverse"}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }
