@@ -20,6 +20,10 @@ Every command outputs structured JSON (`{ ok, command, appVersion, schemaVersion
 - `aquasync-agent production list [--status <STATUS>] [--limit 25]`
 - `aquasync-agent production boms`
 - `aquasync-agent health scan`
+- `aquasync-agent cost-analysis --item-id <ID> [--start YYYY-MM-DD --end YYYY-MM-DD]`
+- `aquasync-agent planning generate [--customer-id <ID>] [--product-id <ID>] [--no-min-stock]`
+- `aquasync-agent planning incoming list`
+- `aquasync-agent planning drafts list`
 - `aquasync-agent price-context --item-id <ID> [--customer-id <ID>]`
 - `aquasync-agent customers search --name "<q>" [--phone "<p>"] [--has-due] [--page 1 --limit 20]`
 - `aquasync-agent customers get --id <CUSTOMER_ID>`

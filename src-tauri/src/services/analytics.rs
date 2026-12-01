@@ -746,6 +746,50 @@ pub fn get_advanced_analytics(
         "Negative".to_string()
     };
 
+    let mut stmt_pp = conn.prepare(
+        "SELECT ti.item_id,
+                MAX(ti.name) AS pname,
+                COALESCE(SUM(ti.qty_milli), 0) AS sold_milli,
+                COALESCE(SUM((ti.qty_milli * ti.price_paise + 500) / 1000 - ti.discount_paise), 0) AS rev,
+                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN ti.cogs_paise ELSE 0 END), 0) AS cogs,
+                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NULL THEN 1 ELSE 0 END), 0) AS uncosted_cnt,
+                COALESCE(MAX(ii.default_sell_price_paise), 0) AS def_sell,
+                COALESCE(MAX(ii.avg_cost_paise), 0) AS avg_c
+         FROM transactions t
+         JOIN transaction_items ti ON ti.transaction_id = t.id
+         LEFT JOIN inventory_items ii ON ii.id = ti.item_id
+         WHERE t.category = 'SALE' AND t.transaction_type = 'sent'
+           AND t.is_reversed = 0 AND t.doc_kind IN ('SALE', 'LEGACY')
+           AND t.tx_date_epoch_ms BETWEEN ?1 AND ?2
+         GROUP BY COALESCE(ti.item_id, LOWER(ti.name))
+         ORDER BY rev DESC
+         LIMIT 50",
+    )?;
+    let product_profitability = stmt_pp
+        .query_map(params![range_start_ms, now_end_ms], |r| {
+            let rev: i64 = r.get(3)?;
+            let cogs: i64 = r.get(4)?;
+            let gp = rev - cogs;
+            let margin_bps = if rev > 0 {
+                ((gp as i128 * 10_000 + (rev as i128 / 2)) / rev as i128) as i64
+            } else {
+                0
+            };
+            Ok(crate::models::ProductProfitabilityRow {
+                item_id: r.get(0)?,
+                name: r.get(1)?,
+                sold_qty_milli: r.get(2)?,
+                revenue_paise: rev,
+                cogs_paise: cogs,
+                gross_profit_paise: gp,
+                gross_margin_bps: margin_bps,
+                uncosted_lines: r.get(5)?,
+                default_sell_price_paise: r.get(6)?,
+                current_avg_cost_paise: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(AdvancedAnalyticsResponse {
         total_revenue_paise,
         total_expenses_paise,
@@ -775,5 +819,6 @@ pub fn get_advanced_analytics(
         operating_expenses_paise,
         labour_advances_paise,
         supplier_payables_paise,
+        product_profitability,
     })
 }

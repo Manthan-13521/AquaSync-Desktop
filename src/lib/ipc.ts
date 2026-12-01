@@ -399,6 +399,20 @@ export interface AdvancedAnalyticsResponse {
   operatingExpensesPaise?: number;
   labourAdvancesPaise?: number;
   supplierPayablesPaise?: number;
+  productProfitability?: ProductProfitabilityRow[];
+}
+
+export interface ProductProfitabilityRow {
+  itemId?: string | null;
+  name: string;
+  soldQtyMilli: number;
+  revenuePaise: number;
+  cogsPaise: number;
+  grossProfitPaise: number;
+  grossMarginBps: number;
+  uncostedLines: number;
+  defaultSellPricePaise: number;
+  currentAvgCostPaise: number;
 }
 
 export interface InventoryItemRecord {
@@ -1052,6 +1066,41 @@ export const ipc = {
     authedInvoke<BusinessHealthIssue[]>("cmd_list_health_issues", { statusFilter }),
   updateHealthIssueStatus: (issueId: string, status: string) =>
     authedInvoke<BusinessHealthIssue>("cmd_update_health_issue_status", { issueId, status }),
+
+  // V1.4 Cost Analysis, Profit Simulator & Purchase/Production Planning
+  getProductCostAnalysis: (itemId: string, startDate?: string, endDate?: string) =>
+    authedInvoke<ProductCostAnalysisResponse>("cmd_get_product_cost_analysis", {
+      itemId,
+      startDate,
+      endDate,
+    }),
+  simulateProductProfit: (input: ProfitSimulationInput) =>
+    authedInvoke<ProfitSimulationResult>("cmd_simulate_product_profit", { input }),
+  generatePurchaseAndProductionPlan: (input?: GeneratePlanInput) =>
+    authedInvoke<PlanningResult>("cmd_generate_purchase_and_production_plan", { input }),
+  checkPlanStaleness: (fingerprint: string) =>
+    authedInvoke<PlanStalenessCheck>("cmd_check_plan_staleness", { fingerprint }),
+  createIncomingSupply: (input: CreateIncomingSupplyInput) =>
+    authedInvoke<IncomingSupplyRecord>("cmd_create_incoming_supply", { input }),
+  listIncomingSupplies: (includeClosed?: boolean) =>
+    authedInvoke<IncomingSupplyRecord[]>("cmd_list_incoming_supplies", { includeClosed }),
+  updateIncomingSupplyStatus: (id: string, status: string, receivedQtyMilli?: number) =>
+    authedInvoke<IncomingSupplyRecord>("cmd_update_incoming_supply_status", {
+      id,
+      status,
+      receivedQtyMilli,
+    }),
+  createPurchaseDraftFromPlan: (input: CreatePurchaseDraftInput) =>
+    authedInvoke<PurchaseDraftRecord>("cmd_create_purchase_draft_from_plan", { input }),
+  listPurchaseDrafts: () => authedInvoke<PurchaseDraftRecord[]>("cmd_list_purchase_drafts"),
+  cancelPurchaseDraft: (draftId: string) =>
+    authedInvoke<PurchaseDraftRecord>("cmd_cancel_purchase_draft", { draftId }),
+  createProductionPlanDraft: (input: CreateProductionPlanDraftInput) =>
+    authedInvoke<ProductionBatchRecord>("cmd_create_production_plan_draft", { input }),
+  exportPurchasePlanXlsx: (input?: GeneratePlanInput) =>
+    authedInvoke<ExportResult>("cmd_export_purchase_plan_xlsx", { input }),
+  exportPurchasePlanPdf: (input?: GeneratePlanInput) =>
+    authedInvoke<ExportResult>("cmd_export_purchase_plan_pdf", { input }),
 } as const;
 
 // ─── V1.1 Types ────────────────────────────────────────────────────────────
@@ -1723,6 +1772,292 @@ export interface BusinessHealthIssue {
   status: "OPEN" | "ACKNOWLEDGED" | "RESOLVED";
   detectedAt: string;
   resolvedAt?: string;
+}
+
+// ─── V1.4 Cost Analysis & Purchase/Production Planning Types ───────────────
+
+export interface ComponentCostBreakdownRow {
+  materialItemId: string;
+  materialName: string;
+  sku: string;
+  unit: string;
+  qtyPerUnitMilli: number;
+  scrapPctBps: number;
+  effectiveQtyPerUnitMilli: number;
+  currentUnitCostPaise: number;
+  estimatedCostPerUnitPaise: number;
+  shareBps: number;
+  costSource: string;
+  missingCost: boolean;
+}
+
+export interface PurchasePriceHistoryPoint {
+  materialItemId: string;
+  materialName: string;
+  unit: string;
+  txDate: string;
+  qtyMilli: number;
+  unitCostPaise: number;
+  reason: string;
+  notes: string;
+}
+
+export interface BatchCostHistoryPoint {
+  batchId: string;
+  batchNo: string;
+  batchDate: string;
+  bomRevisionId?: string | null;
+  plannedQtyMilli: number;
+  goodQtyMilli: number;
+  wastageQtyMilli: number;
+  damagedQtyMilli: number;
+  estimatedMaterialCostPaise: number;
+  actualMaterialCostPaise: number;
+  labourCostPaise: number;
+  overheadCostPaise: number;
+  scrapRecoveryPaise: number;
+  totalActualCostPaise: number;
+  unitActualCostPaise: number;
+  unitEstimatedCostPaise: number;
+  variancePaise: number;
+}
+
+export interface CostChangeDriver {
+  driverType: string;
+  itemId?: string | null;
+  label: string;
+  previousCostPaise: number;
+  currentCostPaise: number;
+  deltaPaise: number;
+  priceEffectPaise: number;
+  consumptionEffectPaise: number;
+  explanation: string;
+}
+
+export interface SellingPriceHistoryPoint {
+  txId: string;
+  txDate: string;
+  customerId: string;
+  customerName: string;
+  qtyMilli: number;
+  sellPricePaise: number;
+  discountPaise: number;
+  cogsPaise?: number | null;
+  grossProfitPaise?: number | null;
+  costStatus: string;
+}
+
+export interface ProductCostAnalysisResponse {
+  itemId: string;
+  itemName: string;
+  sku: string;
+  unit: string;
+  itemType: string;
+  valuationMethod: string;
+  hasBom: boolean;
+  bomId?: string | null;
+  bomName?: string | null;
+  defaultSellPricePaise: number;
+  currentStockMilli: number;
+  currentAvgCostPaise: number;
+  latestEstimatedCostPaise: number;
+  estimatedMaterialCostPaise: number;
+  estimatedLabourCostPaise: number;
+  estimatedOverheadCostPaise: number;
+  previousManufacturingCostPaise?: number | null;
+  latestActualManufacturingCostPaise?: number | null;
+  weightedAvgHistoricalCostPaise?: number | null;
+  costChangePaise: number;
+  costChangeBps: number;
+  comparisonLabel: string;
+  costChangeSummary: string;
+  hasMissingCosts: boolean;
+  missingCostComponents: string[];
+  totalSoldQtyMilli: number;
+  totalSalesRevenuePaise: number;
+  totalAccountingCogsPaise: number;
+  actualGrossProfitPaise: number;
+  actualGrossMarginBps: number;
+  uncostedSalesLines: number;
+  estimatedUnitProfitPaise: number;
+  estimatedMarginBps: number;
+  components: ComponentCostBreakdownRow[];
+  costDrivers: CostChangeDriver[];
+  batchHistory: BatchCostHistoryPoint[];
+  materialPriceHistory: PurchasePriceHistoryPoint[];
+  sellingHistory: SellingPriceHistoryPoint[];
+}
+
+export interface ProfitSimulationInput {
+  estimatedUnitCostPaise: number;
+  proposedSellPricePaise: number;
+  expectedQtyMilli: number;
+  desiredMarginBps?: number;
+  desiredProfitPaise?: number;
+}
+
+export interface ProfitSimulationResult {
+  isEstimate: boolean;
+  estimatedUnitCostPaise: number;
+  proposedSellPricePaise: number;
+  expectedQtyMilli: number;
+  unitProfitPaise: number;
+  totalRevenuePaise: number;
+  totalCostPaise: number;
+  totalGrossProfitPaise: number;
+  grossMarginBps: number;
+  requiredSellPriceForMarginPaise?: number | null;
+  requiredSellPriceForProfitPaise?: number | null;
+}
+
+export interface GeneratePlanInput {
+  customerId?: string;
+  productId?: string;
+  includeMinStock?: boolean;
+  additionalProduction?: Array<{ finishedItemId: string; qtyMilli: number }>;
+}
+
+export interface ProductionRequirementRow {
+  itemId: string;
+  itemName: string;
+  sku: string;
+  unit: string;
+  pendingOrderQtyMilli: number;
+  physicalStockMilli: number;
+  reservedStockMilli: number;
+  reservedForOpenOrdersMilli: number;
+  availableStockMilli: number;
+  minStockMilli: number;
+  plannedOrWipQtyMilli: number;
+  simulatedQtyMilli: number;
+  netProductionRequiredMilli: number;
+  hasBom: boolean;
+  bomId?: string | null;
+  hasCircularBom: boolean;
+  earliestDueDate: string;
+  feasibilityStatus: string;
+  notes: string;
+}
+
+export interface PurchaseSuggestionRow {
+  itemId: string;
+  itemName: string;
+  sku: string;
+  unit: string;
+  requiredQtyMilli: number;
+  expectedWastageMilli: number;
+  physicalStockMilli: number;
+  reservedStockMilli: number;
+  availableStockMilli: number;
+  incomingQtyMilli: number;
+  minStockMilli: number;
+  shortageQtyMilli: number;
+  suggestedPurchaseQtyMilli: number;
+  latestPurchasePricePaise: number;
+  estimatedPurchaseCostPaise: number;
+  missingCost: boolean;
+  preferredSupplierId?: string | null;
+  preferredSupplierName: string;
+  urgency: string;
+  requiredDate: string;
+  earliestIncomingDate: string;
+  reason: string;
+  contributingProducts: string[];
+}
+
+export interface PlanningResult {
+  generatedAt: string;
+  stateFingerprint: string;
+  includeMinStock: boolean;
+  totalPendingOrdersCount: number;
+  totalEstimatedPurchaseBudgetPaise: number;
+  missingCostItemsCount: number;
+  warnings: string[];
+  productionRequirements: ProductionRequirementRow[];
+  purchaseSuggestions: PurchaseSuggestionRow[];
+}
+
+export interface PlanStalenessCheck {
+  isStale: boolean;
+  currentFingerprint: string;
+  reasons: string[];
+}
+
+export interface CreateIncomingSupplyInput {
+  referenceNo?: string;
+  supplierId?: string;
+  itemId: string;
+  orderedQtyMilli: number;
+  expectedUnitCostPaise?: number;
+  expectedDate?: string;
+  leadTimeDays?: number;
+  notes?: string;
+  idempotencyKey: string;
+}
+
+export interface IncomingSupplyRecord {
+  id: string;
+  referenceNo: string;
+  supplierId?: string | null;
+  supplierName: string;
+  itemId: string;
+  itemName: string;
+  unit: string;
+  orderedQtyMilli: number;
+  receivedQtyMilli: number;
+  remainingQtyMilli: number;
+  expectedUnitCostPaise: number;
+  expectedDate: string;
+  leadTimeDays: number;
+  status: string;
+  notes: string;
+  createdAt: string;
+}
+
+export interface CreatePurchaseDraftInput {
+  supplierId?: string;
+  planFingerprint?: string;
+  notes?: string;
+  idempotencyKey: string;
+  items: Array<{
+    itemId: string;
+    suggestedQtyMilli: number;
+    estimatedUnitCostPaise?: number;
+    reason?: string;
+    requiredDate?: string;
+  }>;
+}
+
+export interface PurchaseDraftItemRecord {
+  id: string;
+  itemId: string;
+  itemName: string;
+  suggestedQtyMilli: number;
+  estimatedUnitCostPaise: number;
+  estimatedTotalPaise: number;
+  reason: string;
+  requiredDate: string;
+}
+
+export interface PurchaseDraftRecord {
+  id: string;
+  draftNo: string;
+  supplierId?: string | null;
+  supplierName: string;
+  planFingerprint: string;
+  status: string;
+  totalEstimatedPaise: number;
+  notes: string;
+  createdAt: string;
+  items: PurchaseDraftItemRecord[];
+}
+
+export interface CreateProductionPlanDraftInput {
+  bomId: string;
+  plannedQtyMilli: number;
+  batchDate?: string;
+  notes?: string;
+  idempotencyKey: string;
 }
 
 export interface BusinessHealthScanResult {

@@ -28,9 +28,9 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const EXPECTED_SCHEMA_VERSION: i64 = 7;
+const EXPECTED_SCHEMA_VERSION: i64 = 8;
 
-const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.3 — Runtime Agent Guide
+const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.4 — Runtime Agent Guide
 
 ## Hard Safety Rules
 1. Never invent, extrapolate, or silently alter unreadable/ambiguous handwritten values. Mark them in `uncertainFields` so the owner verifies inside AquaSync UI.
@@ -335,6 +335,10 @@ READ COMMANDS (read-only by default, bounded & paginated):
   purchases list [--supplier-id ID] [--page N] [--limit N]
   payments list [--customer-id ID] [--page N] [--limit N]
   expenses list [--category CAT] [--page N] [--limit N]
+  cost-analysis --item-id ID [--start YYYY-MM-DD --end YYYY-MM-DD]
+  planning generate [--customer-id ID] [--product-id ID] [--no-min-stock]
+  planning incoming list
+  planning drafts list
   labour list [--search Q] [--page N] [--limit N]
   vehicles list
   attachments inspect --file <PATH>
@@ -611,6 +615,48 @@ fn dispatch_db_command(
             let status = parsed.flags.get("status").map(String::as_str);
             let limit = parse_opt_i64(parsed, "limit")?.unwrap_or(25).clamp(1, 100);
             let res = manufacturing::list_production_batches(conn, status, Some(limit))?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["cost-analysis"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let item_id = parsed
+                .flags
+                .get("item-id")
+                .ok_or_else(|| AppError::Validation("--item-id <ITEM_ID> is required".into()))?;
+            let start = parsed.flags.get("start-date").map(String::as_str);
+            let end = parsed.flags.get("end-date").map(String::as_str);
+            let res = aquasync_business_desktop_lib::services::cost_analysis::get_product_cost_analysis(
+                conn, item_id, start, end,
+            )?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["planning", "generate"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let product_id = parsed.flags.get("product-id").cloned();
+            let customer_id = parsed.flags.get("customer-id").cloned();
+            let res = aquasync_business_desktop_lib::services::planning::generate_purchase_and_production_plan(
+                conn,
+                &aquasync_business_desktop_lib::services::planning::GeneratePlanInput {
+                    customer_id,
+                    product_id,
+                    include_min_stock: Some(true),
+                    additional_production: vec![],
+                },
+            )?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["planning", "incoming", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let res = aquasync_business_desktop_lib::services::planning::list_incoming_supplies(conn, false)?;
+            emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
+        }
+        ["planning", "drafts", "list"] => {
+            let tok = read_token_from_args_or_env(parsed.token.clone(), paths)?;
+            auth::require_agent_session(conn, &tok, "read")?;
+            let res = aquasync_business_desktop_lib::services::planning::list_purchase_drafts(conn)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), res);
         }
         ["production", "boms"] => {

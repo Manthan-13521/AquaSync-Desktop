@@ -13,8 +13,9 @@ pub mod storage;
 
 use crate::models::*;
 use crate::services::{
-    accounting, analytics, business, customers, engine, expenses, exports, health, inventory,
-    labour, ledger, manufacturing, orders, parse_tx_date, pricing, stock_verify,
+    accounting, analytics, business, cost_analysis, customers, engine, expenses, exports, health,
+    inventory, labour, ledger, manufacturing, orders, parse_tx_date, planning, pricing,
+    stock_verify,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -1985,6 +1986,206 @@ fn cmd_update_health_issue_status(
         .map_err(|e| e.to_ipc_string())
 }
 
+// ── V1.4 Cost Analysis, Profit Simulator & Purchase/Production Planning ──
+
+#[tauri::command]
+fn cmd_get_product_cost_analysis(
+    token: String,
+    item_id: String,
+    start_date: Option<String>,
+    end_date: Option<String>,
+    state: tauri::State<AppState>,
+) -> Result<cost_analysis::ProductCostAnalysisResponse, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            cost_analysis::get_product_cost_analysis(
+                conn,
+                &item_id,
+                start_date.as_deref(),
+                end_date.as_deref(),
+            )
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_simulate_product_profit(
+    token: String,
+    input: cost_analysis::ProfitSimulationInput,
+    state: tauri::State<AppState>,
+) -> Result<cost_analysis::ProfitSimulationResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            cost_analysis::simulate_product_profit(input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_generate_purchase_and_production_plan(
+    token: String,
+    input: Option<planning::GeneratePlanInput>,
+    state: tauri::State<AppState>,
+) -> Result<planning::PlanningResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::generate_purchase_and_production_plan(conn, &input.unwrap_or_default())
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_check_plan_staleness(
+    token: String,
+    fingerprint: String,
+    state: tauri::State<AppState>,
+) -> Result<planning::PlanStalenessCheck, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::check_plan_staleness(conn, &fingerprint)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_incoming_supply(
+    token: String,
+    input: planning::CreateIncomingSupplyInput,
+    state: tauri::State<AppState>,
+) -> Result<planning::IncomingSupplyRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::create_incoming_supply(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_incoming_supplies(
+    token: String,
+    include_closed: Option<bool>,
+    state: tauri::State<AppState>,
+) -> Result<Vec<planning::IncomingSupplyRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::list_incoming_supplies(conn, include_closed.unwrap_or(false))
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_update_incoming_supply_status(
+    token: String,
+    id: String,
+    status: String,
+    received_qty_milli: Option<i64>,
+    state: tauri::State<AppState>,
+) -> Result<planning::IncomingSupplyRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::update_incoming_supply_status(conn, &id, &status, received_qty_milli)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_purchase_draft_from_plan(
+    token: String,
+    input: planning::CreatePurchaseDraftInput,
+    state: tauri::State<AppState>,
+) -> Result<planning::PurchaseDraftRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::create_purchase_draft_from_plan(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_list_purchase_drafts(
+    token: String,
+    state: tauri::State<AppState>,
+) -> Result<Vec<planning::PurchaseDraftRecord>, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::list_purchase_drafts(conn)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_cancel_purchase_draft(
+    token: String,
+    draft_id: String,
+    state: tauri::State<AppState>,
+) -> Result<planning::PurchaseDraftRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::cancel_purchase_draft(conn, &draft_id)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_create_production_plan_draft(
+    token: String,
+    input: planning::CreateProductionPlanDraftInput,
+    state: tauri::State<AppState>,
+) -> Result<manufacturing::ProductionBatchRecord, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            planning::create_production_plan_draft(conn, input)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_purchase_plan_xlsx(
+    token: String,
+    input: Option<planning::GeneratePlanInput>,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let plan = planning::generate_purchase_and_production_plan(
+                conn,
+                &input.unwrap_or_default(),
+            )?;
+            exports::export_purchase_plan_xlsx(&plan)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_purchase_plan_pdf(
+    token: String,
+    input: Option<planning::GeneratePlanInput>,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            let plan = planning::generate_purchase_and_production_plan(
+                conn,
+                &input.unwrap_or_default(),
+            )?;
+            exports::export_purchase_plan_pdf(&plan)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // APP ENTRY POINT
 // ═══════════════════════════════════════════════════════════════════════════
@@ -2158,6 +2359,20 @@ pub fn run() {
             cmd_run_quick_health_pulse,
             cmd_list_health_issues,
             cmd_update_health_issue_status,
+            // V1.4 Cost Analysis, Profit Simulator & Purchase/Production Planning
+            cmd_get_product_cost_analysis,
+            cmd_simulate_product_profit,
+            cmd_generate_purchase_and_production_plan,
+            cmd_check_plan_staleness,
+            cmd_create_incoming_supply,
+            cmd_list_incoming_supplies,
+            cmd_update_incoming_supply_status,
+            cmd_create_purchase_draft_from_plan,
+            cmd_list_purchase_drafts,
+            cmd_cancel_purchase_draft,
+            cmd_create_production_plan_draft,
+            cmd_export_purchase_plan_xlsx,
+            cmd_export_purchase_plan_pdf,
         ])
         .run(tauri::generate_context!())
         .expect("error while running AquaSync Business Desktop");

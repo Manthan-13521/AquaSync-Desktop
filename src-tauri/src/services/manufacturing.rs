@@ -360,9 +360,61 @@ pub fn create_bom(conn: &mut Connection, input: CreateBomInput) -> AppResult<Bom
             ],
         )?;
     }
+    record_bom_revision_in_tx(&tx, &bom_id)?;
 
     tx.commit()?;
     get_bom_detail(conn, &bom_id)
+}
+
+fn record_bom_revision_in_tx(tx: &Connection, bom_id: &str) -> AppResult<()> {
+    let row: (String, String, i64, i64, i64, String, String) = tx.query_row(
+        "SELECT finished_item_id, name, output_qty_milli, standard_labour_paise, standard_overhead_paise, notes, updated_at
+         FROM boms WHERE id = ?1",
+        params![bom_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+    )?;
+    let next_rev: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(revision_no), 0) + 1 FROM bom_revisions WHERE bom_id = ?1",
+            params![bom_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    let mut stmt = tx.prepare(
+        "SELECT material_item_id, qty_per_batch_milli, default_scrap_pct_bps, notes
+         FROM bom_items WHERE bom_id = ?1 ORDER BY rowid ASC",
+    )?;
+    let items_vec: Vec<serde_json::Value> = stmt
+        .query_map(params![bom_id], |r| {
+            Ok(serde_json::json!({
+                "materialItemId": r.get::<_, String>(0)?,
+                "qtyPerBatchMilli": r.get::<_, i64>(1)?,
+                "defaultScrapPctBps": r.get::<_, i64>(2)?,
+                "notes": r.get::<_, String>(3)?,
+            }))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let items_json = serde_json::to_string(&items_vec).unwrap_or_else(|_| "[]".to_string());
+    tx.execute(
+        "INSERT INTO bom_revisions (
+            id, bom_id, revision_no, finished_item_id, name, output_qty_milli,
+            standard_labour_paise, standard_overhead_paise, items_json, notes, created_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            Uuid::new_v4().to_string(),
+            bom_id,
+            next_rev,
+            row.0,
+            row.1,
+            row.2,
+            row.3,
+            row.4,
+            items_json,
+            row.5,
+            row.6,
+        ],
+    )?;
+    Ok(())
 }
 
 pub fn update_bom(conn: &mut Connection, input: UpdateBomInput) -> AppResult<BomRecord> {
@@ -437,6 +489,7 @@ pub fn update_bom(conn: &mut Connection, input: UpdateBomInput) -> AppResult<Bom
             ],
         )?;
     }
+    record_bom_revision_in_tx(&tx, &input.id)?;
     tx.commit()?;
     get_bom_detail(conn, &input.id)
 }
@@ -868,17 +921,29 @@ pub fn create_production_batch_in_tx(
         est_mat_cost += half_up_div((qty_for_est as i128) * (avg_cost as i128), 1000);
     }
 
+    let bom_rev_id: Option<String> = match input.bom_id.as_deref() {
+        Some(bid) => tx
+            .query_row(
+                "SELECT id FROM bom_revisions WHERE bom_id = ?1 ORDER BY revision_no DESC LIMIT 1",
+                params![bid],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+
     tx.execute(
         "INSERT INTO production_batches (
-            id, batch_no, bom_id, finished_item_id, batch_date, batch_date_epoch_ms,
+            id, batch_no, bom_id, bom_revision_id, finished_item_id, batch_date, batch_date_epoch_ms,
             status, planned_qty_milli, estimated_material_cost_paise,
             labour_cost_paise, overhead_cost_paise, labour_source,
             notes, idempotency_key, created_at, updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,'DRAFT',?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,'DRAFT',?8,?9,?10,?11,?12,?13,?14,?15,?15)",
         params![
             batch_id,
             batch_no,
             input.bom_id,
+            bom_rev_id,
             input.finished_item_id,
             batch_date,
             batch_epoch_ms,

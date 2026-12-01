@@ -10,7 +10,9 @@ import {
   Trash2,
   Play,
   ClipboardList,
+  Target,
 } from "lucide-react";
+import toast from "react-hot-toast";
 import {
   formatMilli,
   formatRupees,
@@ -45,7 +47,7 @@ function emptyBomLine(): BomDraftLine {
 
 export function ManufacturingPage() {
   const qc = useQueryClient();
-  const [tab, setTab] = useState<"make" | "batches" | "boms">("make");
+  const [tab, setTab] = useState<"make" | "requirements" | "batches" | "boms">("make");
   const [banner, setBanner] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
 
   // Make Products quick workflow
@@ -91,6 +93,30 @@ export function ManufacturingPage() {
   const batchesQuery = useQuery({
     queryKey: ["manufacturing-batches"],
     queryFn: () => ipc.listProductionBatches(undefined, 100),
+  });
+  const reqPlanQuery = useQuery({
+    queryKey: ["manufacturing-requirements"],
+    queryFn: () => ipc.generatePurchaseAndProductionPlan({ includeMinStock: true }),
+  });
+
+  const saveDraftPlanMut = useMutation({
+    mutationFn: (req: { bomId?: string | null; netProductionRequiredMilli: number }) => {
+      if (!req.bomId) {
+        throw new Error("A product recipe (BOM) is required to save a production plan draft.");
+      }
+      return ipc.createProductionPlanDraft({
+        bomId: req.bomId,
+        plannedQtyMilli: req.netProductionRequiredMilli,
+        notes: "Created from Manufacturing Production Requirements",
+        idempotencyKey: generateIdempotencyKey(),
+      });
+    },
+    onSuccess: () => {
+      toast.success("Production plan draft saved");
+      invalidateAll();
+      void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    },
+    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
   });
 
   const plannedMilli = parseQtyMilli(plannedQtyStr);
@@ -344,13 +370,14 @@ export function ManufacturingPage() {
       <div className="flex items-center gap-2 border-b border-border pb-2">
         {[
           { id: "make", label: "Make Products", icon: Play },
+          { id: "requirements", label: `Production Requirements (${reqPlanQuery.data?.productionRequirements.length ?? 0})`, icon: Target },
           { id: "batches", label: `Production History (${batches.length})`, icon: ClipboardList },
           { id: "boms", label: `Product Recipes (${bomsQuery.data?.length ?? 0})`, icon: Layers },
         ].map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
-            onClick={() => setTab(id as "make" | "batches" | "boms")}
+            onClick={() => setTab(id as "make" | "requirements" | "batches" | "boms")}
             className={`flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors ${
               tab === id ? "bg-brand text-white" : "text-muted hover:text-foreground hover:bg-surface-hover"
             }`}
@@ -360,6 +387,103 @@ export function ManufacturingPage() {
           </button>
         ))}
       </div>
+
+      {tab === "requirements" && (
+        <div className="p-5 rounded-2xl bg-surface border border-border space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-semibold">Production Requirements (Orders & Minimum Stock)</h2>
+              <p className="text-xs text-muted">
+                Net units to manufacture after deducting available stock and existing planned/WIP production batches.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void reqPlanQuery.refetch()}
+              className="px-3 py-1.5 rounded-xl bg-surface-hover text-xs font-medium hover:text-foreground"
+            >
+              Refresh Plan
+            </button>
+          </div>
+          {(reqPlanQuery.data?.productionRequirements.length ?? 0) === 0 ? (
+            <p className="text-sm text-muted py-6 text-center">
+              All pending orders and minimum stock targets are covered by current inventory and WIP batches.
+            </p>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="text-muted border-b border-border uppercase">
+                  <tr>
+                    <th className="py-2 pr-3">Product</th>
+                    <th className="py-2 px-3 text-right">Pending Orders</th>
+                    <th className="py-2 px-3 text-right">Available</th>
+                    <th className="py-2 px-3 text-right">Min Stock</th>
+                    <th className="py-2 px-3 text-right">In WIP / Draft</th>
+                    <th className="py-2 px-3 text-right">Need to Make</th>
+                    <th className="py-2 px-3">Feasibility</th>
+                    <th className="py-2 pl-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border/60">
+                  {reqPlanQuery.data!.productionRequirements.map((req) => (
+                    <tr key={req.itemId} className="hover:bg-surface-hover/40">
+                      <td className="py-2.5 pr-3 font-medium">
+                        <div>{req.itemName}</div>
+                        {req.notes && <div className="text-[11px] text-amber-400">{req.notes}</div>}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono">{formatMilli(req.pendingOrderQtyMilli)} {req.unit}</td>
+                      <td className="py-2.5 px-3 text-right font-mono">{formatMilli(req.availableStockMilli)} {req.unit}</td>
+                      <td className="py-2.5 px-3 text-right font-mono">{formatMilli(req.minStockMilli)} {req.unit}</td>
+                      <td className="py-2.5 px-3 text-right font-mono">{formatMilli(req.plannedOrWipQtyMilli)} {req.unit}</td>
+                      <td className="py-2.5 px-3 text-right font-mono font-semibold text-brand">
+                        {formatMilli(req.netProductionRequiredMilli)} {req.unit}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                            req.feasibilityStatus === "READY"
+                              ? "bg-emerald-500/15 text-emerald-400"
+                              : "bg-amber-500/15 text-amber-400"
+                          }`}
+                        >
+                          {req.feasibilityStatus === "READY" ? "Ready to Make" : req.feasibilityStatus.replace(/_/g, " ")}
+                        </span>
+                      </td>
+                      <td className="py-2.5 pl-3 text-right space-x-2 whitespace-nowrap">
+                        {req.bomId && (
+                          <button
+                            type="button"
+                            disabled={saveDraftPlanMut.isPending}
+                            onClick={() => saveDraftPlanMut.mutate(req)}
+                            className="px-2.5 py-1 rounded-lg bg-surface-hover hover:bg-brand/20 hover:text-brand font-medium"
+                          >
+                            Save Draft Plan
+                          </button>
+                        )}
+                        {req.bomId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const found = bomsQuery.data?.find((b) => b.id === req.bomId) ?? null;
+                              if (found) selectBomForProduction(found);
+                              else setSelectedBomId(req.bomId!);
+                              setPlannedQtyStr(formatMilli(req.netProductionRequiredMilli));
+                              setTab("make");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-brand text-white font-medium hover:opacity-90"
+                          >
+                            Start Make
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {tab === "make" && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

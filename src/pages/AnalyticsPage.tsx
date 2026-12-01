@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { BarChart3, Loader2 } from "lucide-react";
+import { BarChart3, Loader2, TrendingUp } from "lucide-react";
+import { ProductCostAnalysisModal } from "../components/ProductCostAnalysisModal";
 import {
   Area,
   AreaChart,
@@ -22,6 +23,7 @@ const PIE_COLORS = ["#8b5cf6", "#22c55e", "#0ea5e9", "#f59e0b", "#ef4444", "#ec4
 
 export function AnalyticsPage() {
   const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly" | "fy">("30d");
+  const [costItem, setCostItem] = useState<{ id: string; name: string } | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ["advanced-analytics", timeframe],
@@ -308,6 +310,84 @@ export function AnalyticsPage() {
           </div>
         </div>
       </div>
+
+      {/* Product Profitability */}
+      <div className="p-5 rounded-2xl bg-surface border border-border space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-semibold text-sm flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-emerald-400" /> Product Profitability & Cost Analysis
+            </h2>
+            <p className="text-xs text-muted">
+              Actual gross profit and margin from recorded sales & COGS; open Cost Analysis for BOM breakdown and what-if profit simulation.
+            </p>
+          </div>
+        </div>
+        {(data.productProfitability ?? []).length === 0 ? (
+          <p className="text-xs text-muted">No product sales recorded in this timeframe.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="text-muted border-b border-border">
+                <tr>
+                  <th className="py-2 pr-3">Product</th>
+                  <th className="py-2 px-3 text-right">Sold Qty</th>
+                  <th className="py-2 px-3 text-right">Revenue</th>
+                  <th className="py-2 px-3 text-right">COGS</th>
+                  <th className="py-2 px-3 text-right">Actual Profit</th>
+                  <th className="py-2 px-3 text-right">Margin</th>
+                  <th className="py-2 px-3 text-right">Default Price</th>
+                  <th className="py-2 pl-3 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/60">
+                {(data.productProfitability ?? []).map((row, idx) => (
+                  <tr key={`${row.itemId ?? row.name}-${idx}`} className="hover:bg-surface-hover/40">
+                    <td className="py-2 pr-3 font-medium">
+                      <div>{row.name}</div>
+                      {row.uncostedLines > 0 && (
+                        <span className="text-[10px] text-amber-400">
+                          Includes {row.uncostedLines} uncosted line(s)
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono">{formatMilli(row.soldQtyMilli)}</td>
+                    <td className="py-2 px-3 text-right font-mono">{formatRupees(row.revenuePaise)}</td>
+                    <td className="py-2 px-3 text-right font-mono">{formatRupees(row.cogsPaise)}</td>
+                    <td className={`py-2 px-3 text-right font-mono font-semibold ${row.grossProfitPaise >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {formatRupees(row.grossProfitPaise)}
+                    </td>
+                    <td className="py-2 px-3 text-right font-mono">{(row.grossMarginBps / 100).toFixed(1)}%</td>
+                    <td className="py-2 px-3 text-right font-mono text-muted">
+                      {row.defaultSellPricePaise > 0 ? formatRupees(row.defaultSellPricePaise) : "—"}
+                    </td>
+                    <td className="py-2 pl-3 text-right">
+                      {row.itemId ? (
+                        <button
+                          type="button"
+                          onClick={() => setCostItem({ id: row.itemId!, name: row.name })}
+                          className="px-2.5 py-1 rounded-lg bg-brand/15 text-brand hover:bg-brand/25 font-medium"
+                        >
+                          Cost Analysis
+                        </button>
+                      ) : (
+                        <span className="text-muted">—</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <ProductCostAnalysisModal
+        open={Boolean(costItem)}
+        onClose={() => setCostItem(null)}
+        itemId={costItem?.id ?? ""}
+        itemName={costItem?.name ?? ""}
+      />
     </div>
   );
 }

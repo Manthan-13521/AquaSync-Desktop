@@ -500,6 +500,21 @@ pub struct CustomerInsightPoint {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProductProfitabilityRow {
+    pub item_id: Option<String>,
+    pub name: String,
+    pub sold_qty_milli: i64,
+    pub revenue_paise: i64,
+    pub cogs_paise: i64,
+    pub gross_profit_paise: i64,
+    pub gross_margin_bps: i64,
+    pub uncosted_lines: i64,
+    pub default_sell_price_paise: i64,
+    pub current_avg_cost_paise: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AdvancedAnalyticsResponse {
     pub total_revenue_paise: i64,
     pub total_expenses_paise: i64,
@@ -530,6 +545,7 @@ pub struct AdvancedAnalyticsResponse {
     pub operating_expenses_paise: i64,
     pub labour_advances_paise: i64,
     pub supplier_payables_paise: i64,
+    pub product_profitability: Vec<ProductProfitabilityRow>,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

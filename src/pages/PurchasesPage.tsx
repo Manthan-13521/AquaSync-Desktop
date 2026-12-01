@@ -16,6 +16,7 @@ import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
 import { SupplierSearchSelect } from "../components/SupplierSearchSelect";
+import { PurchasePlannerPanel } from "../components/PurchasePlannerPanel";
 import {
   calcLineAmountPaise,
   fileToBase64,
@@ -46,6 +47,7 @@ export function PurchasesPage() {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [page, setPage] = useState(1);
+  const [viewTab, setViewTab] = useState<"ledger" | "planner">("ledger");
   const [showModal, setShowModal] = useState(false);
   const [detailTx, setDetailTx] = useState<TransactionRecord | null>(null);
   const [reverseReason, setReverseReason] = useState("");
@@ -189,15 +191,33 @@ export function PurchasesPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <DateRangePickerPopover
-            startDate={startDate}
-            endDate={endDate}
-            onChange={(s, e) => {
-              setStartDate(s);
-              setEndDate(e);
-              setPage(1);
-            }}
-          />
+          <div className="inline-flex rounded-xl border border-border bg-surface p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setViewTab("ledger")}
+              className={`px-3 py-1.5 rounded-lg font-medium ${viewTab === "ledger" ? "bg-brand text-white" : "text-muted hover:text-foreground"}`}
+            >
+              Purchase Ledger
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewTab("planner")}
+              className={`px-3 py-1.5 rounded-lg font-medium ${viewTab === "planner" ? "bg-brand text-white" : "text-muted hover:text-foreground"}`}
+            >
+              Purchase Planner
+            </button>
+          </div>
+          {viewTab === "ledger" && (
+            <DateRangePickerPopover
+              startDate={startDate}
+              endDate={endDate}
+              onChange={(s, e) => {
+                setStartDate(s);
+                setEndDate(e);
+                setPage(1);
+              }}
+            />
+          )}
           <button
             onClick={() => {
               setDraftIdemKey(generateIdempotencyKey());
@@ -210,6 +230,9 @@ export function PurchasesPage() {
         </div>
       </div>
 
+      {viewTab === "planner" ? (
+        <PurchasePlannerPanel />
+      ) : (
       <div className="rounded-2xl bg-surface border border-border overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-sm text-left">
@@ -308,6 +331,7 @@ export function PurchasesPage() {
           </div>
         )}
       </div>
+      )}
 
       {/* Purchase Modal */}
       <Modal open={showModal} title="Record Stock Purchase" onClose={() => setShowModal(false)} maxWidthClass="max-w-2xl">

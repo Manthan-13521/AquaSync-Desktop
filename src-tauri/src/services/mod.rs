@@ -1,6 +1,7 @@
 pub mod accounting;
 pub mod analytics;
 pub mod business;
+pub mod cost_analysis;
 pub mod costing;
 pub mod customers;
 pub mod engine;
@@ -12,6 +13,7 @@ pub mod labour;
 pub mod ledger;
 pub mod manufacturing;
 pub mod orders;
+pub mod planning;
 pub mod pricing;
 pub mod stock_verify;
 

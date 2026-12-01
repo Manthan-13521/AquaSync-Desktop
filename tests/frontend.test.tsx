@@ -1328,7 +1328,7 @@ describe("V1.3 Complete ERP Modules & UX", () => {
       if (cmd === "cmd_get_diagnostics") {
         return Promise.resolve({
           sqliteVersion: "3.46.0",
-          schemaVersion: 7,
+          schemaVersion: 8,
           journalMode: "wal",
           quickCheckOk: true,
           dbSizeBytes: 1024,
@@ -1468,5 +1468,266 @@ describe("V1.3 Complete ERP Modules & UX", () => {
       expect(ackBtn).toBeDisabled();
     });
     ackHolder.resolve?.({});
+  });
+});
+
+describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
+  it("opens ProductCostAnalysisModal from StockPage & AnalyticsPage, runs profit simulator, and renders PurchasePlannerPanel & Production Requirements", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [
+            {
+              id: "fan-1",
+              name: "Ceiling Fan",
+              sku: "FAN-01",
+              category: "Fans",
+              unit: "pcs",
+              currentStockMilli: 5000,
+              reservedStockMilli: 0,
+              minimumStockMilli: 2000,
+              avgCostPaise: 65000,
+              defaultSellPricePaise: 110000,
+              itemType: "FINISHED_GOOD",
+              hsnCode: "8414",
+              archived: false,
+            },
+          ],
+          total: 1,
+          page: 1,
+          limit: 50,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_movement_history" || cmd === "cmd_list_stock_verifications" || cmd === "cmd_list_boms" || cmd === "cmd_list_production_batches" || cmd === "cmd_list_incoming_supplies" || cmd === "cmd_list_purchase_drafts" || cmd === "cmd_list_suppliers" || cmd === "cmd_list_customers") {
+        return Promise.resolve([]);
+      }
+      if (cmd === "cmd_list_parties") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 100, totalPages: 1 });
+      }
+      if (cmd === "cmd_get_transactions") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 50, totalPages: 1 });
+      }
+      if (cmd === "cmd_get_product_cost_analysis") {
+        return Promise.resolve({
+          itemId: "fan-1",
+          itemName: "Ceiling Fan",
+          sku: "FAN-01",
+          unit: "pcs",
+          itemType: "FINISHED_GOOD",
+          valuationMethod: "MWA",
+          hasBom: true,
+          bomId: "bom-1",
+          bomName: "Fan Recipe",
+          defaultSellPricePaise: 110000,
+          currentStockMilli: 5000,
+          currentAvgCostPaise: 65000,
+          latestEstimatedCostPaise: 72000,
+          estimatedMaterialCostPaise: 64500,
+          estimatedLabourCostPaise: 5500,
+          estimatedOverheadCostPaise: 2000,
+          previousManufacturingCostPaise: 65000,
+          latestActualManufacturingCostPaise: 65000,
+          weightedAvgHistoricalCostPaise: 65000,
+          costChangePaise: 7000,
+          costChangeBps: 1077,
+          comparisonLabel: "vs previous batch",
+          costChangeSummary: "Cost increased by ₹70.00",
+          hasMissingCosts: false,
+          missingCostComponents: [],
+          totalSoldQtyMilli: 10000,
+          totalSalesRevenuePaise: 1100000,
+          totalAccountingCogsPaise: 650000,
+          actualGrossProfitPaise: 450000,
+          actualGrossMarginBps: 4091,
+          uncostedSalesLines: 0,
+          estimatedUnitProfitPaise: 38000,
+          estimatedMarginBps: 3455,
+          components: [
+            {
+              materialItemId: "motor-1",
+              materialName: "Motor",
+              sku: "MOT-1",
+              unit: "pcs",
+              qtyPerUnitMilli: 1000,
+              scrapPctBps: 0,
+              effectiveQtyPerUnitMilli: 1000,
+              currentUnitCostPaise: 40000,
+              estimatedCostPerUnitPaise: 40000,
+              shareBps: 5556,
+              costSource: "MWA",
+              missingCost: false,
+            },
+          ],
+          costDrivers: [
+            {
+              driverType: "MATERIAL_PRICE",
+              itemId: "motor-1",
+              label: "Motor",
+              previousCostPaise: 36000,
+              currentCostPaise: 40000,
+              deltaPaise: 4000,
+              priceEffectPaise: 4000,
+              consumptionEffectPaise: 0,
+              explanation: "Motor unit cost increased by ₹40.00",
+            },
+          ],
+          batchHistory: [],
+          materialPriceHistory: [],
+          sellingHistory: [],
+        });
+      }
+      if (cmd === "cmd_simulate_product_profit") {
+        return Promise.resolve({
+          isEstimate: true,
+          estimatedUnitCostPaise: 72000,
+          proposedSellPricePaise: 120000,
+          expectedQtyMilli: 10000,
+          unitProfitPaise: 48000,
+          totalRevenuePaise: 1200000,
+          totalCostPaise: 720000,
+          totalGrossProfitPaise: 480000,
+          grossMarginBps: 4000,
+          requiredSellPriceForMarginPaise: 96000,
+          requiredSellPriceForProfitPaise: null,
+        });
+      }
+      if (cmd === "cmd_get_advanced_analytics") {
+        return Promise.resolve({
+          totalRevenuePaise: 1100000,
+          totalCogsPaise: 650000,
+          grossProfitPaise: 450000,
+          grossMarginPct: 40.9,
+          totalExpensesPaise: 50000,
+          netProfitPaise: 400000,
+          totalReceivablesPaise: 200000,
+          totalPayablesPaise: 0,
+          currentCashFlowPaise: 500000,
+          cashInPaise: 900000,
+          cashOutPaise: 400000,
+          totalPaymentsReceivedPaise: 900000,
+          totalPaymentsGivenPaise: 400000,
+          profitMarginPct: 36.4,
+          receivableRatioPct: 18.2,
+          cashFlowStatus: "Positive",
+          trendData: [],
+          yearlyReport: [],
+          topCustomers: [],
+          highestPending: [],
+          topProducts: [],
+          leastPerformingProducts: [],
+          methodsBreakdown: [],
+          productProfitability: [
+            {
+              itemId: "fan-1",
+              name: "Ceiling Fan",
+              soldQtyMilli: 10000,
+              revenuePaise: 1100000,
+              cogsPaise: 650000,
+              grossProfitPaise: 450000,
+              grossMarginBps: 4091,
+              uncostedLines: 0,
+              defaultSellPricePaise: 110000,
+              currentAvgCostPaise: 65000,
+            },
+          ],
+        });
+      }
+      if (cmd === "cmd_generate_purchase_and_production_plan") {
+        return Promise.resolve({
+          generatedAt: "2026-12-01T10:00:00Z",
+          stateFingerprint: "fp-v14-001",
+          includeMinStock: true,
+          totalPendingOrdersCount: 2,
+          totalEstimatedPurchaseBudgetPaise: 400000,
+          missingCostItemsCount: 0,
+          warnings: [],
+          productionRequirements: [
+            {
+              itemId: "fan-1",
+              itemName: "Ceiling Fan",
+              sku: "FAN-01",
+              unit: "pcs",
+              pendingOrderQtyMilli: 10000,
+              physicalStockMilli: 5000,
+              reservedStockMilli: 0,
+              reservedForOpenOrdersMilli: 0,
+              availableStockMilli: 5000,
+              minStockMilli: 2000,
+              plannedOrWipQtyMilli: 0,
+              simulatedQtyMilli: 0,
+              netProductionRequiredMilli: 7000,
+              hasBom: true,
+              bomId: "bom-1",
+              hasCircularBom: false,
+              earliestDueDate: "2026-12-05",
+              feasibilityStatus: "NEEDS_PURCHASE",
+              notes: "",
+            },
+          ],
+          purchaseSuggestions: [
+            {
+              itemId: "motor-1",
+              itemName: "Motor",
+              sku: "MOT-1",
+              unit: "pcs",
+              requiredQtyMilli: 7000,
+              expectedWastageMilli: 0,
+              physicalStockMilli: 2000,
+              reservedStockMilli: 0,
+              availableStockMilli: 2000,
+              incomingQtyMilli: 0,
+              minStockMilli: 0,
+              shortageQtyMilli: 5000,
+              suggestedPurchaseQtyMilli: 5000,
+              latestPurchasePricePaise: 40000,
+              estimatedPurchaseCostPaise: 200000,
+              missingCost: false,
+              preferredSupplierId: "sup-1",
+              preferredSupplierName: "Apex Motors",
+              urgency: "URGENT",
+              requiredDate: "2026-12-05",
+              earliestIncomingDate: "",
+              reason: "Pending order demand",
+              contributingProducts: ["Ceiling Fan"],
+            },
+          ],
+        });
+      }
+      if (cmd === "cmd_check_plan_staleness") {
+        return Promise.resolve({ isStale: false, currentFingerprint: "fp-v14-001", reasons: [] });
+      }
+      if (cmd === "cmd_create_production_plan_draft") {
+        return Promise.resolve({ id: "batch-draft-1", batchNo: "PROD-DRAFT-001" });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<StockPage />);
+    const costBtn = await screen.findByTitle("Cost Analysis & Profit Simulator");
+    fireEvent.click(costBtn);
+    expect(await screen.findByText(/Cost Analysis & Profit Simulator/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByText(/Cost Changes \(1\)/));
+    expect(await screen.findByText(/Motor unit cost increased/)).toBeInTheDocument();
+
+    cleanup();
+    wrap(<AnalyticsPage />);
+    expect(await screen.findByText(/Product Profitability & Cost Analysis/)).toBeInTheDocument();
+    expect(await screen.findByText("Ceiling Fan")).toBeInTheDocument();
+
+    cleanup();
+    wrap(<PurchasesPage />);
+    fireEvent.click(await screen.findByText("Purchase Planner"));
+    expect(await screen.findByText("Motor")).toBeInTheDocument();
+    expect(await screen.findByText("URGENT")).toBeInTheDocument();
+
+    cleanup();
+    wrap(<ManufacturingPage />);
+    fireEvent.click(await screen.findByText(/Production Requirements/));
+    expect(await screen.findByText("Ceiling Fan")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Save Draft Plan"));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_create_production_plan_draft", expect.any(Object));
+    });
   });
 });

@@ -1,4 +1,4 @@
-# Database Data Dictionary (Schema v6)
+# Database Data Dictionary (Schema v8)
 
 All monetary columns ending in `_paise` store `INTEGER` paise (`₹1.00 = 100`).
 All quantity columns ending in `_milli` store `INTEGER` milli-units (`1.000 = 1000`).
@@ -33,3 +33,8 @@ All tax rates ending in `_bps` store `INTEGER` basis points (`1% = 100 bps`).
 - `orders`, `order_items`, `order_dispatches`, `order_dispatch_items`: Customer orders, `inventory_items.reserved_stock_milli` reservations, advance deposits, partial/full dispatches, and delivery confirmation.
 - `stock_verifications`, `stock_verification_items`: Concurrency-guarded physical stock counts (`system_version_at_count`) with owner authorization and GL variance posting.
 - `business_health_rules`, `business_health_issues`: Deterministic offline accounting/operational anomaly rules and explainable issue records (`CRITICAL | WARNING | INFO`).
+
+## V1.4 Tables (`008_v1_4_cost_planning.sql`)
+- `bom_revisions`: Immutable BOM snapshots (`bom_id`, `version_no`, `output_qty_milli`, `standard_labour_paise`, `standard_overhead_paise`, `items_json`) linked from `production_batches.bom_revision_id` so historical batch cost variance never drifts when recipes are edited later.
+- `incoming_supplies`: Auditable expected/ordered supplier deliveries (`ORDERED | PARTIAL | RECEIVED | CANCELLED`) with `expected_unit_cost_paise`, `expected_date`, `lead_time_days`. Never invented automatically.
+- `purchase_drafts`, `purchase_draft_items`: Non-destructive purchase plan drafts (`DRAFT | CONVERTED | CANCELLED`) with `plan_fingerprint` and line-level `suggested_qty_milli` / `estimated_unit_cost_paise` (no stock or accounting impact until converted into an actual Purchase).

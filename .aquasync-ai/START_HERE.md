@@ -10,7 +10,7 @@ aquasync-agent status --json
 aquasync-agent capabilities --json
 aquasync-agent schema --json
 ```
-Always check `dbInstanceId` and `schemaVersion` (must be `6` for V1.3) before reading or proposing.
+Always check `dbInstanceId` and `schemaVersion` (must be `8` for V1.4) before reading or proposing.
 Note: Before proposing tax-inclusive/exclusive GST treatments, check business profile GST settings (`gstRegistrationType` / `gstPriceMode`). If `'PENDING_CONFIRMATION'`, ask the owner to confirm in **Settings**.
 Do not pass passwords as plain CLI arguments (`--password` does not exist). Authenticate cleanly via stdin into a short-lived scoped session:
 ```bash

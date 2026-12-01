@@ -1071,3 +1071,136 @@ pub fn export_full_json(conn: &Connection) -> AppResult<ExportResult> {
         bytes,
     ))
 }
+
+pub fn export_purchase_plan_xlsx(
+    plan: &crate::services::planning::PlanningResult,
+) -> AppResult<ExportResult> {
+    let mut wb = Workbook::new();
+    let ws = wb.add_worksheet();
+    ws.set_name("Purchase Suggestions").map_err(xlsx_err)?;
+    let hdr = Format::new().set_bold();
+    let headers = [
+        "Material",
+        "SKU",
+        "Unit",
+        "Required Qty",
+        "Available Qty",
+        "Incoming Qty",
+        "Min Stock",
+        "Suggested Purchase",
+        "Est. Unit Price (Rs.)",
+        "Est. Total (Rs.)",
+        "Urgency",
+        "Required Date",
+        "Reason",
+    ];
+    for (c, h) in headers.iter().enumerate() {
+        ws.write_string_with_format(0, c as u16, *h, &hdr).map_err(xlsx_err)?;
+    }
+    for (idx, row) in plan.purchase_suggestions.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        ws.write_string(r, 0, &row.item_name).map_err(xlsx_err)?;
+        ws.write_string(r, 1, &row.sku).map_err(xlsx_err)?;
+        ws.write_string(r, 2, &row.unit).map_err(xlsx_err)?;
+        ws.write_number(r, 3, row.required_qty_milli as f64 / 1000.0).map_err(xlsx_err)?;
+        ws.write_number(r, 4, row.available_stock_milli as f64 / 1000.0).map_err(xlsx_err)?;
+        ws.write_number(r, 5, row.incoming_qty_milli as f64 / 1000.0).map_err(xlsx_err)?;
+        ws.write_number(r, 6, row.min_stock_milli as f64 / 1000.0).map_err(xlsx_err)?;
+        ws.write_number(r, 7, row.suggested_purchase_qty_milli as f64 / 1000.0).map_err(xlsx_err)?;
+        ws.write_number(r, 8, row.latest_purchase_price_paise as f64 / 100.0).map_err(xlsx_err)?;
+        ws.write_number(r, 9, row.estimated_purchase_cost_paise as f64 / 100.0).map_err(xlsx_err)?;
+        ws.write_string(r, 10, &row.urgency).map_err(xlsx_err)?;
+        ws.write_string(r, 11, &row.required_date).map_err(xlsx_err)?;
+        ws.write_string(r, 12, &row.reason).map_err(xlsx_err)?;
+    }
+    let bytes = wb.save_to_buffer().map_err(xlsx_err)?;
+    Ok(to_export_result(
+        format!("aquasync_purchase_plan_{}.xlsx", Utc::now().format("%Y%m%d_%H%M%S")),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        bytes,
+    ))
+}
+
+pub fn export_purchase_plan_pdf(
+    plan: &crate::services::planning::PlanningResult,
+) -> AppResult<ExportResult> {
+    let (doc, page1, layer1) = PdfDocument::new(
+        "AquaSync Purchase Plan",
+        Mm(210.0),
+        Mm(297.0),
+        "Purchase Plan",
+    );
+    let mut layer = doc.get_page(page1).get_layer(layer1);
+    let font_reg = doc
+        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
+        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+    let font_bold = doc
+        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
+        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+
+    write_text(&layer, &font_bold, 14.0, 14.0, 282.0, "AquaSync Purchase & Material Plan");
+    write_text(
+        &layer,
+        &font_reg,
+        9.0,
+        14.0,
+        275.0,
+        &format!(
+            "Generated: {} | Est. Total Budget: {}",
+            &plan.generated_at[..10.min(plan.generated_at.len())],
+            format_inr_plain(plan.total_estimated_purchase_budget_paise)
+        ),
+    );
+    let mut y = 264.0f32;
+    write_text(&layer, &font_bold, 8.5, 14.0, y, "Material");
+    write_text(&layer, &font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
+    write_text(&layer, &font_bold, 8.5, 122.0, y, "Buy Qty");
+    write_text(&layer, &font_bold, 8.5, 148.0, y, "Est. Cost");
+    write_text(&layer, &font_bold, 8.5, 180.0, y, "Urgency");
+    y -= 6.0;
+
+    for row in &plan.purchase_suggestions {
+        if row.suggested_purchase_qty_milli <= 0 && row.shortage_qty_milli <= 0 {
+            continue;
+        }
+        if y < 20.0 {
+            let (p, l) = doc.add_page(Mm(210.0), Mm(297.0), "Purchase Plan");
+            layer = doc.get_page(p).get_layer(l);
+            y = 280.0;
+        }
+        write_text(&layer, &font_reg, 8.0, 14.0, y, &row.item_name.chars().take(28).collect::<String>());
+        write_text(
+            &layer,
+            &font_reg,
+            8.0,
+            75.0,
+            y,
+            &format!(
+                "{:.1} / {:.1} / {:.1}",
+                row.required_qty_milli as f64 / 1000.0,
+                row.available_stock_milli as f64 / 1000.0,
+                row.incoming_qty_milli as f64 / 1000.0
+            ),
+        );
+        write_text(
+            &layer,
+            &font_reg,
+            8.0,
+            122.0,
+            y,
+            &format!("{:.2} {}", row.suggested_purchase_qty_milli as f64 / 1000.0, row.unit),
+        );
+        write_text(&layer, &font_reg, 8.0, 148.0, y, &format_inr_plain(row.estimated_purchase_cost_paise));
+        write_text(&layer, &font_reg, 8.0, 180.0, y, &row.urgency);
+        y -= 5.5;
+    }
+
+    let bytes = doc
+        .save_to_bytes()
+        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    Ok(to_export_result(
+        format!("aquasync_purchase_plan_{}.pdf", Utc::now().format("%Y%m%d_%H%M%S")),
+        "application/pdf",
+        bytes,
+    ))
+}

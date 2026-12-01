@@ -11,6 +11,7 @@ pub const V1_1_AI_MIGRATION_SQL: &str = include_str!("../migrations/004_v1_1_ai_
 pub const V1_2_BUSINESS_LOGIC_SQL: &str = include_str!("../migrations/005_v1_2_business_logic.sql");
 pub const V1_3_ERP_CORE_SQL: &str = include_str!("../migrations/006_v1_3_erp_core.sql");
 pub const V1_3_1_HARDENING_SQL: &str = include_str!("../migrations/007_v1_3_1_hardening.sql");
+pub const V1_4_COST_PLANNING_SQL: &str = include_str!("../migrations/008_v1_4_cost_planning.sql");
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -140,7 +141,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 7;
+    const TARGET_VERSION: i64 = 8;
     if current_version < TARGET_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
@@ -234,6 +235,18 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![7, "007_v1_3_1_hardening", now_str],
+                )?;
+            }
+            if current_version < 8 {
+                tx.execute_batch(V1_4_COST_PLANNING_SQL)?;
+                let now_str = Utc::now().to_rfc3339();
+                tx.execute(
+                    "UPDATE app_metadata SET value = '1.4.0' WHERE key = 'app_version'",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![8, "008_v1_4_cost_planning", now_str],
                 )?;
             }
             tx.commit()?;

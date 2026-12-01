@@ -14,10 +14,12 @@ import {
   ChevronRight,
   ClipboardCheck,
   Trash2,
+  TrendingUp,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
+import { ProductCostAnalysisModal } from "../components/ProductCostAnalysisModal";
 import {
   formatMilli,
   formatRupees,
@@ -100,6 +102,7 @@ export function StockPage() {
   const [assignCostRupees, setAssignCostRupees] = useState("");
   const [assignCostDate, setAssignCostDate] = useState(todayIST());
   const [archiveConfirm, setArchiveConfirm] = useState<InventoryItemRecord | null>(null);
+  const [costTarget, setCostTarget] = useState<InventoryItemRecord | null>(null);
 
   // Physical Stock Verification state
   const [verifyDate, setVerifyDate] = useState(todayIST());
@@ -503,6 +506,13 @@ export function StockPage() {
                       className="p-2 rounded-xl bg-surface-hover text-muted hover:text-brand"
                     >
                       <Edit3 className="w-4 h-4" />
+                    </button>
+                    <button
+                      onClick={() => setCostTarget(item)}
+                      title="Cost Analysis & Profit Simulator"
+                      className="p-2 rounded-xl bg-surface-hover text-muted hover:text-emerald-400"
+                    >
+                      <TrendingUp className="w-4 h-4" />
                     </button>
                     <button
                       onClick={() => setArchiveConfirm(item)}
@@ -1275,6 +1285,13 @@ export function StockPage() {
           </div>
         </div>
       </Modal>
+
+      <ProductCostAnalysisModal
+        open={Boolean(costTarget)}
+        onClose={() => setCostTarget(null)}
+        itemId={costTarget?.id ?? ""}
+        itemName={costTarget?.name ?? ""}
+      />
     </div>
   );
 }
