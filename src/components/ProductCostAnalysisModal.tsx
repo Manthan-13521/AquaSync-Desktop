@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Calculator,
   Loader2,
+  Minus,
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
@@ -59,24 +60,50 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
   });
 
   useEffect(() => {
-    if (query.data) {
+    if (open) {
+      setStartDate("");
+      setEndDate("");
+      setDetailTab("breakdown");
+      setSimQty("100");
+      setSimMarginPct("25");
+      setSimTargetProfit("");
+    }
+  }, [open, itemId]);
+
+  useEffect(() => {
+    if (open && query.data) {
       setSimCost(paiseToRupeesInput(query.data.latestEstimatedCostPaise));
       setSimPrice(paiseToRupeesInput(query.data.defaultSellPricePaise));
     }
-  }, [query.data]);
+  }, [open, itemId, query.data]);
 
+  const simCostNum = Number(simCost);
+  const simPriceNum = Number(simPrice);
   const simCostPaise = rupeesToPaise(simCost);
   const simPricePaise = rupeesToPaise(simPrice);
-  const simQtyMilli = Math.max(1, parseQtyMilli(simQty));
-  const simMarginBps = Math.round((parseFloat(simMarginPct) || 0) * 100);
+  const rawSimQtyMilli = parseQtyMilli(simQty);
+  const simMarginNum = parseFloat(simMarginPct);
+  const simMarginBps = Number.isFinite(simMarginNum) ? Math.round(simMarginNum * 100) : 0;
+  const simProfitNum = simTargetProfit.trim() ? Number(simTargetProfit) : 0;
   const simProfitPaise = simTargetProfit.trim() ? rupeesToPaise(simTargetProfit) : undefined;
+
+  const simValidationError =
+    (simCost.trim() && simCostNum < 0) || (simPrice.trim() && simPriceNum < 0)
+      ? "Cost and selling price cannot be negative."
+      : rawSimQtyMilli <= 0
+        ? "Expected quantity must be greater than zero."
+        : simMarginPct.trim() && (!Number.isFinite(simMarginNum) || simMarginBps < 0 || simMarginBps >= 10000)
+          ? "Target margin must be between 0% and 99.9%."
+          : simTargetProfit.trim() && (!Number.isFinite(simProfitNum) || simProfitNum < 0)
+            ? "Target total profit cannot be negative."
+            : null;
 
   const simQuery = useQuery({
     queryKey: [
       "simulate-profit",
       simCostPaise,
       simPricePaise,
-      simQtyMilli,
+      rawSimQtyMilli,
       simMarginBps,
       simProfitPaise ?? "",
     ],
@@ -84,11 +111,11 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
       ipc.simulateProductProfit({
         estimatedUnitCostPaise: simCostPaise,
         proposedSellPricePaise: simPricePaise,
-        expectedQtyMilli: simQtyMilli,
+        expectedQtyMilli: rawSimQtyMilli,
         desiredMarginBps: simMarginBps > 0 && simMarginBps < 10000 ? simMarginBps : undefined,
         desiredProfitPaise: simProfitPaise,
       }),
-    enabled: open && Boolean(query.data) && simQtyMilli > 0,
+    enabled: open && Boolean(query.data) && !simValidationError && rawSimQtyMilli > 0,
   });
 
   const d = query.data;
@@ -104,9 +131,20 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
       title={`Cost Analysis & Profit Simulator — ${itemName}`}
       maxWidthClass="max-w-5xl"
     >
-      {query.isLoading || !d ? (
+      {query.isLoading ? (
         <div className="py-12 flex items-center justify-center gap-2 text-muted text-sm">
           <Loader2 className="w-4 h-4 animate-spin" /> Loading cost analysis...
+        </div>
+      ) : query.isError || !d ? (
+        <div className="p-6 rounded-xl bg-rose-500/10 border border-rose-500/30 text-sm text-rose-300 flex items-center justify-between gap-3">
+          <span>Failed to load product cost analysis. Please verify filters and retry.</span>
+          <button
+            type="button"
+            onClick={() => void query.refetch()}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-xs font-semibold"
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <div className="space-y-4">
@@ -160,8 +198,10 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
           <div className="p-3.5 rounded-xl bg-brand/10 border border-brand/30 flex items-start gap-2.5">
             {d.costChangePaise > 0 ? (
               <TrendingUp className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-            ) : (
+            ) : d.costChangePaise < 0 ? (
               <TrendingDown className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <Minus className="w-4 h-4 text-muted shrink-0 mt-0.5" />
             )}
             <div className="text-xs space-y-0.5">
               <div className="font-semibold text-foreground">{d.costChangeSummary}</div>
@@ -226,10 +266,14 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
             <div className="p-3 rounded-xl bg-background border border-border">
               <div className="text-[11px] text-muted">Est. Profit @ Default Price</div>
               <div className="text-lg font-bold font-mono mt-0.5">
-                {formatRupees(d.estimatedUnitProfitPaise)} / {d.unit}
+                {d.defaultSellPricePaise > 0
+                  ? `${formatRupees(d.estimatedUnitProfitPaise)} / ${d.unit}`
+                  : "—"}
               </div>
               <div className="text-[11px] text-muted">
-                Default Price: {formatRupees(d.defaultSellPricePaise)} ({(d.estimatedMarginBps / 100).toFixed(1)}%)
+                {d.defaultSellPricePaise > 0
+                  ? `Default Price: ${formatRupees(d.defaultSellPricePaise)} (${(d.estimatedMarginBps / 100).toFixed(1)}%)`
+                  : "No default sell price set"}
               </div>
             </div>
           </div>
@@ -316,10 +360,13 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 {chartData.length > 0 ? (
                   <ResponsiveContainer width="100%" height="85%">
                     <BarChart data={chartData}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
+                      <CartesianGrid strokeDasharray="3 3" stroke="currentColor" strokeOpacity={0.12} />
                       <XAxis dataKey="name" tick={{ fontSize: 10, fill: "#a1a1aa" }} />
                       <YAxis tick={{ fontSize: 10, fill: "#a1a1aa" }} />
-                      <Tooltip />
+                      <Tooltip
+                        contentStyle={{ backgroundColor: "#111827", borderColor: "#374151", borderRadius: "0.75rem", color: "#f9fafb", fontSize: "12px" }}
+                        formatter={(val) => [`₹${Number(val ?? 0).toFixed(2)}`, "Cost / unit"]}
+                      />
                       <Bar dataKey="Cost" fill="#8b5cf6" radius={[4, 4, 0, 0]} />
                     </BarChart>
                   </ResponsiveContainer>
@@ -431,15 +478,21 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
-                  {d.materialPriceHistory.map((p, i) => (
-                    <tr key={i}>
-                      <td className="p-2.5 font-medium">{p.materialName}</td>
-                      <td className="p-2.5">{p.txDate}</td>
-                      <td className="p-2.5 text-right font-mono">{formatMilli(p.qtyMilli)} {p.unit}</td>
-                      <td className="p-2.5 text-right font-mono font-semibold">{formatRupees(p.unitCostPaise)}</td>
-                      <td className="p-2.5 text-muted">{p.reason}</td>
+                  {d.materialPriceHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-4 text-center text-muted">No raw material purchases recorded in this period.</td>
                     </tr>
-                  ))}
+                  ) : (
+                    d.materialPriceHistory.map((p, i) => (
+                      <tr key={i}>
+                        <td className="p-2.5 font-medium">{p.materialName}</td>
+                        <td className="p-2.5">{p.txDate}</td>
+                        <td className="p-2.5 text-right font-mono">{formatMilli(p.qtyMilli)} {p.unit}</td>
+                        <td className="p-2.5 text-right font-mono font-semibold">{formatRupees(p.unitCostPaise)}</td>
+                        <td className="p-2.5 text-muted">{p.reason}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -458,17 +511,23 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
-                  {d.sellingHistory.map((s, i) => (
-                    <tr key={`${s.txId}_${i}`}>
-                      <td className="p-2.5">{s.txDate}</td>
-                      <td className="p-2.5">{s.customerName}</td>
-                      <td className="p-2.5 text-right font-mono">{formatMilli(s.qtyMilli)}</td>
-                      <td className="p-2.5 text-right font-mono">{formatRupees(s.sellPricePaise)}</td>
-                      <td className="p-2.5 text-right font-mono">
-                        {s.grossProfitPaise != null ? formatRupees(s.grossProfitPaise) : "Uncosted"}
-                      </td>
+                  {d.sellingHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-4 text-center text-muted">No historical sales recorded for this product in this period.</td>
                     </tr>
-                  ))}
+                  ) : (
+                    d.sellingHistory.map((s, i) => (
+                      <tr key={`${s.txId}_${i}`}>
+                        <td className="p-2.5">{s.txDate}</td>
+                        <td className="p-2.5">{s.customerName}</td>
+                        <td className="p-2.5 text-right font-mono">{formatMilli(s.qtyMilli)}</td>
+                        <td className="p-2.5 text-right font-mono">{formatRupees(s.sellPricePaise)}</td>
+                        <td className="p-2.5 text-right font-mono">
+                          {s.grossProfitPaise != null ? formatRupees(s.grossProfitPaise) : "Uncosted"}
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -490,6 +549,7 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 <label className="text-muted block mb-1">Est. Mfg Cost (₹)</label>
                 <input
                   type="number"
+                  min="0"
                   step="0.01"
                   value={simCost}
                   onChange={(e) => setSimCost(e.target.value)}
@@ -500,6 +560,7 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 <label className="text-muted block mb-1">Proposed Price (₹)</label>
                 <input
                   type="number"
+                  min="0"
                   step="0.01"
                   value={simPrice}
                   onChange={(e) => setSimPrice(e.target.value)}
@@ -510,6 +571,7 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 <label className="text-muted block mb-1">Expected Qty</label>
                 <input
                   type="number"
+                  min="0.001"
                   step="0.001"
                   value={simQty}
                   onChange={(e) => setSimQty(e.target.value)}
@@ -520,6 +582,8 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 <label className="text-muted block mb-1">Target Margin (%)</label>
                 <input
                   type="number"
+                  min="0"
+                  max="99.9"
                   step="0.1"
                   value={simMarginPct}
                   onChange={(e) => setSimMarginPct(e.target.value)}
@@ -530,6 +594,7 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 <label className="text-muted block mb-1">Target Total Profit (₹)</label>
                 <input
                   type="number"
+                  min="0"
                   step="0.01"
                   placeholder="Optional"
                   value={simTargetProfit}
@@ -538,7 +603,11 @@ export function ProductCostAnalysisModal({ open, onClose, itemId, itemName }: Pr
                 />
               </div>
             </div>
-            {simQuery.data && (
+            {simValidationError ? (
+              <div className="text-xs text-amber-400">{simValidationError}</div>
+            ) : simQuery.isError ? (
+              <div className="text-xs text-rose-400">Unable to run profit simulation with the provided values.</div>
+            ) : simQuery.data && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1 text-xs">
                 <div>
                   <span className="text-muted">Unit Profit: </span>

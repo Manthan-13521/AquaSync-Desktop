@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   FileText,
+  Loader2,
   Plus,
   Printer,
   RefreshCw,
@@ -47,7 +48,9 @@ export function PurchasePlannerPanel() {
   const [incPrice, setIncPrice] = useState("");
   const [incDate, setIncDate] = useState(todayIST());
   const [incRef, setIncRef] = useState("");
+  const [incLeadDays, setIncLeadDays] = useState("");
   const [incIdemKey, setIncIdemKey] = useState(() => generateIdempotencyKey());
+  const [exportingType, setExportingType] = useState<"xlsx" | "pdf" | null>(null);
 
   const planInput = {
     includeMinStock,
@@ -83,10 +86,10 @@ export function PurchasePlannerPanel() {
     mutationFn: () => {
       const plan = planQuery.data;
       if (!plan) throw new Error("Generate plan first.");
-      const chosen = plan.purchaseSuggestions.filter(
+      const chosen = filteredSuggestions.filter(
         (s) => s.suggestedPurchaseQtyMilli > 0 && (selectedIds[s.itemId] ?? true),
       );
-      if (chosen.length === 0) throw new Error("Select at least one material to save as draft.");
+      if (chosen.length === 0) throw new Error("Select at least one filtered material needing purchase.");
       return ipc.createPurchaseDraftFromPlan({
         planFingerprint: plan.stateFingerprint,
         notes: "Created from Purchase Planner for owner review",
@@ -111,12 +114,15 @@ export function PurchasePlannerPanel() {
   const addIncomingMut = useMutation({
     mutationFn: () => {
       if (!incItem) throw new Error("Select a material.");
+      const orderedQtyMilli = parseQtyMilli(incQty);
+      if (orderedQtyMilli <= 0) throw new Error("Ordered quantity must be positive.");
       return ipc.createIncomingSupply({
         itemId: incItem.id,
         supplierId: incSupplierId || undefined,
-        orderedQtyMilli: parseQtyMilli(incQty),
-        expectedUnitCostPaise: incPrice ? rupeesToPaise(incPrice) : 0,
+        orderedQtyMilli,
+        expectedUnitCostPaise: incPrice.trim() ? rupeesToPaise(incPrice) : 0,
         expectedDate: incDate || undefined,
+        leadTimeDays: incLeadDays.trim() ? Math.max(0, parseInt(incLeadDays, 10) || 0) : undefined,
         referenceNo: incRef.trim() || undefined,
         idempotencyKey: incIdemKey,
       });
@@ -127,9 +133,12 @@ export function PurchasePlannerPanel() {
       setIncQty("");
       setIncPrice("");
       setIncRef("");
+      setIncLeadDays("");
       setIncIdemKey(generateIdempotencyKey());
       void qc.invalidateQueries({ queryKey: ["incoming-supplies"] });
       void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+      void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+      void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -140,6 +149,20 @@ export function PurchasePlannerPanel() {
       toast.success("Incoming supply cancelled.");
       void qc.invalidateQueries({ queryKey: ["incoming-supplies"] });
       void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+      void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+      void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    },
+    onError: (e) => toast.error(parseIpcError(e)),
+  });
+
+  const receiveIncomingMut = useMutation({
+    mutationFn: (id: string) => ipc.updateIncomingSupplyStatus(id, "RECEIVED"),
+    onSuccess: () => {
+      toast.success("Incoming supply marked as received.");
+      void qc.invalidateQueries({ queryKey: ["incoming-supplies"] });
+      void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+      void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+      void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });
@@ -178,13 +201,33 @@ export function PurchasePlannerPanel() {
       toast.error("No suggested purchases to copy.");
       return;
     }
-    await navigator.clipboard.writeText(lines.join("\n"));
-    toast.success("Purchase list copied to clipboard.");
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      toast.success("Purchase list copied to clipboard.");
+    } catch {
+      toast.error("Clipboard access failed. Use Excel or PDF export instead.");
+    }
+  };
+
+  const handleExportPlan = async (fmt: "xlsx" | "pdf") => {
+    setExportingType(fmt);
+    try {
+      const res =
+        fmt === "xlsx"
+          ? await ipc.exportPurchasePlanXlsx(planInput)
+          : await ipc.exportPurchasePlanPdf(planInput);
+      downloadExportResult(res);
+      toast.success(`Exported ${res.filename}`);
+    } catch (e) {
+      toast.error(parseIpcError(e));
+    } finally {
+      setExportingType(null);
+    }
   };
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="no-print flex flex-wrap items-center justify-between gap-3">
         <div className="flex gap-2">
           {(
             [
@@ -207,47 +250,48 @@ export function PurchasePlannerPanel() {
             </button>
           ))}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void planQuery.refetch()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> Refresh Plan
-          </button>
-          <button
-            type="button"
-            onClick={() => void copyList()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
-          >
-            <Copy className="w-3.5 h-3.5" /> Copy
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
-          >
-            <Printer className="w-3.5 h-3.5" /> Print
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              void ipc.exportPurchasePlanXlsx(planInput).then(downloadExportResult)
-            }
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
-          >
-            <Download className="w-3.5 h-3.5" /> Excel
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              void ipc.exportPurchasePlanPdf(planInput).then(downloadExportResult)
-            }
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
-          >
-            <FileText className="w-3.5 h-3.5" /> PDF
-          </button>
-        </div>
+        {subTab === "suggestions" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void planQuery.refetch()}
+              disabled={planQuery.isFetching}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${planQuery.isFetching ? "animate-spin" : ""}`} /> Refresh Plan
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyList()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
+            >
+              <Copy className="w-3.5 h-3.5" /> Copy
+            </button>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover"
+            >
+              <Printer className="w-3.5 h-3.5" /> Print
+            </button>
+            <button
+              type="button"
+              disabled={exportingType !== null}
+              onClick={() => void handleExportPlan("xlsx")}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" /> {exportingType === "xlsx" ? "Exporting..." : "Excel"}
+            </button>
+            <button
+              type="button"
+              disabled={exportingType !== null}
+              onClick={() => void handleExportPlan("pdf")}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border text-xs hover:bg-surface-hover disabled:opacity-50"
+            >
+              <FileText className="w-3.5 h-3.5" /> {exportingType === "pdf" ? "Exporting..." : "PDF"}
+            </button>
+          </div>
+        )}
       </div>
 
       {stalenessQuery.data?.isStale && (
@@ -268,6 +312,14 @@ export function PurchasePlannerPanel() {
 
       {subTab === "suggestions" && (
         <>
+          {planQuery.isError && (
+            <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-center justify-between gap-2">
+              <span>Failed to calculate purchase plan: {parseIpcError(planQuery.error)}</span>
+              <button type="button" onClick={() => void planQuery.refetch()} className="px-2.5 py-1 rounded-lg bg-rose-500/20 font-semibold">
+                Retry
+              </button>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="p-3.5 rounded-2xl bg-surface border border-border">
               <div className="text-xs text-muted">Pending Customer Orders</div>
@@ -363,10 +415,18 @@ export function PurchasePlannerPanel() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {filteredSuggestions.length === 0 ? (
+                {planQuery.isLoading ? (
                   <tr>
                     <td colSpan={9} className="p-8 text-center text-muted">
-                      All material requirements are covered by available stock and incoming supplies.
+                      <span className="inline-flex items-center gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Calculating purchase plan...</span>
+                    </td>
+                  </tr>
+                ) : filteredSuggestions.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="p-8 text-center text-muted">
+                      {planQuery.isError
+                        ? "Unable to display suggestions until the plan reloads."
+                        : "All material requirements are covered by available stock and incoming supplies."}
                     </td>
                   </tr>
                 ) : (
@@ -457,10 +517,10 @@ export function PurchasePlannerPanel() {
               e.preventDefault();
               addIncomingMut.mutate();
             }}
-            className="p-4 rounded-2xl bg-surface border border-border grid grid-cols-1 sm:grid-cols-6 gap-2.5 items-end text-xs"
+            className="p-4 rounded-2xl bg-surface border border-border grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end text-xs"
           >
             <div className="sm:col-span-2">
-              <label className="text-muted block mb-1">Material</label>
+              <label className="text-muted block mb-1">Material *</label>
               <InventorySearchSelect
                 value={incItem?.id ?? ""}
                 onSelect={setIncItem}
@@ -473,7 +533,17 @@ export function PurchasePlannerPanel() {
               <SupplierSearchSelect value={incSupplierId} onSelect={(s) => setIncSupplierId(s?.id || "")} />
             </div>
             <div>
-              <label className="text-muted block mb-1">Confirmed Qty</label>
+              <label className="text-muted block mb-1">PO / Reference #</label>
+              <input
+                type="text"
+                placeholder="PO-101"
+                value={incRef}
+                onChange={(e) => setIncRef(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border"
+              />
+            </div>
+            <div>
+              <label className="text-muted block mb-1">Confirmed Qty *</label>
               <input
                 type="number"
                 step="0.001"
@@ -481,6 +551,18 @@ export function PurchasePlannerPanel() {
                 required
                 value={incQty}
                 onChange={(e) => setIncQty(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border font-mono"
+              />
+            </div>
+            <div>
+              <label className="text-muted block mb-1">Expected Price (₹/unit)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="0.00"
+                value={incPrice}
+                onChange={(e) => setIncPrice(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border font-mono"
               />
             </div>
@@ -493,47 +575,99 @@ export function PurchasePlannerPanel() {
                 className="w-full px-2.5 py-1.5 rounded-xl bg-input border border-input-border"
               />
             </div>
-            <button
-              type="submit"
-              disabled={addIncomingMut.isPending}
-              className="inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-brand text-white font-semibold"
-            >
-              <Plus className="w-3.5 h-3.5" /> Add Incoming
-            </button>
+            <div className="flex items-end gap-2">
+              <div className="w-20">
+                <label className="text-muted block mb-1">Lead Days</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="0"
+                  value={incLeadDays}
+                  onChange={(e) => setIncLeadDays(e.target.value)}
+                  className="w-full px-2 py-1.5 rounded-xl bg-input border border-input-border font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={addIncomingMut.isPending}
+                className="flex-1 inline-flex items-center justify-center gap-1 px-3 py-2 rounded-xl bg-brand text-white font-semibold disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" /> Add Incoming
+              </button>
+            </div>
           </form>
+
+          {incomingQuery.isError && (
+            <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+              Failed to load incoming supplies: {parseIpcError(incomingQuery.error)}
+            </div>
+          )}
 
           <div className="rounded-2xl bg-surface border border-border overflow-hidden">
             <table className="w-full text-xs text-left">
               <thead className="bg-surface-hover/60 text-muted uppercase">
                 <tr>
                   <th className="p-3">Material</th>
+                  <th className="p-3">Ref #</th>
                   <th className="p-3">Supplier</th>
                   <th className="p-3 text-right">Remaining Qty</th>
+                  <th className="p-3 text-right">Est. Rate</th>
                   <th className="p-3">Expected Date</th>
-                  <th className="p-3 text-right">Action</th>
+                  <th className="p-3">Status</th>
+                  <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {(incomingQuery.data ?? []).map((inc) => (
-                  <tr key={inc.id}>
-                    <td className="p-3 font-medium">{inc.itemName}</td>
-                    <td className="p-3 text-muted">{inc.supplierName || "—"}</td>
-                    <td className="p-3 text-right font-mono">
-                      {formatMilli(inc.remainingQtyMilli)} {inc.unit}
-                    </td>
-                    <td className="p-3">{inc.expectedDate || "—"}</td>
-                    <td className="p-3 text-right">
-                      <button
-                        type="button"
-                        disabled={cancelIncomingMut.isPending}
-                        onClick={() => cancelIncomingMut.mutate(inc.id)}
-                        className="text-rose-400 hover:underline"
-                      >
-                        Cancel
-                      </button>
-                    </td>
+                {incomingQuery.isLoading ? (
+                  <tr>
+                    <td colSpan={8} className="p-6 text-center text-muted">Loading incoming supplies...</td>
                   </tr>
-                ))}
+                ) : (incomingQuery.data ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="p-6 text-center text-muted">No incoming supplies recorded yet.</td>
+                  </tr>
+                ) : (
+                  (incomingQuery.data ?? []).map((inc) => (
+                    <tr key={inc.id}>
+                      <td className="p-3 font-medium">{inc.itemName}</td>
+                      <td className="p-3 font-mono text-muted">{inc.referenceNo || "—"}</td>
+                      <td className="p-3 text-muted">{inc.supplierName || "—"}</td>
+                      <td className="p-3 text-right font-mono">
+                        {formatMilli(inc.remainingQtyMilli)} {inc.unit}
+                      </td>
+                      <td className="p-3 text-right font-mono">
+                        {inc.expectedUnitCostPaise > 0 ? formatRupees(inc.expectedUnitCostPaise) : "—"}
+                      </td>
+                      <td className="p-3">{inc.expectedDate || "—"}</td>
+                      <td className="p-3">
+                        <span className="px-2 py-0.5 rounded-full bg-surface-hover text-[11px]">{inc.status}</span>
+                      </td>
+                      <td className="p-3 text-right space-x-3">
+                        {(inc.status === "CONFIRMED" || inc.status === "PARTIALLY_RECEIVED") && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={receiveIncomingMut.isPending || cancelIncomingMut.isPending}
+                              onClick={() => receiveIncomingMut.mutate(inc.id)}
+                              className="text-emerald-400 hover:underline disabled:opacity-50"
+                            >
+                              Mark Received
+                            </button>
+                            <button
+                              type="button"
+                              disabled={cancelIncomingMut.isPending || receiveIncomingMut.isPending}
+                              onClick={() => cancelIncomingMut.mutate(inc.id)}
+                              className="text-rose-400 hover:underline disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                          </>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -542,7 +676,15 @@ export function PurchasePlannerPanel() {
 
       {subTab === "drafts" && (
         <div className="space-y-3">
-          {(draftsQuery.data ?? []).length === 0 ? (
+          {draftsQuery.isLoading ? (
+            <div className="p-8 rounded-2xl bg-surface border border-border text-center text-xs text-muted">
+              Loading saved Purchase Drafts...
+            </div>
+          ) : draftsQuery.isError ? (
+            <div className="p-4 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+              Failed to load Purchase Drafts: {parseIpcError(draftsQuery.error)}
+            </div>
+          ) : (draftsQuery.data ?? []).length === 0 ? (
             <div className="p-8 rounded-2xl bg-surface border border-border text-center text-xs text-muted">
               No saved Purchase Drafts yet.
             </div>
@@ -560,8 +702,9 @@ export function PurchasePlannerPanel() {
                     {dr.status === "DRAFT" && (
                       <button
                         type="button"
+                        disabled={cancelDraftMut.isPending}
                         onClick={() => cancelDraftMut.mutate(dr.id)}
-                        className="text-rose-400 hover:underline inline-flex items-center gap-1"
+                        className="text-rose-400 hover:underline inline-flex items-center gap-1 disabled:opacity-50"
                       >
                         <Trash2 className="w-3.5 h-3.5" /> Cancel
                       </button>

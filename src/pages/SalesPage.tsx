@@ -126,9 +126,14 @@ export function SalesPage() {
     void qc.invalidateQueries({ queryKey: ["customers"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
     void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["inventory-history"] });
     void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
     void qc.invalidateQueries({ queryKey: ["payments-list"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
   };
 
   const createMut = useMutation({

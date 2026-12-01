@@ -71,10 +71,16 @@ export function ReturnsPage() {
     void qc.invalidateQueries({ queryKey: ["sales-list"] });
     void qc.invalidateQueries({ queryKey: ["purchases-list"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["customers"] });
     void qc.invalidateQueries({ queryKey: ["suppliers-list"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
   };
 
   const [salesRetIdemKey, setSalesRetIdemKey] = useState(() => generateIdempotencyKey());

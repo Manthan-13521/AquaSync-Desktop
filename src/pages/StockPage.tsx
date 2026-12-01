@@ -170,9 +170,14 @@ export function StockPage() {
   const invalidateInventoryAll = () => {
     void qc.invalidateQueries({ queryKey: ["inventory"] });
     void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["inventory-history"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
   };
 
   const createMut = useMutation({
@@ -923,6 +928,11 @@ export function StockPage() {
                 <option value="FINISHED_GOOD">Finished Product</option>
                 <option value="TRADED_GOOD">Traded Good</option>
                 <option value="RAW_MATERIAL">Raw Material / Part</option>
+                <option value="COMPONENT">Component</option>
+                <option value="CONSUMABLE">Consumable</option>
+                <option value="PACKAGING">Packaging</option>
+                <option value="SERVICE">Service</option>
+                <option value="OTHER">Other</option>
               </select>
             </div>
             <div>
@@ -1057,6 +1067,11 @@ export function StockPage() {
                 <option value="FINISHED_GOOD">Finished Product</option>
                 <option value="TRADED_GOOD">Traded Good</option>
                 <option value="RAW_MATERIAL">Raw Material / Part</option>
+                <option value="COMPONENT">Component</option>
+                <option value="CONSUMABLE">Consumable</option>
+                <option value="PACKAGING">Packaging</option>
+                <option value="SERVICE">Service</option>
+                <option value="OTHER">Other</option>
               </select>
             </div>
             <div>

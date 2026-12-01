@@ -19,6 +19,7 @@ import {
   generateIdempotencyKey,
   ipc,
   paiseToRupeesInput,
+  parseIpcError,
   parseQtyMilli,
   rupeesToPaise,
   todayIST,
@@ -116,7 +117,7 @@ export function ManufacturingPage() {
       invalidateAll();
       void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : String(e)),
+    onError: (e) => toast.error(parseIpcError(e)),
   });
 
   const plannedMilli = parseQtyMilli(plannedQtyStr);
@@ -131,8 +132,13 @@ export function ManufacturingPage() {
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["manufacturing-boms"] });
     void qc.invalidateQueries({ queryKey: ["manufacturing-batches"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
     void qc.invalidateQueries({ queryKey: ["bom-availability"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
     void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["accounts-coa"] });
     void qc.invalidateQueries({ queryKey: ["accounts-pnl"] });
@@ -142,18 +148,23 @@ export function ManufacturingPage() {
     void qc.invalidateQueries({ queryKey: ["accounts-gl"] });
     void qc.invalidateQueries({ queryKey: ["accounts-cf"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
     void qc.invalidateQueries({ queryKey: ["quick-health-pulse"] });
   };
 
-  const selectBomForProduction = (bom: BomRecord | null) => {
+  const selectBomForProduction = (bom: BomRecord | null, targetQtyMilli?: number) => {
     if (!bom) {
       setSelectedBomId("");
       return;
     }
+    const qty = targetQtyMilli && targetQtyMilli > 0 ? targetQtyMilli : bom.outputQtyMilli;
+    const baseOut = Math.max(1, bom.outputQtyMilli);
+    const scaledLab = Math.round((bom.standardLabourPaise * qty) / baseOut);
+    const scaledOh = Math.round((bom.standardOverheadPaise * qty) / baseOut);
     setSelectedBomId(bom.id);
-    setPlannedQtyStr(formatMilli(bom.outputQtyMilli));
-    setLabourRupees(paiseToRupeesInput(bom.standardLabourPaise));
-    setOverheadRupees(paiseToRupeesInput(bom.standardOverheadPaise));
+    setPlannedQtyStr(formatMilli(qty));
+    setLabourRupees(paiseToRupeesInput(scaledLab));
+    setOverheadRupees(paiseToRupeesInput(scaledOh));
   };
 
   const produceMut = useMutation({
@@ -195,7 +206,7 @@ export function ManufacturingPage() {
       invalidateAll();
       setTab("batches");
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const saveBomMut = useMutation({
@@ -233,7 +244,7 @@ export function ManufacturingPage() {
       setBanner({ kind: "ok", msg: `Saved product recipe "${bom.name}".` });
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const completeMut = useMutation({
@@ -258,7 +269,7 @@ export function ManufacturingPage() {
       });
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const reverseMut = useMutation({
@@ -275,7 +286,7 @@ export function ManufacturingPage() {
       });
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const batches = batchesQuery.data ?? [];
@@ -405,7 +416,16 @@ export function ManufacturingPage() {
               Refresh Plan
             </button>
           </div>
-          {(reqPlanQuery.data?.productionRequirements.length ?? 0) === 0 ? (
+          {reqPlanQuery.isLoading ? (
+            <p className="text-sm text-muted py-6 text-center">Loading production requirements...</p>
+          ) : reqPlanQuery.isError ? (
+            <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300 flex items-center justify-between">
+              <span>Failed to calculate production requirements: {parseIpcError(reqPlanQuery.error)}</span>
+              <button type="button" onClick={() => void reqPlanQuery.refetch()} className="px-2.5 py-1 rounded-lg bg-rose-500/20 font-semibold">
+                Retry
+              </button>
+            </div>
+          ) : (reqPlanQuery.data?.productionRequirements.length ?? 0) === 0 ? (
             <p className="text-sm text-muted py-6 text-center">
               All pending orders and minimum stock targets are covered by current inventory and WIP batches.
             </p>
@@ -450,12 +470,12 @@ export function ManufacturingPage() {
                         </span>
                       </td>
                       <td className="py-2.5 pl-3 text-right space-x-2 whitespace-nowrap">
-                        {req.bomId && (
+                        {req.bomId && req.netProductionRequiredMilli > 0 && (
                           <button
                             type="button"
                             disabled={saveDraftPlanMut.isPending}
                             onClick={() => saveDraftPlanMut.mutate(req)}
-                            className="px-2.5 py-1 rounded-lg bg-surface-hover hover:bg-brand/20 hover:text-brand font-medium"
+                            className="px-2.5 py-1 rounded-lg bg-surface-hover hover:bg-brand/20 hover:text-brand font-medium disabled:opacity-50"
                           >
                             Save Draft Plan
                           </button>
@@ -465,9 +485,12 @@ export function ManufacturingPage() {
                             type="button"
                             onClick={() => {
                               const found = bomsQuery.data?.find((b) => b.id === req.bomId) ?? null;
-                              if (found) selectBomForProduction(found);
-                              else setSelectedBomId(req.bomId!);
-                              setPlannedQtyStr(formatMilli(req.netProductionRequiredMilli));
+                              const targetQty = req.netProductionRequiredMilli > 0 ? req.netProductionRequiredMilli : undefined;
+                              if (found) selectBomForProduction(found, targetQty);
+                              else {
+                                setSelectedBomId(req.bomId!);
+                                if (targetQty) setPlannedQtyStr(formatMilli(targetQty));
+                              }
                               setTab("make");
                             }}
                             className="px-2.5 py-1 rounded-lg bg-brand text-white font-medium hover:opacity-90"
@@ -993,7 +1016,7 @@ export function ManufacturingPage() {
                     type="number"
                     step="0.1"
                     min="0"
-                    max="99"
+                    max="50"
                     value={line.scrapPctStr}
                     onChange={(e) =>
                       setBomLines((prev) =>

@@ -111,6 +111,13 @@ export function ApprovalsPage() {
     void qc.invalidateQueries({ queryKey: ["accounts-daybook"] });
     void qc.invalidateQueries({ queryKey: ["accounts-gl"] });
     void qc.invalidateQueries({ queryKey: ["accounts-cf"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
   };
 
   const verifyMut = useMutation({

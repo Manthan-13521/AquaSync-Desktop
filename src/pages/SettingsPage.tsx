@@ -162,6 +162,10 @@ export function SettingsPage() {
       toast.success("Business settings saved");
       await refreshProfile();
       void qc.invalidateQueries({ queryKey: ["backups-list"] });
+      void qc.invalidateQueries({ queryKey: ["inventory"] });
+      void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+      void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
+      void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
     },
     onError: (e) => toast.error(parseIpcError(e)),
   });

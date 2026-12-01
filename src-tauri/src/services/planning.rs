@@ -218,14 +218,15 @@ pub fn compute_planning_fingerprint(conn: &Connection) -> AppResult<String> {
         |r| r.get(0),
     )?;
     let ord_sig: String = conn.query_row(
-        "SELECT COALESCE(COUNT(*),0) || ':' || COALESCE(SUM(ordered_qty_milli - dispatched_qty_milli),0) || ':' || COALESCE(MAX(o.updated_at),'')
+        "SELECT COALESCE(COUNT(*),0) || ':' || COALESCE(SUM(MAX(0, ordered_qty_milli - dispatched_qty_milli)),0) || ':' || COALESCE(MAX(o.expected_delivery_date),'') || ':' || COALESCE(MAX(o.updated_at),'')
          FROM orders o JOIN order_items oi ON oi.order_id = o.id
          WHERE o.status IN ('PENDING','CONFIRMED','PARTIALLY_DISPATCHED')",
         [],
         |r| r.get(0),
     )?;
     let bom_sig: String = conn.query_row(
-        "SELECT COALESCE(COUNT(*),0) || ':' || COALESCE(MAX(updated_at),'') FROM boms WHERE is_active = 1",
+        "SELECT COALESCE(COUNT(DISTINCT b.id),0) || ':' || COALESCE(COUNT(bi.id),0) || ':' || COALESCE(SUM(bi.qty_per_batch_milli),0) || ':' || COALESCE(MAX(b.updated_at),'')
+         FROM boms b LEFT JOIN bom_items bi ON bi.bom_id = b.id WHERE b.is_active = 1",
         [],
         |r| r.get(0),
     )?;
@@ -236,7 +237,7 @@ pub fn compute_planning_fingerprint(conn: &Connection) -> AppResult<String> {
         |r| r.get(0),
     )?;
     let inc_sig: String = conn.query_row(
-        "SELECT COALESCE(COUNT(*),0) || ':' || COALESCE(SUM(ordered_qty_milli - received_qty_milli),0) || ':' || COALESCE(MAX(updated_at),'')
+        "SELECT COALESCE(COUNT(*),0) || ':' || COALESCE(SUM(MAX(0, ordered_qty_milli - received_qty_milli)),0) || ':' || COALESCE(MAX(expected_date),'') || ':' || COALESCE(MAX(updated_at),'')
          FROM incoming_supplies WHERE status IN ('CONFIRMED','PARTIALLY_RECEIVED')",
         [],
         |r| r.get(0),
@@ -249,7 +250,15 @@ pub fn compute_planning_fingerprint(conn: &Connection) -> AppResult<String> {
 
 pub fn check_plan_staleness(conn: &Connection, expected_fingerprint: &str) -> AppResult<PlanStalenessCheck> {
     let current = compute_planning_fingerprint(conn)?;
-    let is_stale = !expected_fingerprint.trim().is_empty() && expected_fingerprint.trim() != current;
+    let fp = expected_fingerprint.trim();
+    if fp.is_empty() {
+        return Ok(PlanStalenessCheck {
+            is_stale: true,
+            current_fingerprint: current,
+            reasons: vec!["Plan snapshot fingerprint is missing; please refresh the plan.".to_string()],
+        });
+    }
+    let is_stale = fp != current;
     let reasons = if is_stale {
         vec!["Inventory stock, open orders, BOM recipes, WIP batches, or incoming supplies changed after this plan was generated.".to_string()]
     } else {
@@ -265,6 +274,7 @@ pub fn check_plan_staleness(conn: &Connection, expected_fingerprint: &str) -> Ap
 struct MatReqAccum {
     base_required_milli: i64,
     wastage_milli: i64,
+    res_for_open_milli: i64,
     earliest_date: String,
     reasons: BTreeSet<String>,
     products: BTreeSet<String>,
@@ -277,6 +287,7 @@ fn explode_bom_recursive(
     root_product_label: &str,
     due_date: &str,
     visiting: &mut HashSet<String>,
+    sub_avail_pool: &mut BTreeMap<String, i64>,
     accum: &mut BTreeMap<String, MatReqAccum>,
     circular_detected: &mut bool,
 ) -> AppResult<bool> {
@@ -336,15 +347,29 @@ fn explode_bom_recursive(
             .unwrap_or(false);
 
         if sub_has_bom {
-            let (sub_phy, sub_res): (i64, i64) = conn
-                .query_row(
-                    "SELECT current_stock_milli, COALESCE(reserved_stock_milli, 0) FROM inventory_items WHERE id = ?1",
-                    params![mat_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap_or((0, 0));
-            let sub_avail = (sub_phy - sub_res).max(0);
-            let sub_shortfall = (total_mat_qty - sub_avail).max(0);
+            let pool_avail = if let Some(&v) = sub_avail_pool.get(&mat_id) {
+                v
+            } else {
+                let (sub_phy, sub_res): (i64, i64) = conn
+                    .query_row(
+                        "SELECT current_stock_milli, COALESCE(reserved_stock_milli, 0) FROM inventory_items WHERE id = ?1",
+                        params![mat_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or((0, 0));
+                let sub_wip: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(SUM(planned_qty_milli), 0) FROM production_batches
+                         WHERE finished_item_id = ?1 AND status IN ('DRAFT','IN_PROGRESS') AND is_reversed = 0",
+                        params![mat_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                (sub_phy - sub_res).max(0) + sub_wip
+            };
+            let used = total_mat_qty.min(pool_avail);
+            sub_avail_pool.insert(mat_id.clone(), pool_avail - used);
+            let sub_shortfall = (total_mat_qty - used).max(0);
             if sub_shortfall > 0 {
                 let _ = explode_bom_recursive(
                     conn,
@@ -353,6 +378,7 @@ fn explode_bom_recursive(
                     &format!("{} -> {}", root_product_label, mat_name),
                     due_date,
                     visiting,
+                    sub_avail_pool,
                     accum,
                     circular_detected,
                 )?;
@@ -361,6 +387,7 @@ fn explode_bom_recursive(
             let entry = accum.entry(mat_id).or_insert_with(|| MatReqAccum {
                 base_required_milli: 0,
                 wastage_milli: 0,
+                res_for_open_milli: 0,
                 earliest_date: due_date.to_string(),
                 reasons: BTreeSet::new(),
                 products: BTreeSet::new(),
@@ -450,7 +477,6 @@ pub fn generate_purchase_and_production_plan(
         ord_clauses.join(" AND ")
     );
     let mut ord_demand: BTreeMap<String, (i64, i64, String)> = BTreeMap::new();
-    let mut total_pending_orders_count = 0i64;
     let mut ord_stmt = conn.prepare(&ord_sql)?;
     for r in ord_stmt.query_map(rusqlite::params_from_iter(ord_binds.iter()), |r| {
         Ok((
@@ -461,11 +487,20 @@ pub fn generate_purchase_and_production_plan(
             r.get::<_, i64>(4)?,
         ))
     })? {
-        let (iid, pqty, rqty, min_due, cnt) = r?;
+        let (iid, pqty, rqty, min_due, _cnt) = r?;
         let clean_due = if min_due == "9999-12-31" { String::new() } else { min_due };
         ord_demand.insert(iid, (pqty, rqty, clean_due));
-        total_pending_orders_count += cnt;
     }
+    let distinct_ord_sql = format!(
+        "SELECT COUNT(DISTINCT o.id)
+         FROM order_items oi
+         JOIN orders o ON o.id = oi.order_id
+         WHERE {}",
+        ord_clauses.join(" AND ")
+    );
+    let total_pending_orders_count: i64 = conn
+        .query_row(&distinct_ord_sql, rusqlite::params_from_iter(ord_binds.iter()), |r| r.get(0))
+        .unwrap_or(0);
 
     // 2. Simulated additional production map
     let mut sim_map: BTreeMap<String, i64> = BTreeMap::new();
@@ -500,6 +535,7 @@ pub fn generate_purchase_and_production_plan(
 
     let mut prod_reqs = Vec::new();
     let mut mat_accum: BTreeMap<String, MatReqAccum> = BTreeMap::new();
+    let mut sub_avail_pool: BTreeMap<String, i64> = BTreeMap::new();
 
     for iid in candidate_items {
         let item_row: Option<(String, String, String, i64, i64, i64)> = conn
@@ -545,6 +581,11 @@ pub fn generate_purchase_and_production_plan(
         let has_bom = bom_id.is_some();
         let mut has_circular = false;
 
+        // If net_prod_req == 0, any excess free stock + WIP remains available in sub_avail_pool
+        // in case a parent finished good also uses this item as a sub-assembly.
+        let excess_sub_avail = ((avail_for_demand + wip_qty) - total_target).max(0);
+        sub_avail_pool.insert(iid.clone(), excess_sub_avail);
+
         if net_prod_req > 0 {
             if has_bom {
                 let mut visiting = HashSet::new();
@@ -555,6 +596,7 @@ pub fn generate_purchase_and_production_plan(
                     &iname,
                     &due_date,
                     &mut visiting,
+                    &mut sub_avail_pool,
                     &mut mat_accum,
                     &mut has_circular,
                 )?;
@@ -562,15 +604,17 @@ pub fn generate_purchase_and_production_plan(
                     warnings.push(format!("Circular BOM dependency detected while expanding '{}'.", iname));
                 }
             } else {
-                // Traded good without BOM: directly needs purchasing
+                // Traded good without BOM: directly needs purchasing (avoid double-subtracting res_for_open!)
                 let entry = mat_accum.entry(iid.clone()).or_insert_with(|| MatReqAccum {
                     base_required_milli: 0,
                     wastage_milli: 0,
+                    res_for_open_milli: 0,
                     earliest_date: due_date.clone(),
                     reasons: BTreeSet::new(),
                     products: BTreeSet::new(),
                 });
                 entry.base_required_milli += pending_ord + sim_qty;
+                entry.res_for_open_milli += res_for_open;
                 entry.reasons.insert(format!("Direct customer demand for {}", iname));
                 entry.products.insert(iname.clone());
                 warnings.push(format!("'{}' has demand but no active manufacturing BOM.", iname));
@@ -617,10 +661,11 @@ pub fn generate_purchase_and_production_plan(
     // Also include low-stock materials below minimum_stock_milli when includeMinStock = true and unfiltered
     if include_min && input.product_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
         let mut low_stmt = conn.prepare(
-            "SELECT id, name FROM inventory_items
-             WHERE is_archived = 0 AND minimum_stock_milli > 0
-               AND item_type IN ('RAW_MATERIAL','COMPONENT','CONSUMABLE','PACKAGING','TRADED_GOOD')
-               AND (current_stock_milli - COALESCE(reserved_stock_milli, 0)) < minimum_stock_milli
+            "SELECT ii.id, ii.name FROM inventory_items ii
+             WHERE ii.is_archived = 0 AND ii.minimum_stock_milli > 0
+               AND ii.item_type IN ('RAW_MATERIAL','COMPONENT','CONSUMABLE','PACKAGING','TRADED_GOOD','OTHER')
+               AND NOT EXISTS (SELECT 1 FROM boms b WHERE b.finished_item_id = ii.id AND b.is_active = 1)
+               AND (ii.current_stock_milli - COALESCE(ii.reserved_stock_milli, 0)) < ii.minimum_stock_milli
              LIMIT 100",
         )?;
         for r in low_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
@@ -631,6 +676,7 @@ pub fn generate_purchase_and_production_plan(
                 MatReqAccum {
                     base_required_milli: 0,
                     wastage_milli: 0,
+                    res_for_open_milli: 0,
                     earliest_date: String::new(),
                     reasons,
                     products: BTreeSet::new(),
@@ -658,7 +704,8 @@ pub fn generate_purchase_and_production_plan(
             continue;
         };
 
-        let avail = (phy - res).max(0);
+        let reserved_other = (res - req.res_for_open_milli).max(0);
+        let avail = (phy - reserved_other).max(0);
         let (incoming_qty, earliest_inc_raw): (i64, String) = conn
             .query_row(
                 "SELECT COALESCE(SUM(MAX(0, ordered_qty_milli - received_qty_milli)), 0),
@@ -685,7 +732,7 @@ pub fn generate_purchase_and_production_plan(
             missing_cost_items_count += 1;
         }
         let est_cost = calc_line_amount_paise(suggested, last_price).unwrap_or(0);
-        total_budget += est_cost;
+        total_budget = total_budget.saturating_add(est_cost);
 
         let urgency = if shortage > 0 && (!req.earliest_date.is_empty() && req.earliest_date <= today) {
             "CRITICAL"
@@ -789,9 +836,9 @@ pub fn create_incoming_supply(
     if !item_exists {
         return Err(AppError::NotFound("Inventory item not found.".into()));
     }
-    if let Some(ref sid) = input.supplier_id {
+    if let Some(ref sid) = input.supplier_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let sup_ok: bool = tx.query_row(
-            "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1",
+            "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1 AND party_role IN ('SUPPLIER', 'BOTH')",
             params![sid],
             |r| r.get(0),
         )?;
@@ -924,19 +971,43 @@ pub fn update_incoming_supply_status(
     ) {
         return Err(AppError::Validation("Invalid incoming supply status.".into()));
     }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT status, ordered_qty_milli, received_qty_milli FROM incoming_supplies WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((cur_status, ordered_qty, cur_rec)) = current else {
+        return Err(AppError::NotFound("Incoming supply not found.".into()));
+    };
+    if matches!(cur_status.as_str(), "RECEIVED" | "CANCELLED") {
+        return Err(AppError::Conflict(format!(
+            "Incoming supply is already {} and cannot be modified.",
+            cur_status
+        )));
+    }
+    let rec_qty = if clean_status == "RECEIVED" {
+        received_qty_milli.unwrap_or(ordered_qty).max(0)
+    } else {
+        received_qty_milli.unwrap_or(cur_rec).max(0)
+    };
+    if rec_qty > ordered_qty {
+        return Err(AppError::Validation(
+            "Received quantity cannot exceed ordered quantity.".into(),
+        ));
+    }
     let now = Utc::now().to_rfc3339();
-    let rec_qty = received_qty_milli.unwrap_or(0).max(0);
-    let changed = conn.execute(
+    tx.execute(
         "UPDATE incoming_supplies
          SET status = ?1,
-             received_qty_milli = CASE WHEN ?2 > 0 THEN ?2 ELSE received_qty_milli END,
+             received_qty_milli = ?2,
              updated_at = ?3
          WHERE id = ?4",
         params![clean_status, rec_qty, now, id],
     )?;
-    if changed == 0 {
-        return Err(AppError::NotFound("Incoming supply not found.".into()));
-    }
+    tx.commit()?;
     get_incoming_supply_by_id(conn, id)
 }
 
@@ -951,14 +1022,7 @@ pub fn create_purchase_draft_from_plan(
     if input.items.is_empty() {
         return Err(AppError::Validation("At least one purchase item is required.".into()));
     }
-    if let Some(ref fp) = input.plan_fingerprint {
-        let stale = check_plan_staleness(conn, fp)?;
-        if stale.is_stale {
-            return Err(AppError::Conflict(
-                "Plan is stale because stock, orders, BOMs, or incoming supplies changed. Refresh the plan before creating a draft.".into(),
-            ));
-        }
-    }
+    let fp = input.plan_fingerprint.as_deref().unwrap_or("").trim().to_string();
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if let Some(existing_id) = tx
@@ -973,23 +1037,45 @@ pub fn create_purchase_draft_from_plan(
         return get_purchase_draft_by_id(conn, &existing_id);
     }
 
-    let fp = input.plan_fingerprint.as_deref().unwrap_or("").trim().to_string();
-    if !fp.is_empty() {
-        let dup: bool = tx.query_row(
-            "SELECT COUNT(*) > 0 FROM purchase_drafts WHERE plan_fingerprint = ?1 AND status = 'DRAFT'",
-            params![fp],
+    let stale = check_plan_staleness(&tx, &fp)?;
+    if stale.is_stale {
+        return Err(AppError::Conflict(
+            "Plan is stale because stock, orders, BOMs, or incoming supplies changed. Refresh the plan before creating a draft.".into(),
+        ));
+    }
+
+    let dup: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM purchase_drafts WHERE plan_fingerprint = ?1 AND status = 'DRAFT'",
+        params![fp],
+        |r| r.get(0),
+    )?;
+    if dup {
+        return Err(AppError::Conflict(
+            "An active Purchase Draft already exists for this exact plan snapshot.".into(),
+        ));
+    }
+
+    let supplier_id_clean = input
+        .supplier_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref sid) = supplier_id_clean {
+        let sup_ok: bool = tx.query_row(
+            "SELECT COUNT(*) > 0 FROM customers WHERE id = ?1 AND party_role IN ('SUPPLIER', 'BOTH')",
+            params![sid],
             |r| r.get(0),
         )?;
-        if dup {
-            return Err(AppError::Conflict(
-                "An active Purchase Draft already exists for this exact plan snapshot.".into(),
-            ));
+        if !sup_ok {
+            return Err(AppError::NotFound("Supplier not found for purchase draft.".into()));
         }
     }
 
     let id = Uuid::new_v4().to_string();
-    let seq: i64 = tx.query_row("SELECT COUNT(*) + 1 FROM purchase_drafts", [], |r| r.get(0))?;
-    let draft_no = format!("PD-{}-{:04}", parse_tx_date(None)?.0.replace('-', ""), seq);
+    let suffix = &id[..6].to_uppercase();
+    let seq: i64 = tx.query_row("SELECT COALESCE(MAX(rowid), 0) + 1 FROM purchase_drafts", [], |r| r.get(0))?;
+    let draft_no = format!("PD-{}-{:04}-{}", parse_tx_date(None)?.0.replace('-', ""), seq, suffix);
     let now = Utc::now().to_rfc3339();
     let mut total_est = 0i64;
     let mut resolved_items = Vec::with_capacity(input.items.len());
@@ -1008,7 +1094,9 @@ pub fn create_purchase_draft_from_plan(
             .ok_or_else(|| AppError::NotFound("Item not found for purchase draft.".into()))?;
         let unit_cost = it.estimated_unit_cost_paise.unwrap_or(avg_cost).max(0);
         let line_est = calc_line_amount_paise(it.suggested_qty_milli, unit_cost)?;
-        total_est += line_est;
+        total_est = total_est
+            .checked_add(line_est)
+            .ok_or_else(|| AppError::Validation("Purchase draft total exceeds limit.".into()))?;
         resolved_items.push((
             it.item_id.clone(),
             iname,
@@ -1028,7 +1116,7 @@ pub fn create_purchase_draft_from_plan(
         params![
             id,
             draft_no,
-            input.supplier_id,
+            supplier_id_clean,
             fp,
             total_est,
             input.notes.unwrap_or_default().trim(),

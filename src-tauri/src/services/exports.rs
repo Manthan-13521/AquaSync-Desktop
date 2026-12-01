@@ -1097,7 +1097,7 @@ pub fn export_purchase_plan_xlsx(
     for (c, h) in headers.iter().enumerate() {
         ws.write_string_with_format(0, c as u16, *h, &hdr).map_err(xlsx_err)?;
     }
-    for (idx, row) in plan.purchase_suggestions.iter().enumerate() {
+    for (idx, row) in plan.purchase_suggestions.iter().filter(|r| r.suggested_purchase_qty_milli > 0 || r.shortage_qty_milli > 0).enumerate() {
         let r = (idx + 1) as u32;
         ws.write_string(r, 0, &row.item_name).map_err(xlsx_err)?;
         ws.write_string(r, 1, &row.sku).map_err(xlsx_err)?;
@@ -1167,6 +1167,12 @@ pub fn export_purchase_plan_pdf(
             let (p, l) = doc.add_page(Mm(210.0), Mm(297.0), "Purchase Plan");
             layer = doc.get_page(p).get_layer(l);
             y = 280.0;
+            write_text(&layer, &font_bold, 8.5, 14.0, y, "Material");
+            write_text(&layer, &font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
+            write_text(&layer, &font_bold, 8.5, 122.0, y, "Buy Qty");
+            write_text(&layer, &font_bold, 8.5, 148.0, y, "Est. Cost");
+            write_text(&layer, &font_bold, 8.5, 180.0, y, "Urgency");
+            y -= 6.0;
         }
         write_text(&layer, &font_reg, 8.0, 14.0, y, &row.item_name.chars().take(28).collect::<String>());
         write_text(

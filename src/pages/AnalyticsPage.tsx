@@ -25,15 +25,30 @@ export function AnalyticsPage() {
   const [timeframe, setTimeframe] = useState<"7d" | "30d" | "yearly" | "fy">("30d");
   const [costItem, setCostItem] = useState<{ id: string; name: string } | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["advanced-analytics", timeframe],
     queryFn: () => ipc.getAdvancedAnalytics(timeframe),
   });
 
-  if (isLoading || !data) {
+  if (isLoading) {
     return (
       <div className="py-16 flex items-center justify-center gap-2 text-muted">
         <Loader2 className="w-5 h-5 animate-spin" /> Crunching Business Intelligence...
+      </div>
+    );
+  }
+
+  if (isError || !data) {
+    return (
+      <div className="p-6 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-sm text-rose-300 flex items-center justify-between gap-3">
+        <span>Failed to load analytics data.</span>
+        <button
+          type="button"
+          onClick={() => void refetch()}
+          className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-xs font-semibold"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -234,7 +249,10 @@ export function AnalyticsPage() {
                         <Cell key={idx} fill={PIE_COLORS[idx % PIE_COLORS.length]} />
                       ))}
                     </Pie>
-                    <Tooltip contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }} />
+                    <Tooltip
+                      contentStyle={{ backgroundColor: "var(--surface)", borderColor: "var(--border)", borderRadius: "0.75rem" }}
+                      formatter={(val) => [`₹${Number(val ?? 0).toFixed(2)}`, "Revenue"]}
+                    />
                   </PieChart>
                 </ResponsiveContainer>
               </div>

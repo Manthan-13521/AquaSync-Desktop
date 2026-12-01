@@ -749,17 +749,27 @@ pub fn get_advanced_analytics(
     let mut stmt_pp = conn.prepare(
         "SELECT ti.item_id,
                 MAX(ti.name) AS pname,
-                COALESCE(SUM(ti.qty_milli), 0) AS sold_milli,
-                COALESCE(SUM((ti.qty_milli * ti.price_paise + 500) / 1000 - ti.discount_paise), 0) AS rev,
-                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN ti.cogs_paise ELSE 0 END), 0) AS cogs,
-                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NULL THEN 1 ELSE 0 END), 0) AS uncosted_cnt,
+                COALESCE(SUM(CASE WHEN t.category = 'SALES_RETURN' THEN -ti.qty_milli ELSE ti.qty_milli END), 0) AS sold_milli,
+                COALESCE(SUM(CASE WHEN t.category = 'SALES_RETURN'
+                    THEN -(CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise)
+                    ELSE (CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise) END), 0) AS rev,
+                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN
+                    CASE WHEN t.category = 'SALES_RETURN'
+                        THEN -(CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise)
+                        ELSE (CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise) END
+                    ELSE 0 END), 0) AS costed_rev,
+                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN
+                    CASE WHEN t.category = 'SALES_RETURN' THEN -ti.cogs_paise ELSE ti.cogs_paise END
+                    ELSE 0 END), 0) AS cogs,
+                COALESCE(SUM(CASE WHEN t.category = 'SALE' AND ti.cogs_paise IS NULL THEN 1 ELSE 0 END), 0) AS uncosted_cnt,
                 COALESCE(MAX(ii.default_sell_price_paise), 0) AS def_sell,
                 COALESCE(MAX(ii.avg_cost_paise), 0) AS avg_c
          FROM transactions t
          JOIN transaction_items ti ON ti.transaction_id = t.id
          LEFT JOIN inventory_items ii ON ii.id = ti.item_id
-         WHERE t.category = 'SALE' AND t.transaction_type = 'sent'
-           AND t.is_reversed = 0 AND t.doc_kind IN ('SALE', 'LEGACY')
+         WHERE t.is_reversed = 0
+           AND ((t.category = 'SALE' AND t.transaction_type = 'sent' AND t.doc_kind IN ('SALE', 'LEGACY'))
+                OR t.category = 'SALES_RETURN')
            AND t.tx_date_epoch_ms BETWEEN ?1 AND ?2
          GROUP BY COALESCE(ti.item_id, LOWER(ti.name))
          ORDER BY rev DESC
@@ -768,10 +778,13 @@ pub fn get_advanced_analytics(
     let product_profitability = stmt_pp
         .query_map(params![range_start_ms, now_end_ms], |r| {
             let rev: i64 = r.get(3)?;
-            let cogs: i64 = r.get(4)?;
-            let gp = rev - cogs;
-            let margin_bps = if rev > 0 {
-                ((gp as i128 * 10_000 + (rev as i128 / 2)) / rev as i128) as i64
+            let costed_rev: i64 = r.get(4)?;
+            let cogs: i64 = r.get(5)?;
+            let gp = costed_rev - cogs;
+            let margin_bps = if costed_rev > 0 {
+                let num = gp as i128 * 10_000;
+                let adj = if num >= 0 { costed_rev as i128 / 2 } else { -(costed_rev as i128 / 2) };
+                ((num + adj) / costed_rev as i128) as i64
             } else {
                 0
             };
@@ -783,9 +796,9 @@ pub fn get_advanced_analytics(
                 cogs_paise: cogs,
                 gross_profit_paise: gp,
                 gross_margin_bps: margin_bps,
-                uncosted_lines: r.get(5)?,
-                default_sell_price_paise: r.get(6)?,
-                current_avg_cost_paise: r.get(7)?,
+                uncosted_lines: r.get(6)?,
+                default_sell_price_paise: r.get(7)?,
+                current_avg_cost_paise: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

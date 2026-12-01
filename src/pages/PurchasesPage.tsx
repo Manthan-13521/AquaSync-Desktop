@@ -105,12 +105,18 @@ export function PurchasesPage() {
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["purchases-list"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["inventory-history"] });
     void qc.invalidateQueries({ queryKey: ["suppliers-list"] });
     void qc.invalidateQueries({ queryKey: ["suppliers-selector"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
     void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
     void qc.invalidateQueries({ queryKey: ["payments-list"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
   };
 
   const createMut = useMutation({
@@ -181,7 +187,7 @@ export function PurchasesPage() {
 
   return (
     <div className="space-y-5 max-w-7xl mx-auto">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="no-print flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <Truck className="w-6 h-6 text-brand" /> Purchases & Stock Receipts

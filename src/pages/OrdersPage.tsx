@@ -16,6 +16,7 @@ import {
   generateIdempotencyKey,
   ipc,
   paiseToRupeesInput,
+  parseIpcError,
   parseQtyMilli,
   rupeesToPaise,
   todayIST,
@@ -89,11 +90,23 @@ export function OrdersPage() {
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ["orders-list"] });
     void qc.invalidateQueries({ queryKey: ["inventory"] });
+    void qc.invalidateQueries({ queryKey: ["inventory-selector"] });
     void qc.invalidateQueries({ queryKey: ["inventory-search-select"] });
     void qc.invalidateQueries({ queryKey: ["sales-list"] });
     void qc.invalidateQueries({ queryKey: ["customers"] });
     void qc.invalidateQueries({ queryKey: ["dashboard-stats"] });
-    void qc.invalidateQueries({ queryKey: ["accounts"] });
+    void qc.invalidateQueries({ queryKey: ["advanced-analytics"] });
+    void qc.invalidateQueries({ queryKey: ["purchase-plan"] });
+    void qc.invalidateQueries({ queryKey: ["manufacturing-requirements"] });
+    void qc.invalidateQueries({ queryKey: ["plan-staleness"] });
+    void qc.invalidateQueries({ queryKey: ["product-cost-analysis"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-coa"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-pnl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-bs"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-tb"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-daybook"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-gl"] });
+    void qc.invalidateQueries({ queryKey: ["accounts-cf"] });
   };
 
   // Refresh per-customer price history when customer changes
@@ -175,7 +188,7 @@ export function OrdersPage() {
       setIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const dispatchMut = useMutation({
@@ -207,7 +220,7 @@ export function OrdersPage() {
       setDispIdemKey(generateIdempotencyKey());
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const deliverMut = useMutation({
@@ -216,7 +229,7 @@ export function OrdersPage() {
       setBanner({ kind: "ok", msg: `Order ${ord.orderNo} marked as Delivered.` });
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const cancelMut = useMutation({
@@ -236,7 +249,7 @@ export function OrdersPage() {
       });
       invalidateAll();
     },
-    onError: (err) => setBanner({ kind: "err", msg: String(err) }),
+    onError: (err) => setBanner({ kind: "err", msg: parseIpcError(err) }),
   });
 
   const allOrders = ordersQuery.data ?? [];
@@ -274,6 +287,8 @@ export function OrdersPage() {
             setExpectedDate("");
             setReserveStock(true);
             setAdvanceRupees("0");
+            setAdvMethod("upi");
+            setOrderNotes("");
             setLines([emptyOrderLine()]);
             setIdemKey(generateIdempotencyKey());
             setCreateOpen(true);
@@ -318,7 +333,7 @@ export function OrdersPage() {
 
       {/* Filter Bar */}
       <div className="flex flex-wrap gap-2">
-        {["", "CONFIRMED", "PARTIALLY_DISPATCHED", "DISPATCHED", "DELIVERED", "CANCELLED"].map((st) => (
+        {["", "PENDING", "CONFIRMED", "PARTIALLY_DISPATCHED", "DISPATCHED", "DELIVERED", "CANCELLED"].map((st) => (
           <button
             key={st || "ALL"}
             type="button"

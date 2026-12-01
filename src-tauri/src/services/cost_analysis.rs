@@ -20,7 +20,8 @@ fn half_up_div(num: i128, den: i128) -> i64 {
     let a = num.abs();
     let b = den.abs();
     let q = (a + b / 2) / b;
-    (sign * q) as i64
+    let signed = sign * q;
+    signed.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,9 +186,9 @@ fn resolve_replacement_unit_cost(
     if valuation_method == "FIFO" {
         let lot_cost: Option<i64> = conn
             .query_row(
-                "SELECT unit_cost_paise FROM inventory_cost_lots
+                "SELECT unit_cost_paise FROM inventory_lots
                  WHERE item_id = ?1 AND remaining_qty_milli > 0
-                 ORDER BY lot_date_epoch_ms DESC, created_at DESC LIMIT 1",
+                 ORDER BY lot_date_epoch_ms ASC, created_at ASC, id ASC LIMIT 1",
                 params![item_id],
                 |r| r.get(0),
             )
@@ -230,7 +231,7 @@ struct BatchUnitProfile {
 
 fn load_batch_profile(conn: &Connection, batch_id: &str, batch_no: &str, good_qty_milli: i64, labour_paise: i64, overhead_paise: i64, scrap_paise: i64, total_actual_paise: i64) -> AppResult<BatchUnitProfile> {
     let mut stmt = conn.prepare(
-        "SELECT pc.material_item_id, ii.name, pc.actual_qty_milli, pc.unit_cost_paise, pc.total_cost_paise
+        "SELECT pc.material_item_id, ii.name, pc.actual_qty_milli, pc.wastage_qty_milli, pc.unit_cost_paise, pc.total_cost_paise
          FROM production_consumptions pc
          JOIN inventory_items ii ON ii.id = pc.material_item_id
          WHERE pc.batch_id = ?1",
@@ -243,12 +244,14 @@ fn load_batch_profile(conn: &Connection, batch_id: &str, batch_no: &str, good_qt
             r.get::<_, i64>(2)?,
             r.get::<_, i64>(3)?,
             r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
         ))
     })?;
     let denom = good_qty_milli.max(1) as i128;
     for r in rows {
-        let (mid, mname, act_qty, u_cost, tot_cost) = r?;
-        let qty_per_unit = half_up_div((act_qty as i128) * 1000, denom);
+        let (mid, mname, act_qty, waste_qty, u_cost, tot_cost) = r?;
+        let total_consumed = act_qty + waste_qty;
+        let qty_per_unit = half_up_div((total_consumed as i128) * 1000, denom);
         let cost_per_unit = half_up_div((tot_cost as i128) * 1000, denom);
         mats.insert(mid, (mname, qty_per_unit, u_cost, cost_per_unit));
     }
@@ -526,6 +529,17 @@ pub fn get_product_cost_analysis(
         batch_clauses.push(format!("batch_date_epoch_ms < ?{idx}"));
         batch_binds.push(e.into());
     }
+    let batch_agg_sql = format!(
+        "SELECT COALESCE(SUM(good_qty_milli), 0), COALESCE(SUM(total_actual_cost_paise), 0)
+         FROM production_batches WHERE {}",
+        batch_clauses.join(" AND ")
+    );
+    let (agg_good_qty, agg_actual_cost): (i64, i64) = conn.query_row(
+        &batch_agg_sql,
+        rusqlite::params_from_iter(batch_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
     let batch_sql = format!(
         "SELECT id, batch_no, batch_date, bom_revision_id, planned_qty_milli, good_qty_milli,
                 wastage_qty_milli, damaged_qty_milli, estimated_material_cost_paise,
@@ -595,7 +609,9 @@ pub fn get_product_cost_analysis(
     } else {
         raw_batches.first().map(|b| b.14)
     };
-    let weighted_avg_historical_cost_paise = if sum_good_qty > 0 {
+    let weighted_avg_historical_cost_paise = if agg_good_qty > 0 {
+        Some(half_up_div((agg_actual_cost as i128) * 1000, agg_good_qty as i128))
+    } else if sum_good_qty > 0 {
         Some(half_up_div(sum_actual_cost * 1000, sum_good_qty))
     } else {
         None
@@ -728,12 +744,10 @@ pub fn get_product_cost_analysis(
         }
     }
 
-    // 4. Historical selling prices & profitability (actual recorded, never altered by current prices)
+    // 4. Historical selling prices & profitability (actual recorded net of returns; only costed lines count toward profit!)
     let mut sale_clauses = vec![
         "ti.item_id = ?1".to_string(),
-        "t.category = 'SALE'".to_string(),
-        "t.transaction_type = 'sent'".to_string(),
-        "t.doc_kind IN ('SALE', 'LEGACY')".to_string(),
+        "( (t.category = 'SALE' AND t.transaction_type = 'sent' AND t.doc_kind IN ('SALE', 'LEGACY')) OR t.category = 'SALES_RETURN' )".to_string(),
         "t.is_reversed = 0".to_string(),
     ];
     let mut sale_binds: Vec<rusqlite::types::Value> = vec![item_id.to_string().into()];
@@ -749,26 +763,56 @@ pub fn get_product_cost_analysis(
     }
     let sale_where = sale_clauses.join(" AND ");
     let agg_sql = format!(
-        "SELECT COALESCE(SUM(ti.qty_milli), 0),
-                COALESCE(SUM(CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise), 0),
-                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN ti.cogs_paise ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN ti.cogs_paise IS NULL THEN 1 ELSE 0 END), 0)
+        "SELECT ti.qty_milli, ti.price_paise, ti.discount_paise, ti.cogs_paise, t.category
          FROM transaction_items ti
          JOIN transactions t ON t.id = ti.transaction_id
          WHERE {sale_where}"
     );
-    let (total_sold_qty_milli, total_sales_revenue_paise, total_accounting_cogs_paise, uncosted_sales_lines): (i64, i64, i64, i64) =
-        conn.query_row(&agg_sql, rusqlite::params_from_iter(sale_binds.iter()), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?;
+    let mut total_sold_qty_milli = 0i64;
+    let mut total_sales_revenue_paise = 0i64;
+    let mut costed_revenue_paise = 0i64;
+    let mut total_accounting_cogs_paise = 0i64;
+    let mut uncosted_sales_lines = 0i64;
 
+    let mut agg_stmt = conn.prepare(&agg_sql)?;
+    for r in agg_stmt.query_map(rusqlite::params_from_iter(sale_binds.iter()), |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })? {
+        let (qty_m, price_p, disc_p, cogs_opt, cat) = r?;
+        let line_rev = calc_line_amount_paise(qty_m, price_p).unwrap_or(0) - disc_p;
+        if cat == "SALES_RETURN" {
+            total_sold_qty_milli -= qty_m;
+            total_sales_revenue_paise -= line_rev;
+            if let Some(c) = cogs_opt {
+                costed_revenue_paise -= line_rev;
+                total_accounting_cogs_paise -= c;
+            }
+        } else {
+            total_sold_qty_milli += qty_m;
+            total_sales_revenue_paise += line_rev;
+            if let Some(c) = cogs_opt {
+                costed_revenue_paise += line_rev;
+                total_accounting_cogs_paise += c;
+            } else {
+                uncosted_sales_lines += 1;
+            }
+        }
+    }
+
+    let list_sale_where = format!("{sale_where} AND t.category = 'SALE'");
     let list_sales_sql = format!(
         "SELECT t.id, t.tx_date, t.customer_id, c.name, ti.qty_milli, ti.price_paise,
                 ti.discount_paise, ti.cogs_paise, t.cost_status
          FROM transaction_items ti
          JOIN transactions t ON t.id = ti.transaction_id
          JOIN customers c ON c.id = t.customer_id
-         WHERE {sale_where}
+         WHERE {list_sale_where}
          ORDER BY t.tx_date_epoch_ms DESC, t.created_at DESC
          LIMIT 50"
     );
@@ -796,14 +840,18 @@ pub fn get_product_cost_analysis(
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let actual_gross_profit_paise = total_sales_revenue_paise - total_accounting_cogs_paise;
-    let actual_gross_margin_bps = if total_sales_revenue_paise > 0 {
-        half_up_div((actual_gross_profit_paise as i128) * 10_000, total_sales_revenue_paise as i128)
+    let actual_gross_profit_paise = costed_revenue_paise - total_accounting_cogs_paise;
+    let actual_gross_margin_bps = if costed_revenue_paise > 0 {
+        half_up_div((actual_gross_profit_paise as i128) * 10_000, costed_revenue_paise as i128)
     } else {
         0
     };
 
-    let estimated_unit_profit_paise = default_sell_price_paise - latest_estimated_cost_paise;
+    let estimated_unit_profit_paise = if default_sell_price_paise > 0 {
+        default_sell_price_paise - latest_estimated_cost_paise
+    } else {
+        0
+    };
     let estimated_margin_bps = if default_sell_price_paise > 0 {
         half_up_div((estimated_unit_profit_paise as i128) * 10_000, default_sell_price_paise as i128)
     } else {
@@ -873,18 +921,26 @@ pub fn simulate_product_profit(input: ProfitSimulationInput) -> AppResult<Profit
             (input.estimated_unit_cost_paise as i128) * 10_000,
             (10_000 - m_bps) as i128,
         )),
-        Some(m_bps) if m_bps >= 10_000 => {
+        Some(m_bps) if m_bps < 0 => {
+            return Err(AppError::Validation("Desired gross margin cannot be negative.".into()));
+        }
+        Some(_) => {
             return Err(AppError::Validation("Desired gross margin must be below 100%.".into()));
         }
-        _ => None,
+        None => None,
     };
 
     let required_sell_price_for_profit_paise = match input.desired_profit_paise {
         Some(target_profit) if target_profit >= 0 => {
-            let needed_rev = total_cost_paise + target_profit;
+            let needed_rev = total_cost_paise
+                .checked_add(target_profit)
+                .ok_or_else(|| AppError::Validation("Simulated target profit exceeds limit.".into()))?;
             Some(half_up_div((needed_rev as i128) * 1000, input.expected_qty_milli as i128))
         }
-        _ => None,
+        Some(_) => {
+            return Err(AppError::Validation("Desired total profit cannot be negative.".into()));
+        }
+        None => None,
     };
 
     Ok(ProfitSimulationResult {

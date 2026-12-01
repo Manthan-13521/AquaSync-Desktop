@@ -279,7 +279,7 @@ fn parse_cli(args: &[String]) -> AppResult<ParsedArgs> {
                     flags.insert(k.to_string(), v.to_string());
                 } else if matches!(
                     key,
-                    "has-due" | "password-stdin" | "save-session" | "no-save"
+                    "has-due" | "password-stdin" | "save-session" | "no-save" | "no-min-stock"
                 ) {
                     bools.insert(key.to_string());
                 } else {
@@ -624,8 +624,8 @@ fn dispatch_db_command(
                 .flags
                 .get("item-id")
                 .ok_or_else(|| AppError::Validation("--item-id <ITEM_ID> is required".into()))?;
-            let start = parsed.flags.get("start-date").map(String::as_str);
-            let end = parsed.flags.get("end-date").map(String::as_str);
+            let start = parsed.flags.get("start").or_else(|| parsed.flags.get("start-date")).map(String::as_str);
+            let end = parsed.flags.get("end").or_else(|| parsed.flags.get("end-date")).map(String::as_str);
             let res = aquasync_business_desktop_lib::services::cost_analysis::get_product_cost_analysis(
                 conn, item_id, start, end,
             )?;
@@ -636,12 +636,13 @@ fn dispatch_db_command(
             auth::require_agent_session(conn, &tok, "read")?;
             let product_id = parsed.flags.get("product-id").cloned();
             let customer_id = parsed.flags.get("customer-id").cloned();
+            let include_min_stock = !parsed.bools.contains("no-min-stock");
             let res = aquasync_business_desktop_lib::services::planning::generate_purchase_and_production_plan(
                 conn,
                 &aquasync_business_desktop_lib::services::planning::GeneratePlanInput {
                     customer_id,
                     product_id,
-                    include_min_stock: Some(true),
+                    include_min_stock: Some(include_min_stock),
                     additional_production: vec![],
                 },
             )?;

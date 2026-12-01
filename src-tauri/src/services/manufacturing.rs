@@ -922,13 +922,30 @@ pub fn create_production_batch_in_tx(
     }
 
     let bom_rev_id: Option<String> = match input.bom_id.as_deref() {
-        Some(bid) => tx
-            .query_row(
+        Some(bid) => {
+            let bom_meta: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT finished_item_id, is_active FROM boms WHERE id = ?1",
+                    params![bid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((bom_fin_id, is_act)) = bom_meta else {
+                return Err(AppError::NotFound("BOM recipe not found.".into()));
+            };
+            if is_act == 0 {
+                return Err(AppError::Validation("Selected BOM recipe is archived/inactive.".into()));
+            }
+            if bom_fin_id != input.finished_item_id {
+                return Err(AppError::Validation("BOM recipe does not belong to the selected finished product.".into()));
+            }
+            tx.query_row(
                 "SELECT id FROM bom_revisions WHERE bom_id = ?1 ORDER BY revision_no DESC LIMIT 1",
                 params![bid],
                 |r| r.get(0),
             )
-            .optional()?,
+            .optional()?
+        }
         None => None,
     };
 
@@ -1224,6 +1241,16 @@ pub fn reverse_production_batch_in_tx(
     let mut touched_items: Vec<(String, i64)> = Vec::new();
     if status == "COMPLETED" && good_qty > 0 {
         let ucost = half_up_div((total_cost as i128) * 1000, good_qty as i128);
+        let prod_tx_date: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT tx_date, tx_date_epoch_ms FROM inventory_transactions
+                 WHERE item_id = ?1 AND linked_transaction_id = ?2 AND reason = 'PRODUCTION'
+                 ORDER BY tx_date_epoch_ms DESC LIMIT 1",
+                params![fin_id, batch_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (rev_fin_date, rev_fin_epoch) = prod_tx_date.unwrap_or_else(|| (bdate.clone(), bepoch));
         let prior_fin: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(tx_date_epoch_ms), 0) FROM inventory_transactions WHERE item_id = ?1",
@@ -1240,8 +1267,8 @@ pub fn reverse_production_batch_in_tx(
                 exact_value_paise: Some(total_cost),
                 linked_tx_id: Some(batch_id.to_string()),
                 reason: "REVERSAL".to_string(),
-                movement_date: bdate.clone(),
-                movement_date_epoch_ms: bepoch,
+                movement_date: rev_fin_date,
+                movement_date_epoch_ms: rev_fin_epoch,
                 notes: format!("Reverse finished output of batch {}: {}", batch_no, reason.trim()),
             },
         )?;

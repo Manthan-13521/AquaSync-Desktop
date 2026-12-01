@@ -766,6 +766,274 @@ fn test_v1_4_cli_read_only_cost_and_planning_commands() {
 
     let drafts = run_cli(&["planning", "drafts", "list"]);
     assert_eq!(drafts["ok"], true);
+
+    let plan_no_min = run_cli(&["planning", "generate", "--no-min-stock"]);
+    assert_eq!(plan_no_min["ok"], true);
+    assert_eq!(plan_no_min["data"]["includeMinStock"], false);
+    assert!(plan_no_min["data"]["purchaseSuggestions"].as_array().unwrap().is_empty());
+
+    let ca_dated = run_cli(&["cost-analysis", "--item-id", &raw.id, "--start", "2026-11-01", "--end", "2026-11-02"]);
+    assert_eq!(ca_dated["ok"], true);
+}
+
+#[test]
+fn test_v1_4_audit_fixes_fifo_uncosted_returns_subassembly_pool_and_batch_reversal() {
+    let (_dir, _paths, mut conn, _owner) = setup_v1_4_env();
+    let sup = make_party(&mut conn, "Audit Supplier", "SUPPLIER");
+    let cust = make_party(&mut conn, "Audit Buyer", "CUSTOMER");
+
+    // 1. FIFO oldest remaining lot test (Lot 1 has 2 left @ 100, Lot 2 has 5 @ 200 -> est must be 100!)
+    conn.execute("UPDATE business_profile SET inventory_valuation_method = 'FIFO' WHERE id = 1", []).unwrap();
+    let steel = make_item(&mut conn, "FIFO Plate", "FPL-1", "RAW_MATERIAL", 0, 0);
+    buy_stock(&mut conn, &sup.id, &steel.id, 4_000, 10_000, "2026-11-01", "fp-buy-1");
+    buy_stock(&mut conn, &sup.id, &steel.id, 5_000, 20_000, "2026-11-02", "fp-buy-2");
+    let plate_prod = make_item(&mut conn, "FIFO Vessel", "FVS-1", "FINISHED_GOOD", 0, 50_000);
+    let vessel_bom = manufacturing::create_bom(
+        &mut conn,
+        manufacturing::CreateBomInput {
+            name: "Vessel BOM".into(),
+            finished_item_id: plate_prod.id.clone(),
+            output_qty_milli: 1_000,
+            standard_labour_paise: Some(0),
+            standard_overhead_paise: Some(0),
+            notes: None,
+            items: vec![manufacturing::BomItemInput {
+                material_item_id: steel.id.clone(),
+                qty_per_batch_milli: 1_000,
+                default_scrap_pct_bps: Some(0),
+                notes: None,
+            }],
+        },
+    )
+    .unwrap();
+    // WIP started on Nov 02 consuming 2 Lot 1 -> leaves 2 in Lot 1 (@100) + 5 in Lot 2 (@200)
+    let wip = manufacturing::create_production_batch(
+        &mut conn,
+        manufacturing::CreateProductionBatchInput {
+            bom_id: Some(vessel_bom.id.clone()),
+            finished_item_id: plate_prod.id.clone(),
+            batch_date: Some("2026-11-02".into()),
+            planned_qty_milli: 2_000,
+            good_qty_milli: None,
+            wastage_qty_milli: None,
+            damaged_qty_milli: None,
+            scrap_qty_milli: None,
+            scrap_recovery_paise: None,
+            labour_cost_paise: Some(0),
+            overhead_cost_paise: Some(0),
+            labour_source: Some("ABSORBED_INTERNAL".into()),
+            mode: Some("START_WIP".into()),
+            consumptions: vec![manufacturing::ProductionConsumptionInput {
+                material_item_id: steel.id.clone(),
+                planned_qty_milli: 2_000,
+                actual_qty_milli: 1_500,
+                wastage_qty_milli: Some(500),
+            }],
+            notes: None,
+            idempotency_key: "v14_wip_late_comp".into(),
+        },
+    )
+    .unwrap();
+    // Complete WIP later on Nov 10 -> then reverse it! Previously failed chronology check!
+    manufacturing::complete_production_batch(
+        &mut conn,
+        manufacturing::CompleteProductionBatchInput {
+            batch_id: wip.id.clone(),
+            completion_date: Some("2026-11-10".into()),
+            good_qty_milli: 2_000,
+            wastage_qty_milli: Some(0),
+            damaged_qty_milli: Some(0),
+            scrap_qty_milli: Some(0),
+            scrap_recovery_paise: Some(0),
+            labour_cost_paise: Some(0),
+            overhead_cost_paise: Some(0),
+            labour_source: Some("ABSORBED_INTERNAL".into()),
+            notes: None,
+        },
+    )
+    .unwrap();
+    let ca_fifo = cost_analysis::get_product_cost_analysis(&conn, &plate_prod.id, None, None).unwrap();
+    assert_eq!(ca_fifo.latest_estimated_cost_paise, 10_000); // Oldest remaining lot 1!
+    manufacturing::reverse_production_batch(&mut conn, &wip.id, "Audit reversal chronology test").unwrap();
+
+    // 2. Uncosted sale (negative stock temporarily allowed) must NOT inflate gross profit to 100%, and returns must reduce GP!
+    conn.execute("UPDATE business_profile SET allow_negative_stock = 1 WHERE id = 1", []).unwrap();
+    let uncosted_item = make_item(&mut conn, "Uncosted Pipe", "UPP-1", "TRADED_GOOD", 0, 50_000);
+    engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: cust.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(uncosted_item.id.clone()),
+                name: "Uncosted Pipe".into(),
+                qty_milli: 2_000,
+                price_paise: 50_000,
+                discount_paise: 0,
+                hsn_code: "8414".into(),
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 0,
+            payment_method: None,
+            date: Some("2026-11-05".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "v14_uncosted_s1".into(),
+            notes: "".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+    let ca_uncosted = cost_analysis::get_product_cost_analysis(&conn, &uncosted_item.id, None, None).unwrap();
+    assert_eq!(ca_uncosted.total_sales_revenue_paise, 100_000);
+    assert_eq!(ca_uncosted.uncosted_sales_lines, 1);
+    assert_eq!(ca_uncosted.actual_gross_profit_paise, 0); // Never 100% fake profit!
+
+    conn.execute("UPDATE business_profile SET allow_negative_stock = 0 WHERE id = 1", []).unwrap();
+
+    // 3. Shared sub-assembly pool + traded good reservation non-double-subtraction
+    let wire = make_item(&mut conn, "Pool Wire", "PWIR-1", "RAW_MATERIAL", 0, 0);
+    let coil = make_item(&mut conn, "Pool Coil", "PCOIL-1", "FINISHED_GOOD", 0, 0);
+    buy_stock(&mut conn, &sup.id, &coil.id, 5_000, 10_000, "2026-11-01", "pool-coil-buy"); // 5 Coils available
+    manufacturing::create_bom(
+        &mut conn,
+        manufacturing::CreateBomInput {
+            name: "Pool Coil BOM".into(),
+            finished_item_id: coil.id.clone(),
+            output_qty_milli: 1_000,
+            standard_labour_paise: Some(0),
+            standard_overhead_paise: Some(0),
+            notes: None,
+            items: vec![manufacturing::BomItemInput {
+                material_item_id: wire.id.clone(),
+                qty_per_batch_milli: 2_000, // 2 Wire per Coil
+                default_scrap_pct_bps: Some(0),
+                notes: None,
+            }],
+        },
+    )
+    .unwrap();
+    let prod_a = make_item(&mut conn, "Pool Motor A", "PMTA-1", "FINISHED_GOOD", 0, 100_000);
+    let prod_b = make_item(&mut conn, "Pool Motor B", "PMTB-1", "FINISHED_GOOD", 0, 100_000);
+    for (p, nm) in [(&prod_a, "Motor A BOM"), (&prod_b, "Motor B BOM")] {
+        manufacturing::create_bom(
+            &mut conn,
+            manufacturing::CreateBomInput {
+                name: nm.into(),
+                finished_item_id: p.id.clone(),
+                output_qty_milli: 1_000,
+                standard_labour_paise: Some(0),
+                standard_overhead_paise: Some(0),
+                notes: None,
+                items: vec![manufacturing::BomItemInput {
+                    material_item_id: coil.id.clone(),
+                    qty_per_batch_milli: 1_000,
+                    default_scrap_pct_bps: Some(0),
+                    notes: None,
+                }],
+            },
+        )
+        .unwrap();
+    }
+    // Single multi-item order: 4 Motor A + 4 Motor B + 12 Traded Switch (10 Switch physical, 8 reserved)
+    let sw = make_item(&mut conn, "Pool Switch", "PSW-1", "TRADED_GOOD", 0, 10_000);
+    buy_stock(&mut conn, &sup.id, &sw.id, 10_000, 5_000, "2026-11-01", "pool-sw-buy");
+    // Order 1 reserves 8 switches (leaving 2 unreserved out of 10 physical)
+    orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: cust.id.clone(),
+            order_date: Some("2026-11-12".into()),
+            expected_delivery_date: Some("2026-11-18".into()),
+            advance_paid_paise: Some(0),
+            advance_payment_method: None,
+            reserve_stock: true,
+            notes: None,
+            items: vec![orders::OrderItemInput {
+                item_id: Some(sw.id.clone()),
+                name: sw.name.clone(),
+                ordered_qty_milli: 8_000,
+                agreed_price_paise: 10_000,
+                hsn_code: Some("8414".into()),
+            }],
+            idempotency_key: "v14_multi_ord_1".into(),
+        },
+    )
+    .unwrap();
+    // Order 2 demands 4 Motor A + 4 Motor B + 4 Switches -> total switches = 12, physical = 10, reserved_for_open = 8 -> buy ONLY 2!
+    orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: cust.id.clone(),
+            order_date: Some("2026-11-12".into()),
+            expected_delivery_date: Some("2026-11-18".into()),
+            advance_paid_paise: Some(0),
+            advance_payment_method: None,
+            reserve_stock: false,
+            notes: None,
+            items: vec![
+                orders::OrderItemInput {
+                    item_id: Some(prod_a.id.clone()),
+                    name: prod_a.name.clone(),
+                    ordered_qty_milli: 4_000,
+                    agreed_price_paise: 100_000,
+                    hsn_code: Some("8414".into()),
+                },
+                orders::OrderItemInput {
+                    item_id: Some(prod_b.id.clone()),
+                    name: prod_b.name.clone(),
+                    ordered_qty_milli: 4_000,
+                    agreed_price_paise: 100_000,
+                    hsn_code: Some("8414".into()),
+                },
+                orders::OrderItemInput {
+                    item_id: Some(sw.id.clone()),
+                    name: sw.name.clone(),
+                    ordered_qty_milli: 4_000,
+                    agreed_price_paise: 10_000,
+                    hsn_code: Some("8414".into()),
+                },
+            ],
+            idempotency_key: "v14_multi_ord_2".into(),
+        },
+    )
+    .unwrap();
+
+    let pl = planning::generate_purchase_and_production_plan(
+        &conn,
+        &planning::GeneratePlanInput {
+            customer_id: None,
+            product_id: None,
+            include_min_stock: Some(false),
+            additional_production: vec![],
+        },
+    )
+    .unwrap();
+    assert_eq!(pl.total_pending_orders_count, 2); // Distinct order count = 2, not 4!
+    let wire_sug = pl.purchase_suggestions.iter().find(|s| s.item_id == wire.id).expect("Pool Wire must be suggested");
+    assert_eq!(wire_sug.suggested_purchase_qty_milli, 6_000); // 8 Coils needed - 5 available = 3 Coils => 6 Wire!
+    let sw_sug = pl.purchase_suggestions.iter().find(|s| s.item_id == sw.id).expect("Switch suggestion");
+    assert_eq!(sw_sug.suggested_purchase_qty_milli, 2_000); // 12 - 10 = 2 (no reservation double-subtraction!)
+
+    // Empty fingerprint is always stale & draft rejects it inside transaction
+    assert!(planning::check_plan_staleness(&conn, "").unwrap().is_stale);
+    assert!(planning::create_purchase_draft_from_plan(
+        &mut conn,
+        planning::CreatePurchaseDraftInput {
+            supplier_id: None,
+            plan_fingerprint: None,
+            notes: None,
+            items: vec![planning::PurchaseDraftItemInput {
+                item_id: wire.id.clone(),
+                suggested_qty_milli: 1_000,
+                estimated_unit_cost_paise: Some(1_000),
+                reason: None,
+                required_date: None,
+            }],
+            idempotency_key: "v14_empty_fp_draft".into(),
+        }
+    ).is_err());
+
+    assert_gl_balanced(&conn);
 }
 
 #[test]

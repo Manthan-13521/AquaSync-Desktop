@@ -100,6 +100,15 @@ body {
 }
 
 @media print {
+  :root,
+  .dark {
+    --background: #ffffff;
+    --surface: #ffffff;
+    --surface-hover: #f3f4f6;
+    --foreground: #111827;
+    --muted: #4b5563;
+    --border: #d1d5db;
+  }
   aside,
   header,
   .no-print {
