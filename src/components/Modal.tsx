@@ -13,6 +13,8 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
   const boxRef = useRef<HTMLDivElement>(null);
   const dirtyRef = useRef(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const attemptClose = () => {
     if (dirtyRef.current && !confirmDiscard) {
@@ -21,8 +23,10 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
     }
     dirtyRef.current = false;
     setConfirmDiscard(false);
-    onClose();
+    onCloseRef.current();
   };
+  const attemptCloseRef = useRef(attemptClose);
+  attemptCloseRef.current = attemptClose;
 
   useEffect(() => {
     if (!open) {
@@ -45,7 +49,7 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        attemptClose();
+        attemptCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -53,7 +57,7 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
       window.clearTimeout(focusTimer);
       window.removeEventListener("keydown", onKey);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
