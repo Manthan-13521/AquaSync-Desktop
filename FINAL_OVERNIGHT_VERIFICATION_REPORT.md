@@ -105,3 +105,26 @@ Executed continuously on the installed Windows 11 ARM application (`aquasync-bus
 - Restored pre-soak clean database (`C:\Users\manth\AppData\Local\com.aquasync.business\data\aquasync.db`), verified `schemaVersion: 7`, `balanceMismatches: 0`, `walJournal: true`, `compatible: true`.
 - Removed all temporary soak/test files and scheduled tasks on Windows 11 ARM and temporary `/tmp/aquasync_bench_run` on macOS.
 - Restored Windows power timeouts (`standby-timeout-ac = 15`, `standby-timeout-dc = 15`, `monitor-timeout-ac = 15`).
+
+---
+
+## 7. Final Release Acceptance, Packaging & Known Limitations
+
+### 7.1 Build Parity, Security & Defaults
+- **Executable Commit Parity:** `git diff afb4c1b HEAD --stat` confirms zero executable code changes after `afb4c1b`.
+- **Production CDP & Bundle Hygiene:** No `remote-debugging-port` or `WEBVIEW2_ADDITIONAL` flags exist in source or `tauri.conf.json`; live production launch verified `PROD_CDP_DISABLED=True`, `PROD_REMOTE_NET_CONNS=0`, and `dist/` contains only production Vite bundles.
+- **Negative Stock Default:** `business_profile.allow_negative_stock` defaults to `0` (`false`) in schema migrations (`005_v1_2_business_logic.sql`, preserved in `007_v1_3_1_hardening.sql`).
+- **Additional Durability & WebView2 Checks:** Read-only / non-writable DB simulation (`READONLY_DISKFULL_WRITE_BLOCKED=True`, `AFTER_READONLY_INTACT=True`) confirmed clean write rejection with zero DB corruption. Post-soak WebView2 child process footprint measured at `6` `msedgewebview2.exe` processes (`312.12 MB` total working set).
+
+### 7.2 Known Limitations & Remaining Requirements
+1. **WebView2 Child Process Tracking During Soak:** The 8-hour soak logged main-process `aquasync-business-desktop.exe` working set (`37.84 MB` → `18.28 MB`) and OS handles (`335` → `327`), while `msedgewebview2.exe` child processes (`312.12 MB`) were measured post-soak rather than at each 20-minute checkpoint.
+2. **Scale vs Duration Separation:** The 8-hour soak (`~30 MB` DB) and the 3.325M-row benchmark (`~2 GB` DB) ran separately. At 3.325M rows, Dashboard (`1.27s` median) and Advanced Analytics (`4.17s` median) exceed sub-second targets.
+3. **Native Intel/AMD Testing:** The x64 installer (`28.36 MiB` extracted) was verified under Windows 11 ARM emulation; interactive testing on a native Intel/AMD Windows 10/11 PC is still required before broad rollout.
+4. **Unresolved Business Policies:** Owners must confirm GST registration/pricing mode (defaults to `PENDING_CONFIRMATION`) and change the bootstrap PIN (`6250`) on first production login.
+
+### 7.3 Final Release Package (`/Users/manthanjaiswal/AquaSync-Desktop-V1.3-Final-Release`)
+- `AquaSync Business_1.3.0_arm64-setup.exe` (SHA-256: `2089526ceb76cd9727e9e03d416e8be2b898b2faa6cd582b85dd035bb0e0d7b2`)
+- `AquaSync Business_1.3.0_x64-setup.exe` (SHA-256: `dbddd528860530e5fdea1823f2f4d32904a5e397524536541c31d1c03bd11806`)
+- `aquasync-agent_1.3.0_arm64.exe` (SHA-256: `eb65c1272065a78fa0c5099e207981cd686a2e6f12667311d800914afd861fd6`)
+- `aquasync-agent_1.3.0_x64.exe` (SHA-256: `ef5aa83d31e5829b84d0f832de77e2a9498af5c21b9842f32a356f1b695e3ab3`)
+- `FINAL_OVERNIGHT_VERIFICATION_REPORT.md`, `RELEASE_NOTES.md`, `INSTALLATION_UPGRADE_AND_PREREQUISITES.md`, and `SHA256SUMS.txt`.
