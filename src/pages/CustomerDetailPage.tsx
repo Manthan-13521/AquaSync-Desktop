@@ -1,4 +1,4 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import {
@@ -29,6 +29,7 @@ import {
   ipc,
   parseIpcError,
   parseQtyMilli,
+  resolveAsyncAutofillPrice,
   rupeesToPaise,
   todayIST,
   type InventoryItemRecord,
@@ -41,6 +42,8 @@ interface SaleDraftItem {
   qty: string;
   price: string;
   hsnCode?: string;
+  priceEdited?: boolean;
+  priceSyncSeq?: number;
 }
 
 export function CustomerDetailPage() {
@@ -73,6 +76,7 @@ export function CustomerDetailPage() {
   const [salePayMethod, setSalePayMethod] = useState<"cash" | "upi" | "bank">("cash");
   const [saleAttId, setSaleAttId] = useState<string | undefined>();
   const [priceContexts, setPriceContexts] = useState<Record<string, ProductPriceContext>>({});
+  const priceSyncSeqRef = useRef(0);
 
   useEffect(() => {
     if (!showSaleModal || !customerId || saleType !== "sent") return;
@@ -586,20 +590,20 @@ export function CustomerDetailPage() {
                         value={it.itemId}
                         placeholder="Search stock item or custom..."
                         onSelect={async (found) => {
+                          const reqSeq = ++priceSyncSeqRef.current;
                           if (!found) {
                             setSaleItems((prev) =>
-                              prev.map((r, i) => (i === idx ? { ...r, itemId: "", hsnCode: undefined } : r)),
+                              prev.map((r, i) =>
+                                i === idx
+                                  ? { ...r, itemId: "", hsnCode: undefined, priceEdited: false, priceSyncSeq: reqSeq }
+                                  : r,
+                              ),
                             );
                             return;
                           }
-                          let ctx: ProductPriceContext | undefined;
-                          try {
-                            ctx = await ipc.getProductPriceContext(customerId, found.id);
-                            setPriceContexts((prev) => ({ ...prev, [found.id]: ctx! }));
-                          } catch {
-                            ctx = undefined;
-                          }
-                          const autoPricePaise = ctx?.defaultSellPricePaise ?? found.defaultSellPricePaise ?? 0;
+                          const basePaise = found.defaultSellPricePaise ?? 0;
+                          const initialAutoPrice =
+                            saleType === "sent" && basePaise > 0 ? (basePaise / 100).toFixed(2) : "";
                           setSaleItems((prev) =>
                             prev.map((r, i) =>
                               i === idx
@@ -608,10 +612,35 @@ export function CustomerDetailPage() {
                                     itemId: found.id,
                                     name: found.name,
                                     hsnCode: found.hsnCode,
-                                    price:
-                                      saleType === "sent" && autoPricePaise > 0
-                                        ? (autoPricePaise / 100).toFixed(2)
-                                        : r.price,
+                                    price: initialAutoPrice || r.price,
+                                    priceEdited: false,
+                                    priceSyncSeq: reqSeq,
+                                  }
+                                : r,
+                            ),
+                          );
+                          let ctx: ProductPriceContext | undefined;
+                          try {
+                            ctx = await ipc.getProductPriceContext(customerId, found.id);
+                            setPriceContexts((prev) => ({ ...prev, [found.id]: ctx! }));
+                          } catch {
+                            ctx = undefined;
+                          }
+                          if (!ctx) return;
+                          const autoPricePaise = ctx.defaultSellPricePaise ?? basePaise;
+                          setSaleItems((prev) =>
+                            prev.map((r, i) =>
+                              i === idx && r.itemId === found.id && r.priceSyncSeq === reqSeq
+                                ? {
+                                    ...r,
+                                    price: resolveAsyncAutofillPrice({
+                                      currentPrice: r.price,
+                                      initialAutoPrice,
+                                      resolvedPricePaise: autoPricePaise,
+                                      priceEdited: r.priceEdited,
+                                      priceRowTag: `cust-sale-${idx}`,
+                                      allowAutofill: saleType === "sent",
+                                    }),
                                   }
                                 : r,
                             ),
@@ -646,9 +675,12 @@ export function CustomerDetailPage() {
                       step="0.01"
                       min="0.01"
                       placeholder="Rate (₹)"
+                      data-price-row={`cust-sale-${idx}`}
                       value={it.price}
                       onChange={(e) =>
-                        setSaleItems((prev) => prev.map((r, i) => (i === idx ? { ...r, price: e.target.value } : r)))
+                        setSaleItems((prev) =>
+                          prev.map((r, i) => (i === idx ? { ...r, price: e.target.value, priceEdited: true } : r)),
+                        )
                       }
                       className="col-span-3 px-2.5 py-2 rounded-xl bg-input border border-input-border text-sm"
                     />

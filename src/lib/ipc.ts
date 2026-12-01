@@ -2124,6 +2124,41 @@ export function paiseToRupeesInput(paise: number): string {
   return (paise / 100).toFixed(2).replace(/\.00$/, "");
 }
 
+/**
+ * Compute async Rate autofill without clobbering user edits or an active focused Rate field.
+ */
+export function resolveAsyncAutofillPrice(opts: {
+  currentPrice: string;
+  initialAutoPrice: string;
+  resolvedPricePaise: number;
+  priceEdited?: boolean;
+  priceRowTag?: string;
+  allowAutofill?: boolean;
+  formatPaise?: (paise: number) => string;
+}): string {
+  const {
+    currentPrice,
+    initialAutoPrice,
+    resolvedPricePaise,
+    priceEdited = false,
+    priceRowTag,
+    allowAutofill = true,
+    formatPaise = (p) => (p / 100).toFixed(2),
+  } = opts;
+  const isFocused =
+    Boolean(priceRowTag) &&
+    typeof document !== "undefined" &&
+    document.activeElement instanceof HTMLElement &&
+    document.activeElement.dataset.priceRow === priceRowTag;
+  if (!allowAutofill || resolvedPricePaise <= 0 || priceEdited || isFocused) {
+    return currentPrice;
+  }
+  if (currentPrice !== "" && currentPrice !== initialAutoPrice) {
+    return currentPrice;
+  }
+  return formatPaise(resolvedPricePaise);
+}
+
 /** Parse unit quantity string into milli-units (1.5 -> 1500, exact decimal half-up at 3 decimals) */
 export function parseQtyMilli(val: string | number): number {
   return parseScaledDecimal(val, 3);

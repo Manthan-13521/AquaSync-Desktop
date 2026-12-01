@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ClipboardCheck,
@@ -18,6 +18,7 @@ import {
   paiseToRupeesInput,
   parseIpcError,
   parseQtyMilli,
+  resolveAsyncAutofillPrice,
   rupeesToPaise,
   todayIST,
   type CustomerRecord,
@@ -37,6 +38,8 @@ interface OrderDraftLine {
   priceRupees: string;
   hsnCode: string;
   ctx?: ProductPriceContext;
+  priceEdited?: boolean;
+  priceSyncSeq?: number;
 }
 
 function emptyOrderLine(): OrderDraftLine {
@@ -58,6 +61,7 @@ export function OrdersPage() {
   // Create Order Modal
   const [createOpen, setCreateOpen] = useState(false);
   const [customerId, setCustomerId] = useState("");
+  const priceSyncSeqRef = useRef(0);
   const [orderDate, setOrderDate] = useState(todayIST());
   const [expectedDate, setExpectedDate] = useState("");
   const [reserveStock, setReserveStock] = useState(true);
@@ -125,21 +129,19 @@ export function OrdersPage() {
   }, [customerId, createOpen]);
 
   const handleSelectItem = async (rowKey: string, item: InventoryItemRecord | null) => {
+    const reqSeq = ++priceSyncSeqRef.current;
     if (!item) {
       setLines((prev) =>
         prev.map((l) =>
-          l.key === rowKey ? { ...l, itemId: "", name: "", priceRupees: "", hsnCode: "", ctx: undefined } : l,
+          l.key === rowKey
+            ? { ...l, itemId: "", name: "", priceRupees: "", hsnCode: "", ctx: undefined, priceEdited: false, priceSyncSeq: reqSeq }
+            : l,
         ),
       );
       return;
     }
-    let ctx: ProductPriceContext | undefined;
-    try {
-      ctx = await ipc.getProductPriceContext(customerId || undefined, item.id);
-    } catch {
-      ctx = undefined;
-    }
-    const defaultPrice = ctx?.defaultSellPricePaise ?? item.defaultSellPricePaise ?? 0;
+    const basePaise = item.defaultSellPricePaise ?? 0;
+    const initialAutoPrice = basePaise > 0 ? paiseToRupeesInput(basePaise) : "";
     setLines((prev) =>
       prev.map((l) =>
         l.key === rowKey
@@ -148,8 +150,36 @@ export function OrdersPage() {
               itemId: item.id,
               name: item.name,
               hsnCode: item.hsnCode || "",
-              priceRupees: paiseToRupeesInput(defaultPrice),
+              priceRupees: initialAutoPrice || l.priceRupees,
+              ctx: undefined,
+              priceEdited: false,
+              priceSyncSeq: reqSeq,
+            }
+          : l,
+      ),
+    );
+    let ctx: ProductPriceContext | undefined;
+    try {
+      ctx = await ipc.getProductPriceContext(customerId || undefined, item.id);
+    } catch {
+      ctx = undefined;
+    }
+    if (!ctx) return;
+    const defaultPrice = ctx.defaultSellPricePaise ?? basePaise;
+    setLines((prev) =>
+      prev.map((l) =>
+        l.key === rowKey && l.itemId === item.id && l.priceSyncSeq === reqSeq
+          ? {
+              ...l,
               ctx,
+              priceRupees: resolveAsyncAutofillPrice({
+                currentPrice: l.priceRupees,
+                initialAutoPrice,
+                resolvedPricePaise: defaultPrice,
+                priceEdited: l.priceEdited,
+                priceRowTag: `order-${rowKey}`,
+                formatPaise: paiseToRupeesInput,
+              }),
             }
           : l,
       ),
@@ -545,10 +575,13 @@ export function OrdersPage() {
                       type="number"
                       step="0.01"
                       min="0"
+                      data-price-row={`order-${line.key}`}
                       value={line.priceRupees}
                       onChange={(e) =>
                         setLines((prev) =>
-                          prev.map((row, rIdx) => (rIdx === idx ? { ...row, priceRupees: e.target.value } : row)),
+                          prev.map((row, rIdx) =>
+                            rIdx === idx ? { ...row, priceRupees: e.target.value, priceEdited: true } : row,
+                          ),
                         )
                       }
                       placeholder="Rate (₹)"

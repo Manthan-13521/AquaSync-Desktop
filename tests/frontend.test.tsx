@@ -1758,4 +1758,115 @@ describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
     expect(document.activeElement).toBe(secondInput);
     expect(secondInput.value).toBe("CF-001");
   });
+
+  it("SalesPage does not overwrite user-entered Rate when getProductPriceContext resolves asynchronously (P3-UI-03)", async () => {
+    const firstRowResolvers: Array<(val: unknown) => void> = [];
+    const secondRowResolvers: Array<(val: unknown) => void> = [];
+    let phase: "first" | "second" = "first";
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_transactions") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 25, totalPages: 1 });
+      }
+      if (cmd === "cmd_list_customers") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 100, totalPages: 1 });
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [
+            {
+              id: "item-fan-p3",
+              name: "Ceiling Fan P3",
+              sku: "FAN-P3",
+              category: "Fans",
+              unit: "Pcs",
+              currentStockMilli: 50000,
+              minimumStockMilli: 5000,
+              version: 1,
+              updatedAt: "2026-12-01",
+              defaultSellPricePaise: 125000,
+              avgCostPaise: 70000,
+              totalStockValuePaise: 3500000,
+            },
+          ],
+          kpis: {
+            totalProducts: 1,
+            healthy: 1,
+            nearMinimum: 0,
+            lowStock: 0,
+            outOfStock: 0,
+            todaysConsumptionMilli: 0,
+            totalStockValuePaise: 3500000,
+            uncostedItemsCount: 0,
+          },
+          total: 1,
+          page: 1,
+          limit: 200,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_product_price_context") {
+        return new Promise((res) => {
+          if (phase === "first") firstRowResolvers.push(res);
+          else secondRowResolvers.push(res);
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    wrap(<SalesPage />);
+    fireEvent.click(await screen.findByText("New Sale Entry"));
+    fireEvent.click(await screen.findByText("Search stock product (or leave empty for custom)"));
+    fireEvent.click(await screen.findByText("Ceiling Fan P3"));
+
+    // Synchronous baseline price appears immediately without waiting on IPC
+    const rateInput = screen.getByPlaceholderText("Rate ₹") as HTMLInputElement;
+    expect(rateInput.value).toBe("1250.00");
+
+    // User immediately edits Rate BEFORE async getProductPriceContext resolves
+    fireEvent.change(rateInput, { target: { value: "1350" } });
+    expect(rateInput.value).toBe("1350");
+
+    // Resolve delayed price context with a different price: user edit MUST stay intact
+    firstRowResolvers.forEach((r) =>
+      r({
+        itemId: "item-fan-p3",
+        itemName: "Ceiling Fan P3",
+        defaultSellPricePaise: 118000,
+        avgCostPaise: 70000,
+        availableStockMilli: 50000,
+        unit: "Pcs",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(rateInput.value).toBe("1350");
+
+    // On an unedited second item row, async context resolution SHOULD refine the default rate
+    phase = "second";
+    fireEvent.click(screen.getByText("+ Add Item"));
+    const pickers = await screen.findAllByText("Search stock product (or leave empty for custom)");
+    fireEvent.click(pickers[0]);
+    const fanMatches = await screen.findAllByText("Ceiling Fan P3");
+    fireEvent.click(fanMatches[fanMatches.length - 1]);
+
+    const rateInputs = screen.getAllByPlaceholderText("Rate ₹") as HTMLInputElement[];
+    expect(rateInputs[1].value).toBe("1250.00");
+    await waitFor(() => {
+      expect(secondRowResolvers.length).toBeGreaterThan(0);
+    });
+    secondRowResolvers.forEach((r) =>
+      r({
+        itemId: "item-fan-p3",
+        itemName: "Ceiling Fan P3",
+        defaultSellPricePaise: 118000,
+        avgCostPaise: 70000,
+        availableStockMilli: 50000,
+        unit: "Pcs",
+      }),
+    );
+    await waitFor(() => {
+      expect((screen.getAllByPlaceholderText("Rate ₹") as HTMLInputElement[])[1].value).toBe("1180.00");
+    });
+    expect(rateInputs[0].value).toBe("1350");
+  });
 });
