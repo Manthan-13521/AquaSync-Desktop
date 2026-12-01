@@ -1153,3 +1153,55 @@ fn bench_v1_4_scale_normal_100k_and_3m() {
     drop(conn);
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+fn v14_wal_truncate_reclaims_wal_and_txn_code_uses_full_uuid() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let base_dir = std::env::temp_dir().join(format!("aquasync_v14_wal_test_{ts}"));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let st = aquasync_business_desktop_lib::state::AppState::initialize(base_dir.clone()).unwrap();
+
+    st.with_conn(|conn| {
+        let item = inventory::create_inventory_item_v2(
+            conn,
+            CreateStockItemV2Input {
+                name: "WAL Test Motor".into(),
+                sku: "WAL-MOT-1".into(),
+                category: Some("Parts".into()),
+                unit: "pcs".into(),
+                minimum_stock_milli: 1000,
+                item_type: Some("RAW_MATERIAL".into()),
+                hsn_code: None,
+                default_gst_bps: Some(0),
+                default_sell_price_paise: Some(0),
+                opening_stock_milli: Some(10_000),
+                opening_unit_cost_paise: Some(50_000),
+            },
+        )?;
+        let mv: String = conn.query_row(
+            "SELECT txn_code FROM inventory_transactions WHERE item_id = ?1 LIMIT 1",
+            rusqlite::params![item.id],
+            |r| r.get(0),
+        )?;
+        assert!(
+            mv.starts_with("IN-") && mv.len() == 35,
+            "Expected full 32-hex UUID txn_code IN-<32>, got {mv}"
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let wal_path = st.paths.db_dir.join("aquasync.db-wal");
+    let before_wal = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(before_wal > 0, "Expected non-empty WAL prior to truncate");
+
+    st.checkpoint_wal_truncate();
+    let after_wal = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(after_wal, 0, "Expected WAL to reclaim to 0 bytes after TRUNCATE checkpoint");
+
+    drop(st);
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

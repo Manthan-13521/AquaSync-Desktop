@@ -229,4 +229,19 @@ impl AppState {
         }
         Ok(())
     }
+
+    /// Checkpoints and truncates the SQLite WAL file cleanly when idle or shutting down.
+    pub fn checkpoint_wal_truncate(&self) {
+        if let Ok(guard) = self.conn.lock() {
+            if let Some(ref conn) = *guard {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            }
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.checkpoint_wal_truncate();
+    }
 }

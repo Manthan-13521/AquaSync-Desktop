@@ -38,6 +38,7 @@ export function Modal({ open, onClose, title, maxWidthClass = "max-w-lg", childr
     const focusTimer = window.setTimeout(() => {
       const el = boxRef.current;
       if (!el) return;
+      if (el.contains(document.activeElement)) return;
       const target =
         el.querySelector<HTMLElement>("[data-autofocus='true']") ||
         el.querySelector<HTMLElement>(

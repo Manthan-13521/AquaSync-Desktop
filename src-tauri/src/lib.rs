@@ -2374,6 +2374,13 @@ pub fn run() {
             cmd_export_purchase_plan_xlsx,
             cmd_export_purchase_plan_pdf,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AquaSync Business Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building AquaSync Business Desktop")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                let st = app_handle.state::<AppState>();
+                st.checkpoint_wal_truncate();
+            }
+        });
 }

@@ -361,7 +361,7 @@ pub fn apply_stock_movement_in_tx(
     }
 
     let inv_tx_id = Uuid::new_v4().to_string();
-    let short_hex: String = inv_tx_id.chars().filter(|c| *c != '-').take(16).collect::<String>().to_uppercase();
+    let short_hex: String = inv_tx_id.chars().filter(|c| *c != '-').collect::<String>().to_uppercase();
     let txn_code = format!(
         "{}-{}",
         if is_incoming { "IN" } else { "OUT" },

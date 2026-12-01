@@ -3530,9 +3530,9 @@ pub fn list_ai_audit_events(
 /// Generates machine-readable CLI & JSON proposal operation schema directly from Rust implementation constants.
 pub fn generated_cli_schema_json() -> serde_json::Value {
     serde_json::json!({
-        "schemaVersion": "1.3.0",
-        "appVersion": "1.3.0",
-        "databaseTargetSchemaVersion": 6,
+        "schemaVersion": "1.4.0",
+        "appVersion": "1.4.0",
+        "databaseTargetSchemaVersion": 8,
         "permittedOperations": PERMITTED_OPERATION_TYPES,
         "prohibitedOperationPrefixes": PROHIBITED_OP_PREFIXES,
         "securityModel": {
@@ -3583,6 +3583,10 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
                 "labour list [--search <q>] [--page <n>] [--limit <n>]",
                 "vehicles list",
                 "dashboard",
+                "cost-analysis --item-id <ID> [--start YYYY-MM-DD --end YYYY-MM-DD]",
+                "planning generate [--customer-id <ID>] [--product-id <ID>] [--no-min-stock]",
+                "planning incoming list",
+                "planning drafts list",
                 "attachments inspect --file <PATH>",
                 "audit list [--batch-id <ID>] [--page <n>] [--limit <n>]"
             ],

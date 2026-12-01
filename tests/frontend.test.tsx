@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import type { ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 import { CalculatorWidget } from "../src/components/CalculatorWidget";
 import { DateRangePickerPopover } from "../src/components/DateRangePickerPopover";
 import { CustomersPage } from "../src/pages/CustomersPage";
@@ -1729,5 +1729,33 @@ describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith("cmd_create_production_plan_draft", expect.any(Object));
     });
+  });
+
+  it("Modal preserves user focus across re-renders and does not override early inner focus (P3-UI-01 & P3-UI-02)", async () => {
+    function Harness() {
+      const [first, setFirst] = useState("");
+      const [second, setSecond] = useState("");
+      return (
+        <Modal open={true} onClose={() => setFirst("")} title="Focus Regression Modal">
+          <input aria-label="First Field" value={first} onChange={(e) => setFirst(e.target.value)} />
+          <input aria-label="Second Field" value={second} onChange={(e) => setSecond(e.target.value)} />
+        </Modal>
+      );
+    }
+
+    render(<Harness />);
+    const secondInput = screen.getByLabelText("Second Field") as HTMLInputElement;
+    secondInput.focus();
+    expect(document.activeElement).toBe(secondInput);
+
+    // Wait past the 20ms initial focus timer: active element inside modal must NOT jump back to First Field!
+    await new Promise((r) => setTimeout(r, 45));
+    expect(document.activeElement).toBe(secondInput);
+
+    // Re-rendering via controlled state change must also keep focus on Second Field!
+    fireEvent.change(secondInput, { target: { value: "CF-001" } });
+    await new Promise((r) => setTimeout(r, 45));
+    expect(document.activeElement).toBe(secondInput);
+    expect(secondInput.value).toBe("CF-001");
   });
 });
