@@ -261,6 +261,15 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         }
     }
 
+    // Ensure idempotent V1.4 covering indexes exist on already-upgraded v8 databases
+    let _ = conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tx_items_item_v14_cov
+             ON transaction_items(item_id, transaction_id, qty_milli, price_paise, discount_paise, cogs_paise)
+             WHERE item_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_tx_v14_cost_cov
+             ON transactions(id, is_reversed, category, transaction_type, doc_kind, tx_date_epoch_ms);",
+    );
+
     // Defensive check in case v4 table exists without instance id
     let has_instance: i64 = conn
         .query_row(

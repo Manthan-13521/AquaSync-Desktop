@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS purchase_draft_items (
 
 CREATE INDEX IF NOT EXISTS idx_purchase_draft_items_draft ON purchase_draft_items(draft_id);
 
--- 4. Covering index for fast purchase price history lookup per SKU
+-- 4. Covering indexes for fast purchase price history & cost analysis per SKU
 CREATE INDEX IF NOT EXISTS idx_inv_tx_reason_item_date
     ON inventory_transactions(item_id, reason, tx_date_epoch_ms DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tx_items_item_v14_cov
+    ON transaction_items(item_id, transaction_id, qty_milli, price_paise, discount_paise, cogs_paise)
+    WHERE item_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tx_v14_cost_cov
+    ON transactions(id, is_reversed, category, transaction_type, doc_kind, tx_date_epoch_ms);

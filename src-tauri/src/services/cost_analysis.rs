@@ -763,47 +763,35 @@ pub fn get_product_cost_analysis(
     }
     let sale_where = sale_clauses.join(" AND ");
     let agg_sql = format!(
-        "SELECT ti.qty_milli, ti.price_paise, ti.discount_paise, ti.cogs_paise, t.category
+        "SELECT
+            COALESCE(SUM(CASE WHEN t.category = 'SALES_RETURN' THEN -ti.qty_milli ELSE ti.qty_milli END), 0),
+            COALESCE(SUM(CASE WHEN t.category = 'SALES_RETURN'
+                THEN -(CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise)
+                ELSE (CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise) END), 0),
+            COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN
+                CASE WHEN t.category = 'SALES_RETURN'
+                    THEN -(CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise)
+                    ELSE (CAST((ti.qty_milli * ti.price_paise + 500) / 1000 AS INTEGER) - ti.discount_paise) END
+                ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ti.cogs_paise IS NOT NULL THEN
+                CASE WHEN t.category = 'SALES_RETURN' THEN -ti.cogs_paise ELSE ti.cogs_paise END
+                ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN t.category = 'SALE' AND ti.cogs_paise IS NULL THEN 1 ELSE 0 END), 0)
          FROM transaction_items ti
          JOIN transactions t ON t.id = ti.transaction_id
          WHERE {sale_where}"
     );
-    let mut total_sold_qty_milli = 0i64;
-    let mut total_sales_revenue_paise = 0i64;
-    let mut costed_revenue_paise = 0i64;
-    let mut total_accounting_cogs_paise = 0i64;
-    let mut uncosted_sales_lines = 0i64;
-
-    let mut agg_stmt = conn.prepare(&agg_sql)?;
-    for r in agg_stmt.query_map(rusqlite::params_from_iter(sale_binds.iter()), |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, Option<i64>>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })? {
-        let (qty_m, price_p, disc_p, cogs_opt, cat) = r?;
-        let line_rev = calc_line_amount_paise(qty_m, price_p).unwrap_or(0) - disc_p;
-        if cat == "SALES_RETURN" {
-            total_sold_qty_milli -= qty_m;
-            total_sales_revenue_paise -= line_rev;
-            if let Some(c) = cogs_opt {
-                costed_revenue_paise -= line_rev;
-                total_accounting_cogs_paise -= c;
-            }
-        } else {
-            total_sold_qty_milli += qty_m;
-            total_sales_revenue_paise += line_rev;
-            if let Some(c) = cogs_opt {
-                costed_revenue_paise += line_rev;
-                total_accounting_cogs_paise += c;
-            } else {
-                uncosted_sales_lines += 1;
-            }
-        }
-    }
+    let (
+        total_sold_qty_milli,
+        total_sales_revenue_paise,
+        costed_revenue_paise,
+        total_accounting_cogs_paise,
+        uncosted_sales_lines,
+    ): (i64, i64, i64, i64, i64) = conn.query_row(
+        &agg_sql,
+        rusqlite::params_from_iter(sale_binds.iter()),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
 
     let list_sale_where = format!("{sale_where} AND t.category = 'SALE'");
     let list_sales_sql = format!(
