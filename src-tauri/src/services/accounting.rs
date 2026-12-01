@@ -341,6 +341,12 @@ pub struct ManualJournalInput {
 }
 
 pub fn ensure_accounts_seeded_in_tx(tx: &Connection) -> AppResult<()> {
+    let existing_cnt: i64 = tx
+        .query_row("SELECT COUNT(*) FROM accounts WHERE is_system = 1", [], |r| r.get(0))
+        .unwrap_or(0);
+    if existing_cnt >= SYSTEM_ACCOUNTS.len() as i64 {
+        return Ok(());
+    }
     let now = Utc::now().to_rfc3339();
     for (id, code, name, acc_type, sub_type) in SYSTEM_ACCOUNTS {
         tx.execute(

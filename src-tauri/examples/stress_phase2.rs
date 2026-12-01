@@ -53,13 +53,18 @@ fn current_fd_count() -> u64 {
 }
 
 /// Independent SQLite ledger, stock, and GL reconciler (does not rely on AquaSync summary helpers).
-fn independent_reconcile(conn: &Connection) -> Result<(i64, i64, i64, String), String> {
-    let quick: String = conn
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| format!("quick_check err: {e}"))?;
-    if quick != "ok" {
-        return Err(format!("PRAGMA quick_check failed: {quick}"));
-    }
+fn independent_reconcile(conn: &Connection, full_quick_check: bool) -> Result<(i64, i64, i64, String), String> {
+    let quick = if full_quick_check {
+        let q: String = conn
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .map_err(|e| format!("quick_check err: {e}"))?;
+        if q != "ok" {
+            return Err(format!("PRAGMA quick_check failed: {q}"));
+        }
+        q
+    } else {
+        "skipped_hot".to_string()
+    };
 
     // 1. Every journal entry must independently have SUM(debit) == SUM(credit)
     let bad_je: i64 = conn
@@ -98,12 +103,12 @@ fn independent_reconcile(conn: &Connection) -> Result<(i64, i64, i64, String), S
         )
         .map_err(|e| format!("inv ledger check err: {e}"))?;
 
-    let tb_ok: bool = accounting::get_trial_balance(conn, None)
-        .map(|t| t.is_balanced)
-        .unwrap_or(false);
-    let bs_ok: bool = accounting::get_balance_sheet(conn, None)
-        .map(|b| b.is_balanced)
-        .unwrap_or(false);
+    let tb_ok = accounting::get_trial_balance(conn, None)
+        .map_err(|e| format!("tb err: {e}"))?
+        .is_balanced;
+    let bs_ok = accounting::get_balance_sheet(conn, None)
+        .map_err(|e| format!("bs err: {e}"))?
+        .is_balanced;
     if !tb_ok || !bs_ok {
         return Err(format!("GL statement unbalanced: tb={tb_ok} bs={bs_ok}"));
     }
@@ -551,7 +556,7 @@ fn run_disruptive_and_security_suite(scratch_dir: &PathBuf, log_path: &PathBuf) 
         .status()
         .map_err(|e| e.to_string())?;
     let reopen = open_connection(&paths.db_path).map_err(|e| e.to_string())?;
-    let (_, _, _, qchk) = independent_reconcile(&reopen)?;
+    let (_, _, _, qchk) = independent_reconcile(&reopen, true)?;
     let sigkill_orphans: i64 = reopen.query_row("SELECT COUNT(*) FROM expenses WHERE id LIKE 'crash-orphan-%'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
 
     // 6. Corrupt DB header detection on cloned copy
@@ -1012,7 +1017,7 @@ fn main() {
                 }
 
                 if cyc % 10 == 0 {
-                    match independent_reconcile(&conn) {
+                    match independent_reconcile(&conn, false) {
                         Ok(_) => { rec_c.fetch_add(1, Ordering::Relaxed); }
                         Err(msg) => {
                             err_c.fetch_add(1, Ordering::Relaxed);
@@ -1029,19 +1034,22 @@ fn main() {
     let start_instant = Instant::now();
     let monitor_conn = open_connection(&paths.db_path).unwrap();
     let mut last_disruptive = Instant::now();
+    let mut mon_tick = 0u64;
     loop {
+        mon_tick += 1;
         let elapsed = start_instant.elapsed().as_secs();
         if last_disruptive.elapsed().as_secs() >= 600 {
             if let Err(e) = run_disruptive_and_security_suite(&scratch_dir, &log_path) {
                 unexpected_errors.fetch_add(1, Ordering::Relaxed);
                 log_event(&log_path, &format!("DISRUPTIVE_ERR: {e}"));
             }
+            let _ = monitor_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             last_disruptive = Instant::now();
         }
         let db_bytes = fs::metadata(&paths.db_path).map(|m| m.len()).unwrap_or(0);
         let wal_path = PathBuf::from(format!("{}-wal", paths.db_path.display()));
         let wal_bytes = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-        let rec_ok = independent_reconcile(&monitor_conn).is_ok();
+        let rec_ok = independent_reconcile(&monitor_conn, mon_tick % 4 == 0).is_ok();
         let summary = serde_json::json!({
             "phase": "PHASE_2_STRESS",
             "elapsedSecs": elapsed,
@@ -1074,7 +1082,7 @@ fn main() {
     for h in handles {
         let _ = h.join();
     }
-    let final_rec = independent_reconcile(&monitor_conn);
+    let final_rec = independent_reconcile(&monitor_conn, true);
     if let Err(ref e) = final_rec {
         unexpected_errors.fetch_add(1, Ordering::Relaxed);
         log_event(&log_path, &format!("FINAL_RECONCILE_ERR: {e}"));

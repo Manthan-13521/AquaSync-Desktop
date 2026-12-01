@@ -74,7 +74,8 @@ pub fn apply_pragmas(conn: &Connection) -> AppResult<()> {
         PRAGMA foreign_keys = ON;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 15000;
+        PRAGMA wal_autocheckpoint = 1000;
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = -65536;
         ",
