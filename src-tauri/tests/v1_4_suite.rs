@@ -21,7 +21,7 @@ fn setup_v1_4_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 8);
+    assert_eq!(ver, 9);
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
@@ -754,7 +754,7 @@ fn test_v1_4_cli_read_only_cost_and_planning_commands() {
 
     let ca = run_cli(&["cost-analysis", "--item-id", &raw.id]);
     assert_eq!(ca["ok"], true);
-    assert_eq!(ca["schemaVersion"], 8);
+    assert_eq!(ca["schemaVersion"], 9);
     assert_eq!(ca["data"]["itemId"], raw.id);
 
     let plan = run_cli(&["planning", "generate"]);
@@ -1040,11 +1040,8 @@ fn test_v1_4_audit_fixes_fifo_uncosted_returns_subassembly_pool_and_batch_revers
 #[ignore]
 fn bench_v1_4_scale_normal_100k_and_3m() {
     use std::time::Instant;
-    let base_dir = std::path::PathBuf::from("/tmp/aquasync_bench_v14");
-    let _ = std::fs::remove_dir_all(&base_dir);
-    std::fs::create_dir_all(&base_dir).unwrap();
-
-    let paths = DbPaths::from_data_dir(base_dir.clone()).unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let paths = DbPaths::from_data_dir(fixture.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
@@ -1151,7 +1148,6 @@ fn bench_v1_4_scale_normal_100k_and_3m() {
 
     let _ = bom;
     drop(conn);
-    let _ = std::fs::remove_dir_all(&base_dir);
 }
 
 #[test]

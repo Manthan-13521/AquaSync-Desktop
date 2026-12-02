@@ -984,53 +984,61 @@ pub fn post_sales_return_in_tx(
         ));
     }
 
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut source_ids = HashSet::new();
+    let mut source_lines = Vec::with_capacity(input.return_items.len());
     let mut return_total = 0i64;
-    for ret_item in &input.return_items {
+    for line in &input.return_items {
+        let ret_item = &line.item;
         if ret_item.qty_milli <= 0 || ret_item.price_paise < 0 || ret_item.discount_paise < 0 {
             return Err(AppError::Validation(
                 "Return quantity must be positive and price/discount non-negative".into(),
             ));
         }
-        let dedup_key = ret_item
-            .item_id
-            .as_ref()
-            .map(|id| format!("id:{id}"))
-            .unwrap_or_else(|| format!("name:{}", ret_item.name.trim().to_lowercase()));
-        if !seen_keys.insert(dedup_key) {
-            return Err(AppError::Validation(format!(
-                "Duplicate return line for '{}'. Combine quantities onto one line.",
-                ret_item.name
-            )));
-        }
-
         // Look up matched original line (including item_id when client omitted item_id)
-        let orig_item_row: Option<(i64, i64, i64, i64, i64, Option<String>)> = if let Some(ref iid) = ret_item.item_id {
+        let orig_item_row: Option<(i64, i64, i64, i64, i64, Option<String>, i64)> = if let Some(source_id) = line.source_line_id {
             tx.query_row(
-                "SELECT rowid, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id FROM transaction_items
+                "SELECT id, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id,
+                        COALESCE(cogs_paise, 0) FROM transaction_items
+                 WHERE transaction_id = ?1 AND id = ?2 AND returned_qty_milli < qty_milli
+                   AND (?3 IS NULL OR item_id = ?3)",
+                params![input.original_tx_id, source_id, ret_item.item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?
+        } else if let Some(ref iid) = ret_item.item_id {
+            tx.query_row(
+                "SELECT id, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id,
+                        COALESCE(cogs_paise, 0) FROM transaction_items
                  WHERE transaction_id = ?1 AND item_id = ?2 AND returned_qty_milli < qty_milli
                  ORDER BY line_order ASC, rowid ASC LIMIT 1",
                 params![input.original_tx_id, iid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?
         } else {
             tx.query_row(
-                "SELECT rowid, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id FROM transaction_items
+                "SELECT id, qty_milli, returned_qty_milli, price_paise, discount_paise, item_id,
+                        COALESCE(cogs_paise, 0) FROM transaction_items
                  WHERE transaction_id = ?1 AND LOWER(name) = LOWER(?2) AND returned_qty_milli < qty_milli
                  ORDER BY line_order ASC, rowid ASC LIMIT 1",
                 params![input.original_tx_id, ret_item.name.trim()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
             )
             .optional()?
         };
 
-        let Some((_orig_rowid, orig_qty, already_returned, orig_price, orig_discount, _orig_iid)) = orig_item_row else {
+        let Some((source_id, orig_qty, already_returned, orig_price, orig_discount, item_id, orig_cogs)) = orig_item_row else {
             return Err(AppError::Validation(format!(
                 "Item '{}' was not found or has no returnable quantity left on original sale {}",
                 ret_item.name, input.original_tx_id
             )));
         };
+        if !source_ids.insert(source_id) {
+            return Err(AppError::Validation(format!(
+                "Duplicate return line for '{}'. Combine quantities onto one line.",
+                ret_item.name
+            )));
+        }
         let returnable = orig_qty - already_returned;
         if ret_item.qty_milli > returnable {
             return Err(AppError::Validation(format!(
@@ -1061,6 +1069,7 @@ pub fn post_sales_return_in_tx(
         return_total = return_total
             .checked_add(line)
             .ok_or_else(|| AppError::Validation("Sales return total overflow".into()))?;
+        source_lines.push((source_id, item_id, orig_cogs, orig_qty));
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
@@ -1099,40 +1108,15 @@ pub fn post_sales_return_in_tx(
     let mut total_damaged_cost = 0i64;
     let mut touched_items: HashSet<(String, i64)> = HashSet::new();
 
-    for (idx, item) in input.return_items.iter().enumerate() {
+    for (idx, (line, (source_id, resolved_iid, orig_cogs, orig_qty))) in
+        input.return_items.iter().zip(source_lines).enumerate()
+    {
+        let item = &line.item;
         let mut item_cogs = 0i64;
         let mut orig_unit_cost = 0i64;
 
-        // Resolve original line even when item_id was omitted on return input
-        let (orig_rowid, resolved_iid, orig_cogs, orig_qty): (i64, Option<String>, i64, i64) =
-            if let Some(ref iid) = item.item_id {
-                tx.query_row(
-                    "SELECT rowid, item_id, COALESCE(cogs_paise, 0), COALESCE(qty_milli, 1)
-                     FROM transaction_items
-                     WHERE transaction_id = ?1 AND item_id = ?2 AND returned_qty_milli < qty_milli
-                     ORDER BY line_order ASC, rowid ASC LIMIT 1",
-                    params![input.original_tx_id, iid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .unwrap_or((0, Some(iid.clone()), 0, 1))
-            } else {
-                tx.query_row(
-                    "SELECT rowid, item_id, COALESCE(cogs_paise, 0), COALESCE(qty_milli, 1)
-                     FROM transaction_items
-                     WHERE transaction_id = ?1 AND LOWER(name) = LOWER(?2) AND returned_qty_milli < qty_milli
-                     ORDER BY line_order ASC, rowid ASC LIMIT 1",
-                    params![input.original_tx_id, item.name.trim()],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .unwrap_or((0, None, 0, 1))
-            };
-
         if let Some(ref iid) = resolved_iid {
-            orig_unit_cost = if orig_qty > 0 {
-                ((orig_cogs as i128 * 1000 + (orig_qty as i128 / 2)) / orig_qty as i128) as i64
-            } else {
-                0
-            };
+            orig_unit_cost = crate::services::i128_to_unit_cost_paise(orig_cogs, orig_qty)?;
             item_cogs = if orig_qty > 0 {
                 allocate_proportional_paise(orig_cogs, item.qty_milli, orig_qty)
             } else {
@@ -1160,23 +1144,21 @@ pub fn post_sales_return_in_tx(
                 .checked_add(item_cogs)
                 .ok_or_else(|| AppError::Validation("Total COGS restored overflow".into()))?;
             } else {
-                total_damaged_cost += item_cogs;
+                total_damaged_cost = total_damaged_cost
+                    .checked_add(item_cogs)
+                    .ok_or_else(|| AppError::Validation("Total damaged return cost overflow".into()))?;
             }
         }
-        if orig_rowid > 0 {
-            tx.execute(
-                "UPDATE transaction_items
-                 SET returned_qty_milli = returned_qty_milli + ?1
-                 WHERE rowid = ?2",
-                params![item.qty_milli, orig_rowid],
-            )?;
-        }
+        tx.execute(
+            "UPDATE transaction_items SET returned_qty_milli = returned_qty_milli + ?1 WHERE id = ?2",
+            params![item.qty_milli, source_id],
+        )?;
 
         tx.execute(
             "INSERT INTO transaction_items (
                 transaction_id, line_order, name, qty_milli, price_paise,
-                item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise
-            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise, return_source_item_id
+            ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             params![
                 tx_id,
                 idx as i64,
@@ -1188,6 +1170,7 @@ pub fn post_sales_return_in_tx(
                 item.discount_paise,
                 orig_unit_cost,
                 if input.is_damaged { 0 } else { item_cogs },
+                source_id,
             ],
         )?;
     }
@@ -1655,7 +1638,7 @@ pub fn reverse_transaction_in_tx(
 
     // Restore or deduct linked inventory items if original moved stock
     let mut item_stmt = tx.prepare(
-        "SELECT name, qty_milli, price_paise, item_id, unit_cost_paise, cogs_paise
+        "SELECT name, qty_milli, price_paise, item_id, unit_cost_paise, cogs_paise, return_source_item_id
          FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order ASC",
     )?;
     let orig_items = item_stmt
@@ -1667,13 +1650,28 @@ pub fn reverse_transaction_in_tx(
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(item_stmt);
 
     let mut touched_items: HashSet<(String, i64)> = HashSet::new();
-    for (idx, (name, qty, price, opt_iid, opt_ucost, opt_cogs)) in orig_items.into_iter().enumerate() {
+    for (idx, (name, qty, price, opt_iid, opt_ucost, opt_cogs, return_source_id)) in
+        orig_items.into_iter().enumerate()
+    {
+        if let Some(source_id) = return_source_id {
+            let affected = tx.execute(
+                "UPDATE transaction_items SET returned_qty_milli = returned_qty_milli - ?1
+                 WHERE id = ?2 AND transaction_id = ?3 AND returned_qty_milli >= ?1",
+                params![qty, source_id, orig_linked_sale_tx_id],
+            )?;
+            if affected != 1 {
+                return Err(AppError::Conflict(
+                    "Original sale line could not be reconciled with this return".into(),
+                ));
+            }
+        }
         if let Some(ref iid) = opt_iid {
             let prior_max = prior_max_item_epoch(tx, iid);
             if category == "SALE" && tx_type == "sent" && !matches!(orig_doc_kind.as_str(), "LEGACY") {
@@ -1728,15 +1726,17 @@ pub fn reverse_transaction_in_tx(
                 touched_items.insert((iid.clone(), prior_max));
             } else if category == "SALES_RETURN" && tx_type == "return_in" {
                 if orig_doc_kind != "SALES_RETURN_DAMAGED" {
-                    let exact_orig_val: i64 = tx
-                        .query_row(
+                    let exact_orig_val = if return_source_id.is_some() {
+                        opt_cogs.unwrap_or(0)
+                    } else {
+                        tx.query_row(
                             "SELECT COALESCE(ABS(SUM(value_delta_paise)), 0)
                              FROM inventory_transactions
                              WHERE linked_transaction_id = ?1 AND item_id = ?2 AND action = 'STOCK_IN'",
                             params![original_tx_id, iid],
                             |r| r.get(0),
-                        )
-                        .unwrap_or(0);
+                        )?
+                    };
                     let ret_uc = if qty > 0 && exact_orig_val > 0 {
                         crate::services::i128_to_unit_cost_paise(exact_orig_val, qty)?
                     } else {
@@ -1758,7 +1758,7 @@ pub fn reverse_transaction_in_tx(
                     )?;
                     touched_items.insert((iid.clone(), prior_max));
                 }
-                if let Some(ref orig_sale) = orig_linked_sale_tx_id {
+                if let Some(orig_sale) = orig_linked_sale_tx_id.as_ref().filter(|_| return_source_id.is_none()) {
                     let mut rem_restore = qty;
                     let mut ti_stmt = tx.prepare(
                         "SELECT rowid, returned_qty_milli FROM transaction_items
@@ -1806,7 +1806,7 @@ pub fn reverse_transaction_in_tx(
                 )?;
                 touched_items.insert((iid.clone(), prior_max));
             }
-        } else if category == "SALES_RETURN" && tx_type == "return_in" {
+        } else if category == "SALES_RETURN" && tx_type == "return_in" && return_source_id.is_none() {
             if let Some(ref orig_sale) = orig_linked_sale_tx_id {
                 tx.execute(
                     "UPDATE transaction_items

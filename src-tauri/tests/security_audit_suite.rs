@@ -25,7 +25,7 @@ fn setup_sec_env() -> (TempDir, DbPaths, Connection, String, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 8);
+    assert_eq!(ver, 9);
     seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
@@ -277,7 +277,7 @@ fn test_sec_sales_return_multi_row_reversal_and_custom_invoice_sequence() {
                 price_paise: 20_000,
                 discount_paise: 0,
                 hsn_code: "".into(),
-            }],
+            }.into()],
             is_damaged: false,
             date: None,
             notes: "Partial return line 1".into(),
@@ -296,7 +296,7 @@ fn test_sec_sales_return_multi_row_reversal_and_custom_invoice_sequence() {
                 price_paise: 20_000,
                 discount_paise: 0,
                 hsn_code: "".into(),
-            }],
+            }.into()],
             is_damaged: false,
             date: None,
             notes: "Partial return line 2".into(),
@@ -313,6 +313,15 @@ fn test_sec_sales_return_multi_row_reversal_and_custom_invoice_sequence() {
         "sec_multi_ret_rev_1",
     )
     .unwrap();
+    let remaining_by_line = conn
+        .prepare("SELECT returned_qty_milli FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order")
+        .unwrap()
+        .query_map([&sale.tx_id], |row| row.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(remaining_by_line, [0, 3_000]);
+
     engine::reverse_transaction(
         &mut conn,
         &ret2.tx_id,
@@ -330,6 +339,51 @@ fn test_sec_sales_return_multi_row_reversal_and_custom_invoice_sequence() {
         )
         .unwrap();
     assert_eq!(total_returned, 0);
+    assert_gl_and_stock_balanced(&conn);
+
+    let sold = aquasync_business_desktop_lib::services::ledger::get_transaction_by_id(&conn, &sale.tx_id)
+        .unwrap();
+    let source_ids = sold.item_links.iter().map(|line| line.line_id).collect::<Vec<_>>();
+    let input_line = |source_line_id| SalesReturnItemInput {
+        source_line_id: Some(source_line_id),
+        item: SaleItemV2Input {
+            item_id: Some(item.id.clone()),
+            name: item.name.clone(),
+            qty_milli: 1_000,
+            price_paise: 20_000,
+            discount_paise: 0,
+            hsn_code: String::new(),
+        },
+    };
+    let returns_by_line = |conn: &Connection| {
+        conn.prepare("SELECT returned_qty_milli FROM transaction_items WHERE transaction_id = ?1 ORDER BY line_order")
+            .unwrap()
+            .query_map([&sale.tx_id], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let posted = engine::post_sales_return(&mut conn, CreateSalesReturnInput {
+        original_tx_id: sale.tx_id.clone(),
+        return_items: vec![input_line(source_ids[1]), input_line(source_ids[0])],
+        is_damaged: false,
+        date: None,
+        notes: String::new(),
+        idempotency_key: "return_selected_same_sku_lines".into(),
+    }).unwrap();
+    assert_eq!(returns_by_line(&conn), [1_000, 1_000]);
+    engine::reverse_transaction(&mut conn, &posted.tx_id, "Undo synthetic return", None, "reverse_selected_return").unwrap();
+    assert_eq!(returns_by_line(&conn), [0, 0]);
+    let selected = engine::post_sales_return(&mut conn, CreateSalesReturnInput {
+        original_tx_id: sale.tx_id.clone(),
+        return_items: vec![input_line(source_ids[1])],
+        is_damaged: false,
+        date: None,
+        notes: String::new(),
+        idempotency_key: "return_second_selected_same_sku_line".into(),
+    }).unwrap();
+    assert_eq!(returns_by_line(&conn), [0, 1_000]);
+    engine::reverse_transaction(&mut conn, &selected.tx_id, "Undo synthetic return", None, "reverse_second_selected_return").unwrap();
     assert_gl_and_stock_balanced(&conn);
 
     // Custom invoice number must NOT consume business_profile.invoice_next_seq
@@ -648,4 +702,457 @@ fn test_sec_reversed_labour_payments_excluded_from_payroll_summaries() {
     .unwrap();
     assert_eq!(list.summary.total_paid_paise, 0);
     assert_eq!(list.summary.total_due_paise, 60_000);
+}
+
+#[test]
+fn test_bundled_sqlite_includes_wal_reset_fix() {
+    assert!(
+        rusqlite::version_number() >= 3_051_003,
+        "{}",
+        rusqlite::version()
+    );
+}
+
+#[test]
+fn test_upgrade_existing_v8_preserves_records_and_creates_backup() {
+    let (_dir, paths, mut conn, _owner, _token) = setup_sec_env();
+    // Recreate the final v8 schema in this disposable fixture. Existing rows precede any return links.
+    conn.execute_batch(
+        "ALTER TABLE transaction_items DROP COLUMN return_source_item_id;
+         DELETE FROM schema_migrations WHERE version = 9;",
+    )
+    .unwrap();
+    let customer = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Pre-upgrade customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            party_role: Some("CUSTOMER".into()),
+        },
+    )
+    .unwrap();
+    let before_id = aquasync_business_desktop_lib::db::get_db_instance_id(&conn).unwrap();
+    drop(conn);
+
+    let mut conn = open_connection(&paths.db_path).unwrap();
+    assert_eq!(
+        run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(),
+        9
+    );
+    assert_eq!(
+        run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(),
+        9
+    );
+    assert_eq!(
+        aquasync_business_desktop_lib::db::get_db_instance_id(&conn).unwrap(),
+        before_id
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT name FROM customers WHERE id = ?1",
+            [&customer.id],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
+        customer.name
+    );
+    aquasync_business_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+    assert!(aquasync_business_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
+
+    let backup_paths = std::fs::read_dir(&paths.backups_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(backup_paths.len(), 1);
+    let backup =
+        Connection::open_with_flags(&backup_paths[0], rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        backup
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+        8
+    );
+    assert_eq!(
+        backup
+            .query_row(
+                "SELECT name FROM customers WHERE id = ?1",
+                [&customer.id],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        customer.name
+    );
+}
+
+#[test]
+fn test_seeded_sales_return_and_retry_reconciliation() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    const SEED: u64 = 0xa5_14_0901;
+    const CASES_PER_DATABASE: usize = 256;
+    let cases = match std::env::var("AQUASYNC_RETURN_CASES") {
+        Ok(value) => value
+            .parse::<usize>()
+            .expect("AQUASYNC_RETURN_CASES must be a positive integer"),
+        Err(std::env::VarError::NotPresent) => CASES_PER_DATABASE,
+        Err(error) => panic!("Could not read AQUASYNC_RETURN_CASES: {error}"),
+    };
+    assert!(cases > 0, "AQUASYNC_RETURN_CASES must be positive");
+    let mut rng = StdRng::seed_from_u64(SEED);
+    for first in (0..cases).step_by(CASES_PER_DATABASE) {
+        check_return_sequences(
+            &mut rng,
+            SEED,
+            first..first.saturating_add(CASES_PER_DATABASE).min(cases),
+        );
+    }
+    println!("verified {cases} sales and return sequences with seed {SEED:#x}");
+}
+
+fn check_return_sequences(rng: &mut rand::rngs::StdRng, seed: u64, cases: std::ops::Range<usize>) {
+    use rand::Rng;
+
+    let dir = TempDir::new().unwrap();
+    let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
+    let mut conn = open_connection(&paths.db_path).unwrap();
+    assert_eq!(
+        run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap(),
+        9
+    );
+    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    let customer = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Seeded returns customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            party_role: Some("CUSTOMER".into()),
+        },
+    )
+    .unwrap();
+    let stock_unit_cost = 500;
+    let initial_units = 20_000;
+    let item = inventory::create_inventory_item_v2(
+        &mut conn,
+        CreateStockItemV2Input {
+            name: "Seeded returns item".into(),
+            sku: "SEEDED-RETURNS".into(),
+            category: None,
+            unit: "pcs".into(),
+            minimum_stock_milli: 0,
+            item_type: Some("FINISHED_GOOD".into()),
+            hsn_code: None,
+            default_gst_bps: Some(0),
+            default_sell_price_paise: None,
+            opening_stock_milli: Some(initial_units * 1_000),
+            opening_unit_cost_paise: Some(stock_unit_cost),
+        },
+    )
+    .unwrap();
+    let mut expected_units = initial_units;
+    let mut expected_receivable = 0;
+    let assert_state = |conn: &Connection, units: i64, receivable: i64, case: usize| {
+        let stock = inventory::get_inventory_item(conn, &item.id).unwrap();
+        let ledger_ar = conn
+            .query_row(
+                "SELECT COALESCE(SUM(debit_paise - credit_paise), 0) FROM journal_lines
+             WHERE account_id = ?1 AND party_id = ?2",
+                params![accounting::ACC_AR, customer.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                stock.current_stock_milli,
+                stock.total_stock_value_paise,
+                ledger_ar
+            ),
+            (units * 1_000, units * stock_unit_cost, receivable),
+            "seed={seed} case={case}"
+        );
+    };
+
+    for case in cases {
+        let quantities = [rng.gen_range(1..=16), rng.gen_range(1..=16)];
+        let rates = [rng.gen_range(501..=5_000), rng.gen_range(5_001..=10_000)];
+        let sale_lines: Vec<_> = (0..2)
+            .map(|line| SaleItemV2Input {
+                item_id: Some(item.id.clone()),
+                name: item.name.clone(),
+                qty_milli: quantities[line] * 1_000,
+                price_paise: rates[line],
+                discount_paise: 0,
+                hsn_code: String::new(),
+            })
+            .collect();
+        let sale = engine::post_sale_v2(
+            &mut conn,
+            PostSaleV2Input {
+                customer_id: customer.id.clone(),
+                sale_type: "sent".into(),
+                items: sale_lines.clone(),
+                outward_freight_paise: 0,
+                paid_amount_paise: 0,
+                payment_method: None,
+                date: None,
+                receipt_attachment_id: None,
+                idempotency_key: format!("seeded_sale_{case}"),
+                notes: String::new(),
+                doc_kind: None,
+            },
+        )
+        .unwrap();
+        expected_units -= quantities.iter().sum::<i64>();
+        expected_receivable += quantities[0] * rates[0] + quantities[1] * rates[1];
+        assert_state(&conn, expected_units, expected_receivable, case);
+        let mut remaining = [0, 0];
+        let mut returns = Vec::new();
+        let damage = [rng.gen_bool(0.2), rng.gen_bool(0.2)];
+        for line in 0..2 {
+            let value = quantities[line] * rates[line];
+            let mut return_line = sale_lines[line].clone();
+            if rng.gen_bool(0.5) {
+                return_line.item_id = None;
+            }
+            let input = CreateSalesReturnInput {
+                original_tx_id: sale.tx_id.clone(),
+                return_items: vec![return_line.into()],
+                is_damaged: damage[line],
+                date: None,
+                notes: String::new(),
+                idempotency_key: format!("seeded_return_{case}_{line}"),
+            };
+            let posted = engine::post_sales_return(&mut conn, input.clone()).unwrap();
+            let retry = engine::post_sales_return(&mut conn, input).unwrap();
+            assert_eq!(posted.tx_id, retry.tx_id, "seed={seed} case={case}");
+            if !damage[line] {
+                expected_units += quantities[line];
+            }
+            expected_receivable -= value;
+            assert_state(&conn, expected_units, expected_receivable, case);
+            remaining[line] = quantities[line] * 1_000;
+            returns.push(posted.tx_id);
+        }
+        let first = usize::from(rng.gen_bool(0.5));
+        for line in [first, 1 - first] {
+            engine::reverse_transaction(
+                &mut conn,
+                &returns[line],
+                "Correct synthetic return",
+                None,
+                &format!("seeded_reversal_{case}_{line}"),
+            )
+            .unwrap();
+            if !damage[line] {
+                expected_units -= quantities[line];
+            }
+            expected_receivable += quantities[line] * rates[line];
+            remaining[line] = 0;
+            let actual = conn
+                .prepare(
+                    "SELECT returned_qty_milli FROM transaction_items
+                                       WHERE transaction_id = ?1 ORDER BY line_order",
+                )
+                .unwrap()
+                .query_map([&sale.tx_id], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(actual, remaining, "seed={seed} case={case}");
+            assert_state(&conn, expected_units, expected_receivable, case);
+        }
+        if case % 16 == 15 {
+            drop(conn);
+            conn = open_connection(&paths.db_path).unwrap();
+            assert_state(&conn, expected_units, expected_receivable, case);
+        }
+    }
+    assert_gl_and_stock_balanced(&conn);
+    aquasync_business_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+    assert!(aquasync_business_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
+}
+
+#[test]
+fn test_uncommitted_sale_is_rolled_back_after_process_exit() {
+    const CHILD_DB: &str = "AQUASYNC_AUDIT_CRASH_CHILD_DB";
+    const EXIT_AFTER_UNCOMMITTED_WRITE: i32 = 27;
+    let sale_input = |customer_id: String, idempotency_key: &str| PostSaleV2Input {
+        customer_id,
+        sale_type: "sent".into(),
+        items: vec![SaleItemV2Input {
+            item_id: None,
+            name: "Synthetic service".into(),
+            qty_milli: 1_000,
+            price_paise: 725,
+            discount_paise: 0,
+            hsn_code: String::new(),
+        }],
+        outward_freight_paise: 0,
+        paid_amount_paise: 0,
+        payment_method: None,
+        date: None,
+        receipt_attachment_id: None,
+        idempotency_key: idempotency_key.into(),
+        notes: String::new(),
+        doc_kind: None,
+    };
+    if let Some(child_db) = std::env::var_os(CHILD_DB) {
+        let child_path = std::path::PathBuf::from(child_db).canonicalize().unwrap();
+        assert!(child_path.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(child_path
+            .parent()
+            .unwrap()
+            .join(".aquasync-crash-fixture")
+            .is_file());
+        let mut conn = open_connection(&child_path).unwrap();
+        let customer_id = conn
+            .query_row(
+                "SELECT id FROM customers WHERE name = 'Crash fixture customer'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        engine::post_sale_in_tx(&tx, sale_input(customer_id, "crash_uncommitted_sale")).unwrap();
+        std::process::exit(EXIT_AFTER_UNCOMMITTED_WRITE);
+    }
+
+    let (_dir, paths, mut conn, _owner, _token) = setup_sec_env();
+    let customer = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Crash fixture customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            party_role: Some("CUSTOMER".into()),
+        },
+    )
+    .unwrap();
+    let committed = engine::post_sale_v2(
+        &mut conn,
+        sale_input(customer.id.clone(), "crash_committed_sale"),
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(paths.db_dir.join(".aquasync-crash-fixture"), []).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_uncommitted_sale_is_rolled_back_after_process_exit",
+        ])
+        .env(CHILD_DB, &paths.db_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        child.status.code(),
+        Some(EXIT_AFTER_UNCOMMITTED_WRITE),
+        "child stdout={} stderr={}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    let conn = open_connection(&paths.db_path).unwrap();
+    let kept: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM transactions WHERE id = ?1)",
+            [&committed.tx_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let abandoned: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM transactions WHERE idempotency_key = 'crash_uncommitted_sale')", [], |r| r.get(0)).unwrap();
+    let ar = conn.query_row(
+        "SELECT COALESCE(SUM(debit_paise - credit_paise), 0) FROM journal_lines WHERE account_id = ?1 AND party_id = ?2",
+        params![accounting::ACC_AR, customer.id], |row| row.get::<_, i64>(0),
+    ).unwrap();
+    assert!(kept);
+    assert!(!abandoned);
+    assert_eq!(ar, 725);
+    aquasync_business_desktop_lib::db::verify_db_integrity(&conn).unwrap();
+    assert!(aquasync_business_desktop_lib::db::verify_foreign_keys(&conn).unwrap());
+}
+
+#[test]
+fn test_invoice_sequence_advances_and_skips_custom_numbers() {
+    let (_dir, _paths, mut conn, _owner, _token) = setup_sec_env();
+    let customer = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Invoice sequence customer".into(),
+            phone: None,
+            business_name: None,
+            gst_number: None,
+            address: None,
+            party_role: Some("CUSTOMER".into()),
+        },
+    )
+    .unwrap();
+    let mut generate = |key: &str, number: Option<&str>| {
+        let sale = engine::post_sale_v2(
+            &mut conn,
+            PostSaleV2Input {
+                customer_id: customer.id.clone(),
+                sale_type: "sent".into(),
+                items: vec![SaleItemV2Input {
+                    item_id: None,
+                    name: "Synthetic invoice line".into(),
+                    qty_milli: 1_000,
+                    price_paise: 1_000,
+                    discount_paise: 0,
+                    hsn_code: String::new(),
+                }],
+                outward_freight_paise: 0,
+                paid_amount_paise: 0,
+                payment_method: None,
+                date: None,
+                receipt_attachment_id: None,
+                idempotency_key: key.into(),
+                notes: String::new(),
+                doc_kind: None,
+            },
+        )
+        .unwrap();
+        let (_, record) = exports::generate_linked_invoice_pdf(
+            &mut conn,
+            GenerateLinkedInvoiceInput {
+                invoice_number: number.map(str::to_owned),
+                sale_transaction_id: sale.tx_id,
+                dc_number: String::new(),
+                order_number: String::new(),
+                vehicle_number: String::new(),
+                waybill_number: String::new(),
+                cgst_bps: 0,
+                sgst_bps: 0,
+                igst_bps: 0,
+            },
+        )
+        .unwrap();
+        let next = exports::get_next_invoice_number(&conn).unwrap();
+        let next_seq = business::get_business_profile(&conn).unwrap().invoice_next_seq;
+        (record.invoice_number, next, next_seq)
+    };
+    assert_eq!(
+        generate("test_seq_custom", Some("INV-0002")),
+        ("INV-0002".into(), "INV-0001".into(), 1)
+    );
+    assert_eq!(
+        generate("test_seq_ui_default", Some("INV-0001")),
+        ("INV-0001".into(), "INV-0003".into(), 2)
+    );
+    assert_eq!(
+        generate("test_seq_auto", None),
+        ("INV-0003".into(), "INV-0004".into(), 4)
+    );
 }

@@ -2902,7 +2902,7 @@ pub fn apply_approved_batch(
                                 price_paise: li.price_paise,
                                 discount_paise: li.discount_paise,
                                 hsn_code: li.hsn_code,
-                            })
+                            }.into())
                             .collect(),
                         is_damaged,
                         date,

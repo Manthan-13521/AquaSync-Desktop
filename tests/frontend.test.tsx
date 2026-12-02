@@ -1328,7 +1328,7 @@ describe("V1.3 Complete ERP Modules & UX", () => {
       if (cmd === "cmd_get_diagnostics") {
         return Promise.resolve({
           sqliteVersion: "3.46.0",
-          schemaVersion: 8,
+          schemaVersion: 9,
           journalMode: "wal",
           quickCheckOk: true,
           dbSizeBytes: 1024,

@@ -89,6 +89,7 @@ export function ReturnsPage() {
       if (!selectedSale) throw new Error("Select a sale first");
       const itemsToReturn = (selectedSale.itemLinks ?? [])
         .map((it, idx) => ({
+          sourceLineId: it.lineId,
           itemId: it.itemId,
           name: it.name,
           qtyMilli: parseQtyMilli(returnQtys[idx] || "0"),

@@ -7,7 +7,9 @@
 //! - Read-only by default (`read` or `propose` scopes); CANNOT mint approvals or modify business records without owner UI approval.
 
 use aquasync_business_desktop_lib::auth;
-use aquasync_business_desktop_lib::db::{get_db_instance_id, open_connection, verify_db_quick, DbPaths};
+use aquasync_business_desktop_lib::db::{
+    get_db_instance_id, open_existing_connection, DbPaths, SCHEMA_VERSION,
+};
 use aquasync_business_desktop_lib::error::{AppError, AppResult};
 use aquasync_business_desktop_lib::models::{
     CustomerListFilter, TransactionFilter,
@@ -28,7 +30,6 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const EXPECTED_SCHEMA_VERSION: i64 = 8;
 
 const RUNTIME_GUIDE_SUMMARY: &str = r#"# AquaSync Business Desktop V1.4 — Runtime Agent Guide
 
@@ -233,15 +234,14 @@ fn open_verified_db(data_dir: &Path) -> AppResult<(DbPaths, Connection, i64, Str
             paths.db_path.display()
         )));
     }
-    let conn = open_connection(&paths.db_path)?;
-    verify_db_quick(&conn)?;
+    let conn = open_existing_connection(&paths.db_path)?;
     let schema_ver: i64 = conn
         .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
         .unwrap_or(0);
-    if schema_ver < EXPECTED_SCHEMA_VERSION {
+    if schema_ver < SCHEMA_VERSION {
         return Err(AppError::PreconditionFailed(format!(
-            "Database schema version is v{}, but aquasync-agent v{} requires v{}. Launch AquaSync Business Desktop V1.1 once to safely upgrade with pre-migration backup.",
-            schema_ver, APP_VERSION, EXPECTED_SCHEMA_VERSION
+            "Database schema version is v{}, but aquasync-agent v{} requires v{}. Launch the matching AquaSync Business Desktop version once to safely upgrade with pre-migration backup.",
+            schema_ver, APP_VERSION, SCHEMA_VERSION
         )));
     }
     let db_id = get_db_instance_id(&conn)?;
@@ -376,7 +376,7 @@ fn main() {
 
     if parsed.positionals.is_empty() || parsed.bools.contains("help") || parsed.positionals[0] == "help" {
         if parsed.json_flag {
-            emit_ok("help", Some(EXPECTED_SCHEMA_VERSION), None, None, proposals::generated_cli_schema_json());
+            emit_ok("help", Some(SCHEMA_VERSION), None, None, proposals::generated_cli_schema_json());
         } else {
             print_help_text();
         }
@@ -389,12 +389,12 @@ fn main() {
         ["capabilities"] => {
             emit_ok(
                 "capabilities",
-                Some(EXPECTED_SCHEMA_VERSION),
+                Some(SCHEMA_VERSION),
                 None,
                 None,
                 serde_json::json!({
                     "appVersion": APP_VERSION,
-                    "schemaVersion": EXPECTED_SCHEMA_VERSION,
+                    "schemaVersion": SCHEMA_VERSION,
                     "readOnlyDefault": true,
                     "directSqlAllowed": false,
                     "aiCanApproveOwnProposals": false,
@@ -406,7 +406,7 @@ fn main() {
         ["schema"] => {
             emit_ok(
                 "schema",
-                Some(EXPECTED_SCHEMA_VERSION),
+                Some(SCHEMA_VERSION),
                 None,
                 None,
                 proposals::generated_cli_schema_json(),
@@ -421,7 +421,7 @@ fn main() {
             if parsed.json_flag {
                 emit_ok(
                     "guide",
-                    Some(EXPECTED_SCHEMA_VERSION),
+                    Some(SCHEMA_VERSION),
                     None,
                     None,
                     serde_json::json!({

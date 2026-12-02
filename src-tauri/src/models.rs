@@ -224,6 +224,8 @@ pub struct TransactionItemDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionItemLinkInfo {
+    #[serde(default)]
+    pub line_id: i64,
     pub item_id: Option<String>,
     pub name: String,
     pub qty_milli: i64,
@@ -345,9 +347,23 @@ pub struct CreatePurchaseInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SalesReturnItemInput {
+    pub source_line_id: Option<i64>,
+    #[serde(flatten)]
+    pub item: SaleItemV2Input,
+}
+
+impl From<SaleItemV2Input> for SalesReturnItemInput {
+    fn from(item: SaleItemV2Input) -> Self {
+        Self { source_line_id: None, item }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateSalesReturnInput {
     pub original_tx_id: String,
-    pub return_items: Vec<SaleItemV2Input>,
+    pub return_items: Vec<SalesReturnItemInput>,
     #[serde(default)]
     pub is_damaged: bool,
     pub date: Option<String>,

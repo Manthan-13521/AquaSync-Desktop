@@ -411,9 +411,22 @@ pub fn export_transactions_pdf(
     ))
 }
 
+fn available_invoice_number(conn: &Connection, prefix: &str, mut seq: i64) -> AppResult<(String, i64)> {
+    let mut occupied = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM invoices WHERE invoice_number = ?1)")?;
+    loop {
+        let number = format!("{prefix}{seq:04}");
+        if !occupied.query_row([&number], |row| row.get::<_, bool>(0))? {
+            return Ok((number, seq));
+        }
+        seq = seq.checked_add(1)
+            .ok_or_else(|| AppError::Conflict("Invoice sequence exhausted".into()))?;
+    }
+}
+
 pub fn get_next_invoice_number(conn: &Connection) -> AppResult<String> {
     let biz = get_business_profile(conn)?;
-    Ok(format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq))
+    let (number, _) = available_invoice_number(conn, &biz.invoice_prefix, biz.invoice_next_seq)?;
+    Ok(number)
 }
 
 pub fn generate_invoice_pdf(
@@ -421,8 +434,8 @@ pub fn generate_invoice_pdf(
     input: GenerateInvoiceInput,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     let biz = get_business_profile(conn)?;
-    let expected_auto = format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq);
-    let auto_seq = input.invoice_number.trim() == expected_auto;
+    let (expected_auto, seq) = available_invoice_number(conn, &biz.invoice_prefix, biz.invoice_next_seq)?;
+    let auto_seq = (input.invoice_number.trim() == expected_auto).then_some(seq);
     generate_invoice_pdf_internal(conn, input, None, false, auto_seq)
 }
 
@@ -460,18 +473,15 @@ pub fn generate_linked_invoice_pdf(
     let biz = get_business_profile(conn)?;
     let cust = crate::services::customers::get_customer_detail(conn, &sale.customer_id)?.customer;
 
-    let (inv_num, auto_seq) = match input
+    let (expected_auto, seq) = available_invoice_number(conn, &biz.invoice_prefix, biz.invoice_next_seq)?;
+    let inv_num = input
         .invoice_number
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some(n) => (n.to_string(), false),
-        None => (
-            format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq),
-            true,
-        ),
-    };
+        .unwrap_or(&expected_auto)
+        .to_owned();
+    let auto_seq = (inv_num == expected_auto).then_some(seq);
 
     let mut products: Vec<InvoiceProductLine> = Vec::with_capacity(sale.item_links.len() + 1);
     for it in &sale.item_links {
@@ -535,7 +545,7 @@ fn generate_invoice_pdf_internal(
     input: GenerateInvoiceInput,
     sale_transaction_id: Option<String>,
     stock_handled_by_sale: bool,
-    increment_seq: bool,
+    auto_seq: Option<i64>,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     if input.invoice_number.trim().is_empty() {
         return Err(AppError::Validation("Invoice number is required".into()));
@@ -918,10 +928,20 @@ fn generate_invoice_pdf_internal(
         ],
     )?;
 
-    if increment_seq {
-        tx.execute(
-            "UPDATE business_profile SET invoice_next_seq = invoice_next_seq + 1 WHERE id = 1",
+    if let Some(seq) = auto_seq {
+        let prefix: String = tx.query_row(
+            "SELECT invoice_prefix FROM business_profile WHERE id = 1",
             [],
+            |row| row.get(0),
+        )?;
+        if format!("{prefix}{seq:04}") != input.invoice_number.trim() {
+            return Err(AppError::Conflict("Invoice prefix changed. Refresh the invoice number and retry.".into()));
+        }
+        let next = seq.checked_add(1)
+            .ok_or_else(|| AppError::Conflict("Invoice sequence exhausted".into()))?;
+        tx.execute(
+            "UPDATE business_profile SET invoice_next_seq = MAX(invoice_next_seq, ?1) WHERE id = 1",
+            [next],
         )?;
     }
     tx.commit()?;

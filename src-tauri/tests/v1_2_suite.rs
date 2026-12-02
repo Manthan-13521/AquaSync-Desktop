@@ -15,7 +15,7 @@ fn setup_v1_2_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 8);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    assert_eq!(ver, 9);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
     (dir, paths, conn, owner_acc_id)
@@ -538,7 +538,7 @@ fn test_v1_2_sales_return_usable_damaged_and_purchase_return() {
                 price_paise: 120_000,
                 discount_paise: 0,
                 hsn_code: "".into(),
-            }],
+            }.into()],
             is_damaged: false,
             date: Some("2026-11-22".into()),
             notes: "Sealed boxes returned".into(),
@@ -567,7 +567,7 @@ fn test_v1_2_sales_return_usable_damaged_and_purchase_return() {
                 price_paise: 120_000,
                 discount_paise: 0,
                 hsn_code: "".into(),
-            }],
+            }.into()],
             is_damaged: true,
             date: Some("2026-11-23".into()),
             notes: "Broken blade".into(),

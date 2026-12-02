@@ -2,7 +2,7 @@
   "ok": true,
   "command": "schema",
   "appVersion": "1.4.0",
-  "schemaVersion": 8,
+  "schemaVersion": 9,
   "dbInstanceId": null,
   "dataDir": null,
   "timestamp": "2026-12-01T18:19:24.255530+00:00",

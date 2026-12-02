@@ -26,7 +26,7 @@ fn setup_v1_3_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 8);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    assert_eq!(ver, 9);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
     (dir, paths, conn, owner_acc_id)
@@ -1005,7 +1005,7 @@ fn test_v1_3_1_audit_remediation_returns_received_sale_bom_cycles_and_orders() {
                 price_paise: 120_000,
                 hsn_code: "8413".into(),
                 discount_paise: 0,
-            }],
+            }.into()],
             is_damaged: false,
             date: None,
             notes: "Returned 1 unit".into(),

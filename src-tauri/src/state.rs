@@ -1,12 +1,42 @@
 use crate::auth::DEFAULT_BOOTSTRAP_ARGON2_HASH;
 use crate::backup;
-use crate::db::{open_connection, run_migrations, seed_defaults, verify_db_integrity, DbPaths};
+use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, verify_db_integrity, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::storage::reconcile_attachments;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::Connection;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+fn has_recovery_artifacts(paths: &DbPaths, initialized_marker: &Path) -> AppResult<bool> {
+    if initialized_marker.try_exists()?
+        || paths.db_dir.join("aquasync.db-wal").try_exists()?
+        || paths.db_dir.join("aquasync.db-shm").try_exists()?
+        || paths.db_dir.join(".aquasync.db.restoring").try_exists()?
+        || fs::read_dir(&paths.objects_dir)?.next().transpose()?.is_some()
+    {
+        return Ok(true);
+    }
+    for entry in fs::read_dir(&paths.backups_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("backup_") || name.starts_with("pre_migration_") || name.starts_with("pre_restore_") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn mark_initialized(path: &Path) -> AppResult<()> {
+    match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(marker) => marker.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
 
 pub struct AppState {
     pub paths: DbPaths,
@@ -25,10 +55,23 @@ impl AppState {
         let mut startup_warnings = Vec::new();
         let mut active_conn = None;
 
-        match open_connection(&paths.db_path) {
+        let initialized_marker = paths.data_dir.join(".aquasync-initialized");
+        let opened = if paths.db_path.try_exists()? {
+            open_existing_connection(&paths.db_path)
+        } else {
+            if has_recovery_artifacts(&paths, &initialized_marker)? {
+                return Err(AppError::Storage(format!(
+                    "Existing AquaSync database is missing at {}. Restore the database file or choose the original data directory before restarting. No replacement database was created.",
+                    paths.db_path.display()
+                )));
+            }
+            open_connection(&paths.db_path)
+        };
+        match opened {
             Ok(mut conn) => {
                 run_migrations(&mut conn, &paths.db_path, &paths.backups_dir)?;
                 seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH)?;
+                mark_initialized(&initialized_marker)?;
 
                 match reconcile_attachments(&conn, &paths) {
                     Ok(mut warns) => startup_warnings.append(&mut warns),
@@ -166,7 +209,7 @@ impl AppState {
             Ok(p) => p,
             Err(e) => {
                 // Best-effort reopen previous DB if validation failed before swap
-                if let Ok(conn) = open_connection(&self.paths.db_path) {
+                if let Ok(conn) = open_existing_connection(&self.paths.db_path) {
                     *guard = Some(conn);
                 }
                 return Err(e);
@@ -174,7 +217,7 @@ impl AppState {
         };
 
         let conn = match (|| -> AppResult<Connection> {
-            let mut c = open_connection(&self.paths.db_path)?;
+            let mut c = open_existing_connection(&self.paths.db_path)?;
             verify_db_integrity(&c)?;
             run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
             Ok(c)
@@ -182,7 +225,7 @@ impl AppState {
             Ok(c) => c,
             Err(e) => {
                 let _ = backup::rollback_failed_restore(&self.paths, &pre_dir);
-                if let Ok(prev) = open_connection(&self.paths.db_path) {
+                if let Ok(prev) = open_existing_connection(&self.paths.db_path) {
                     *guard = Some(prev);
                 }
                 return Err(e);
@@ -207,14 +250,14 @@ impl AppState {
         *guard = None; // Drop old connection handle before opening restored DB
 
         let conn = match (|| -> AppResult<Connection> {
-            let mut c = open_connection(&self.paths.db_path)?;
+            let mut c = open_existing_connection(&self.paths.db_path)?;
             verify_db_integrity(&c)?;
             run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
             Ok(c)
         })() {
             Ok(c) => c,
             Err(e) => {
-                if let Ok(prev) = open_connection(&self.paths.db_path) {
+                if let Ok(prev) = open_existing_connection(&self.paths.db_path) {
                     *guard = Some(prev);
                 }
                 return Err(e);

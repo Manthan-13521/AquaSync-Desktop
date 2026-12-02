@@ -149,6 +149,7 @@ export interface TransactionItemDto {
 }
 
 export interface TransactionItemLinkInfo {
+  lineId: number;
   itemId?: string;
   name: string;
   qtyMilli: number;
@@ -253,7 +254,7 @@ export interface CreatePurchaseInput {
 
 export interface CreateSalesReturnInput {
   originalTxId: string;
-  returnItems: SaleItemV2Input[];
+  returnItems: (SaleItemV2Input & { sourceLineId?: number })[];
   isDamaged: boolean;
   date?: string;
   notes?: string;

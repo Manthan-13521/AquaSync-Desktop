@@ -12,6 +12,8 @@ pub const V1_2_BUSINESS_LOGIC_SQL: &str = include_str!("../migrations/005_v1_2_b
 pub const V1_3_ERP_CORE_SQL: &str = include_str!("../migrations/006_v1_3_erp_core.sql");
 pub const V1_3_1_HARDENING_SQL: &str = include_str!("../migrations/007_v1_3_1_hardening.sql");
 pub const V1_4_COST_PLANNING_SQL: &str = include_str!("../migrations/008_v1_4_cost_planning.sql");
+const SALES_RETURN_SOURCE_SQL: &str = include_str!("../migrations/009_sales_return_source.sql");
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone)]
 pub struct DbPaths {
@@ -107,16 +109,21 @@ pub fn verify_foreign_keys(conn: &Connection) -> AppResult<bool> {
 }
 
 pub fn open_connection(db_path: &Path) -> AppResult<Connection> {
-    let existed = db_path.exists();
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    apply_pragmas(&conn)?;
+    open_connection_with_mode(db_path, !db_path.try_exists()?)
+}
 
-    if existed {
+pub fn open_existing_connection(db_path: &Path) -> AppResult<Connection> {
+    open_connection_with_mode(db_path, false)
+}
+
+fn open_connection_with_mode(db_path: &Path, create: bool) -> AppResult<Connection> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if create {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(db_path, flags)?;
+    apply_pragmas(&conn)?;
+    if !create {
         verify_db_quick(&conn)?;
     }
     Ok(conn)
@@ -142,8 +149,7 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
         0
     };
 
-    const TARGET_VERSION: i64 = 8;
-    if current_version < TARGET_VERSION {
+    if current_version < SCHEMA_VERSION {
         // Pre-migration safety backup if existing database has prior schema
         if current_version > 0 && db_path.exists() {
             let pre_mig = backups_dir.join(format!(
@@ -248,6 +254,13 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
                 tx.execute(
                     "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![8, "008_v1_4_cost_planning", now_str],
+                )?;
+            }
+            if current_version < 9 {
+                tx.execute_batch(SALES_RETURN_SOURCE_SQL)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![9, "009_sales_return_source", Utc::now().to_rfc3339()],
                 )?;
             }
             tx.commit()?;

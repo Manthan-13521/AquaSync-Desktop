@@ -16,7 +16,7 @@ fn load_transaction_items(
 ) -> AppResult<(Vec<TransactionItemDto>, Vec<TransactionItemLinkInfo>)> {
     let mut stmt = conn.prepare(
         "SELECT name, qty_milli, price_paise, item_id, hsn_code, discount_paise,
-                unit_cost_paise, cogs_paise, returned_qty_milli
+                unit_cost_paise, cogs_paise, returned_qty_milli, id
          FROM transaction_items
          WHERE transaction_id = ?1 ORDER BY line_order ASC",
     )?;
@@ -34,17 +34,19 @@ fn load_transaction_items(
                 r.get::<_, Option<i64>>(6)?,
                 r.get::<_, Option<i64>>(7)?,
                 r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (name, qty_milli, price_paise, item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise, returned_qty_milli) in rows {
+    for (name, qty_milli, price_paise, item_id, hsn_code, discount_paise, unit_cost_paise, cogs_paise, returned_qty_milli, line_id) in rows {
         items.push(TransactionItemDto {
             name: name.clone(),
             qty_milli,
             price_paise,
         });
         links.push(TransactionItemLinkInfo {
+            line_id,
             item_id,
             name,
             qty_milli,

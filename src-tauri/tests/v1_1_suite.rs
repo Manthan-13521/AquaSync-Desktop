@@ -30,7 +30,7 @@ fn setup_v1_1_env() -> (TempDir, DbPaths, Connection, String) {
     let paths = DbPaths::from_data_dir(dir.path().to_path_buf()).unwrap();
     let mut conn = open_connection(&paths.db_path).unwrap();
     let ver = run_migrations(&mut conn, &paths.db_path, &paths.backups_dir).unwrap();
-    assert_eq!(ver, 8);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
+    assert_eq!(ver, 9);    seed_defaults(&conn, DEFAULT_BOOTSTRAP_ARGON2_HASH).unwrap();
     let owner_sess = login(&conn, "business", "6250".into()).unwrap();
     let owner_acc_id = require_owner_approval_session(&conn, &owner_sess.token).unwrap();
     (dir, paths, conn, owner_acc_id)
@@ -965,7 +965,7 @@ fn test_v1_to_v1_1_schema_migration_preserves_data_and_creates_pre_backup() {
     state
         .with_conn(|conn| {
             let ver: i64 = conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
-            assert_eq!(ver, 8);            let db_id = get_db_instance_id(conn)?;
+            assert_eq!(ver, 9);            let db_id = get_db_instance_id(conn)?;
             assert!(!db_id.is_empty());
             let due: i64 = conn.query_row(
                 "SELECT current_due_paise FROM customers WHERE name = 'V1 Legacy Customer'",

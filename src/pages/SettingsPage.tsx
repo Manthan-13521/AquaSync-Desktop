@@ -505,7 +505,7 @@ export function SettingsPage() {
                     <div className="text-muted">
                       {(b.dbSizeBytes / 1024).toFixed(1)} KB DB • {b.attachmentCount} attachments •{" "}
                       <span className={b.manifestValid ? "text-emerald-400" : "text-rose-400"}>
-                        {b.manifestValid ? "SHA-256 Verified ✓" : "Checksum Invalid"}
+                        {b.manifestValid ? "Database SHA-256 verified ✓" : "Database checksum invalid"}
                       </span>
                     </div>
                   </div>
