@@ -204,7 +204,7 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleV2Input) -> AppResult<Eng
                 name
             )));
         }
-        total_discount += it.discount_paise;
+        total_discount = total_discount.checked_add(it.discount_paise).ok_or_else(|| AppError::Validation("Discount total overflow".into()))?;
         subtotal_after_discount = subtotal_after_discount
             .checked_add(gross_line - it.discount_paise)
             .ok_or_else(|| AppError::Validation("Sale total overflow".into()))?;
@@ -350,17 +350,19 @@ pub fn post_sale_in_tx(tx: &Connection, input: PostSaleV2Input) -> AppResult<Eng
                 if has_cost_basis || res.cogs_paise > 0 {
                     costed_lines += 1;
                     line_cogs = Some(res.cogs_paise);
-                    let denom = item.qty_milli.max(1) as i128;
-                    let u_cost = ((res.cogs_paise as i128 * 1000 + (denom / 2)) / denom) as i64;
+                    let denom = item.qty_milli.max(1);
+                    let u_cost = crate::services::i128_to_unit_cost_paise(res.cogs_paise, denom)?;
                     line_unit_cost = Some(u_cost);
-                    total_cogs += res.cogs_paise;
+                    total_cogs = total_cogs
+                        .checked_add(res.cogs_paise)
+                        .ok_or_else(|| AppError::Validation("Total COGS overflow".into()))?;
                 }
                 touched_items.insert((iid.clone(), prior_max));
             } else if input.sale_type == "received" {
-                let gross_line = calc_line_amount_paise(item.qty_milli, item.price_paise).unwrap_or(0);
+                let gross_line = calc_line_amount_paise(item.qty_milli, item.price_paise)?;
                 let net_line_cost = (gross_line - item.discount_paise).max(0);
-                let denom = item.qty_milli.max(1) as i128;
-                let u_cost = ((net_line_cost as i128 * 1000 + (denom / 2)) / denom) as i64;
+                let denom = item.qty_milli.max(1);
+                let u_cost = crate::services::i128_to_unit_cost_paise(net_line_cost, denom)?;
                 apply_stock_movement_in_tx(
                     tx,
                     StockMovementInput {
@@ -614,7 +616,7 @@ pub fn post_purchase_in_tx(
             )));
         }
         let net = gross - it.discount_paise;
-        total_discount += it.discount_paise;
+        total_discount = total_discount.checked_add(it.discount_paise).ok_or_else(|| AppError::Validation("Discount total overflow".into()))?;
         subtotal_paise = subtotal_paise
             .checked_add(net)
             .ok_or_else(|| AppError::Validation("Purchase total overflow".into()))?;
@@ -681,21 +683,24 @@ pub fn post_purchase_in_tx(
     let mut remaining_freight = input.inward_freight_paise;
     let last_idx = input.items.len() - 1;
     let mut touched_items: HashSet<(String, i64)> = HashSet::new();
+    let mut total_deficit_cogs: i64 = 0;
 
     for (idx, (item, line_net)) in input.items.iter().zip(line_values.iter()).enumerate() {
         let alloc_freight = if idx == last_idx {
             remaining_freight
         } else {
-            let f = allocate_proportional_paise(input.inward_freight_paise, *line_net, subtotal_paise);
+            let f = allocate_proportional_paise(input.inward_freight_paise, *line_net, subtotal_paise)
+                .min(remaining_freight);
             remaining_freight -= f;
             f
         };
-        let landed_total = *line_net + alloc_freight;
-        let landed_unit_cost = ((landed_total as i128 * 1000 + (item.qty_milli as i128 / 2))
-            / item.qty_milli as i128) as i64;
+        let landed_total = line_net
+            .checked_add(alloc_freight)
+            .ok_or_else(|| AppError::Validation("Landed purchase line total overflow".into()))?;
+        let landed_unit_cost = crate::services::i128_to_unit_cost_paise(landed_total, item.qty_milli)?;
 
         let prior_max = prior_max_item_epoch(tx, &item.item_id);
-        apply_stock_movement_in_tx(
+        let mv_res = apply_stock_movement_in_tx(
             tx,
             StockMovementInput {
                 item_id: item.item_id.clone(),
@@ -709,6 +714,9 @@ pub fn post_purchase_in_tx(
                 notes: format!("Purchase {}", tx_id),
             },
         )?;
+        total_deficit_cogs = total_deficit_cogs
+            .checked_add(mv_res.deficit_settled_paise)
+            .ok_or_else(|| AppError::Validation("Deficit COGS total overflow".into()))?;
         touched_items.insert((item.item_id.clone(), prior_max));
 
         tx.execute(
@@ -753,13 +761,24 @@ pub fn post_purchase_in_tx(
 
     // Post balanced Double-Entry GL journal entry
     let cash_acc = crate::services::accounting::cash_or_bank_account(payment_method.as_deref());
-    let mut gl_lines = vec![
-        crate::services::accounting::JournalLineInput::debit(
+    let net_inv_debit = grand_total
+        .checked_sub(total_deficit_cogs)
+        .ok_or_else(|| AppError::Validation("Inventory debit underflow on deficit settlement".into()))?;
+    let mut gl_lines = Vec::new();
+    if net_inv_debit > 0 {
+        gl_lines.push(crate::services::accounting::JournalLineInput::debit(
             crate::services::accounting::ACC_INVENTORY,
             None,
-            grand_total,
-        ),
-    ];
+            net_inv_debit,
+        ));
+    }
+    if total_deficit_cogs > 0 {
+        gl_lines.push(crate::services::accounting::JournalLineInput::debit(
+            crate::services::accounting::ACC_COGS,
+            None,
+            total_deficit_cogs,
+        ));
+    }
     if input.paid_amount_paise > 0 {
         gl_lines.push(crate::services::accounting::JournalLineInput::credit(
             cash_acc,
@@ -1033,13 +1052,15 @@ pub fn post_sales_return_in_tx(
         let orig_gross = calc_line_amount_paise(orig_qty, orig_price).unwrap_or(i64::MAX);
         let orig_net = (orig_gross - orig_discount).max(0);
         let max_allowed_line = allocate_proportional_paise(orig_net, ret_item.qty_milli, orig_qty.max(1));
-        if line > max_allowed_line + 1 {
+        if line > max_allowed_line.checked_add(1).ok_or_else(|| AppError::Validation("Max return amount overflow".into()))? {
             return Err(AppError::Validation(format!(
                 "Return value for '{}' exceeds original net billed price.",
                 ret_item.name
             )));
         }
-        return_total += line;
+        return_total = return_total
+            .checked_add(line)
+            .ok_or_else(|| AppError::Validation("Sales return total overflow".into()))?;
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
@@ -1135,7 +1156,9 @@ pub fn post_sales_return_in_tx(
                     },
                 )?;
                 touched_items.insert((iid.clone(), prior_max));
-                total_cogs_restored += item_cogs;
+                total_cogs_restored = total_cogs_restored
+                .checked_add(item_cogs)
+                .ok_or_else(|| AppError::Validation("Total COGS restored overflow".into()))?;
             } else {
                 total_damaged_cost += item_cogs;
             }
@@ -1305,7 +1328,13 @@ pub fn post_purchase_return_in_tx(
                 it.name
             )));
         }
-        return_total += gross - it.discount_paise;
+        return_total = return_total
+            .checked_add(
+                gross
+                    .checked_sub(it.discount_paise)
+                    .ok_or_else(|| AppError::Validation("Return line net overflow".into()))?,
+            )
+            .ok_or_else(|| AppError::Validation("Purchase return total overflow".into()))?;
     }
 
     let (tx_date, tx_date_epoch_ms) = parse_tx_date(input.date.as_deref())?;
@@ -1353,7 +1382,9 @@ pub fn post_purchase_return_in_tx(
                 notes: format!("Purchase Return {}", tx_id),
             },
         )?;
-        inv_val_removed += res.cogs_paise;
+        inv_val_removed = inv_val_removed
+            .checked_add(res.cogs_paise)
+            .ok_or_else(|| AppError::Validation("Inventory value removed overflow".into()))?;
         touched_items.insert((it.item_id.clone(), prior_max));
 
         tx.execute(
@@ -1676,7 +1707,7 @@ pub fn reverse_transaction_in_tx(
                     )
                     .unwrap_or(0);
                 let orig_uc = if qty > 0 && exact_orig_val > 0 {
-                    ((exact_orig_val as i128 * 1000 + (qty as i128 / 2)) / qty as i128) as i64
+                    crate::services::i128_to_unit_cost_paise(exact_orig_val, qty)?
                 } else {
                     opt_ucost.unwrap_or(0)
                 };
@@ -1707,7 +1738,7 @@ pub fn reverse_transaction_in_tx(
                         )
                         .unwrap_or(0);
                     let ret_uc = if qty > 0 && exact_orig_val > 0 {
-                        ((exact_orig_val as i128 * 1000 + (qty as i128 / 2)) / qty as i128) as i64
+                        crate::services::i128_to_unit_cost_paise(exact_orig_val, qty)?
                     } else {
                         opt_ucost.unwrap_or(0)
                     };
@@ -1728,21 +1759,37 @@ pub fn reverse_transaction_in_tx(
                     touched_items.insert((iid.clone(), prior_max));
                 }
                 if let Some(ref orig_sale) = orig_linked_sale_tx_id {
-                    tx.execute(
-                        "UPDATE transaction_items
-                         SET returned_qty_milli = MAX(0, returned_qty_milli - ?1)
-                         WHERE rowid = (
-                             SELECT rowid FROM transaction_items
-                             WHERE transaction_id = ?2 AND item_id = ?3 LIMIT 1
-                         )",
-                        params![qty, orig_sale, iid],
+                    let mut rem_restore = qty;
+                    let mut ti_stmt = tx.prepare(
+                        "SELECT rowid, returned_qty_milli FROM transaction_items
+                         WHERE transaction_id = ?1 AND item_id = ?2 AND returned_qty_milli > 0
+                         ORDER BY returned_qty_milli DESC, rowid ASC",
                     )?;
+                    let matches = ti_stmt
+                        .query_map(params![orig_sale, iid], |r| {
+                            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    drop(ti_stmt);
+                    for (rid, row_ret) in matches {
+                        if rem_restore <= 0 {
+                            break;
+                        }
+                        let dec = rem_restore.min(row_ret);
+                        tx.execute(
+                            "UPDATE transaction_items SET returned_qty_milli = returned_qty_milli - ?1 WHERE rowid = ?2",
+                            params![dec, rid],
+                        )?;
+                        rem_restore -= dec;
+                    }
                 }
             } else if category == "PURCHASE_RETURN" && tx_type == "return_out" {
                 let cogs_val = opt_cogs.unwrap_or(0);
-                let unit_cost = opt_ucost.unwrap_or_else(|| {
-                    if qty > 0 { ((cogs_val as i128 * 1000 + (qty as i128 / 2)) / qty as i128) as i64 } else { 0 }
-                });
+                let unit_cost = match opt_ucost {
+                    Some(u) => u,
+                    None if qty > 0 => crate::services::i128_to_unit_cost_paise(cogs_val, qty)?,
+                    None => 0,
+                };
                 apply_stock_movement_in_tx(
                     tx,
                     StockMovementInput {

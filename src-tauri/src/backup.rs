@@ -137,6 +137,13 @@ pub fn create_backup(
             let safe_rel = validate_safe_rel_path(&att.relative_path)?;
             let src_file = paths.attachments_dir.join(safe_rel);
             if src_file.exists() {
+                let src_meta = fs::symlink_metadata(&src_file)?;
+                if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                    return Err(AppError::Storage(format!(
+                        "Refusing to back up symlink or non-regular attachment: {}",
+                        att.relative_path
+                    )));
+                }
                 let dst_file = temp_dir.join("attachments").join(safe_rel);
                 if let Some(parent) = dst_file.parent() {
                     fs::create_dir_all(parent)?;
@@ -264,19 +271,39 @@ pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usiz
 }
 
 pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> AppResult<PathBuf> {
-    if !backup_folder.exists() || !backup_folder.is_dir() {
-        return Err(AppError::Validation("Selected backup folder does not exist".into()));
+    let folder_meta = fs::symlink_metadata(backup_folder)
+        .map_err(|_| AppError::Validation("Selected backup folder does not exist".into()))?;
+    if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+        return Err(AppError::Validation(
+            "Selected backup folder must be a regular directory (symlinks rejected)".into(),
+        ));
     }
 
     let manifest_path = backup_folder.join("manifest.json");
+    let man_meta = fs::symlink_metadata(&manifest_path)
+        .map_err(|_| AppError::Validation("Backup manifest.json is missing or unreadable".into()))?;
+    if man_meta.file_type().is_symlink() || !man_meta.is_file() {
+        return Err(AppError::Validation(
+            "Backup manifest.json must be a regular non-symlink file".into(),
+        ));
+    }
+    if man_meta.len() > 5 * 1024 * 1024 {
+        return Err(AppError::Validation(
+            "Backup manifest.json exceeds maximum allowed size (5 MB)".into(),
+        ));
+    }
     let manifest_raw = fs::read_to_string(&manifest_path)
         .map_err(|_| AppError::Validation("Backup manifest.json is missing or unreadable".into()))?;
     let manifest: BackupManifest = serde_json::from_str(&manifest_raw)
         .map_err(|e| AppError::Validation(format!("Invalid backup manifest.json: {e}")))?;
 
     let backup_db = backup_folder.join("aquasync.db");
-    if !backup_db.exists() {
-        return Err(AppError::Validation("Backup aquasync.db is missing".into()));
+    let db_meta = fs::symlink_metadata(&backup_db)
+        .map_err(|_| AppError::Validation("Backup aquasync.db is missing".into()))?;
+    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
+        return Err(AppError::Validation(
+            "Backup aquasync.db must be a regular non-symlink file".into(),
+        ));
     }
     let actual_db_sha = sha256_file(&backup_db)?;
     if actual_db_sha != manifest.db_sha256 {

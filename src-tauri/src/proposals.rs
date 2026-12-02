@@ -15,7 +15,7 @@ use crate::models::{
     CreatePurchaseInput, CreatePurchaseReturnInput, CreateSalesReturnInput, CreateStockItemInput,
     CreateVehicleInput, MarkAttendanceInput, PaginatedResponse, PayLabourInput, PostSaleV2Input,
     PurchaseItemInputDto, SaleItemV2Input, StockMovementInput,
-    UpdateAdvanceInput, UpdateCustomerInput, UpdateLabourInput, UpdateStockItemInput,
+    UpdateAdvanceInput, UpdateCustomerInput, UpdateLabourInput,
 };
 use crate::services::{
     calc_line_amount_paise, costing, customers, engine, expenses, inventory, labour, ledger,
@@ -641,7 +641,7 @@ pub fn inspect_local_attachment(
     if meta.len() == 0 {
         return Err(AppError::Validation("Attachment file is empty".into()));
     }
-    if meta.len() as usize > storage::MAX_ATTACHMENT_BYTES {
+    if meta.len() > storage::MAX_ATTACHMENT_BYTES as u64 {
         return Err(AppError::Validation(
             "Attachment exceeds 10 MB maximum size limit".into(),
         ));
@@ -1086,8 +1086,17 @@ fn evaluate_batch_items(
                 } else {
                     return Err(AppError::Validation("supplierId or tempCustomerRef is required".into()));
                 };
+                let mut att_preview = serde_json::Value::Null;
                 if let Some(ref path) = source_attachment_path {
-                    let _ = inspect_local_attachment(conn, path)?;
+                    let insp = inspect_local_attachment(conn, path)?;
+                    if insp.duplicate_attachment_id.is_some() || !seen_att_hashes.insert(insp.sha256.clone()) {
+                        warnings.push(format!(
+                            "DUPLICATE_ATTACHMENT_DETECTED: Receipt file '{}' matches existing attachment SHA-256 {}",
+                            insp.original_filename,
+                            &insp.sha256[..12]
+                        ));
+                    }
+                    att_preview = serde_json::to_value(&insp).unwrap_or(serde_json::Value::Null);
                 }
                 target_type = Some("transactions".into());
                 serde_json::json!({
@@ -1100,6 +1109,7 @@ fn evaluate_batch_items(
                     "paidAmountPaise": paid_amount_paise,
                     "supplierPayableDeltaPaise": grand_total - *paid_amount_paise,
                     "stockImpacts": stock_impacts,
+                    "attachmentInspection": att_preview,
                 })
             }
             ProposalOperation::CreateSalesReturn {
@@ -1514,12 +1524,7 @@ fn evaluate_batch_items(
         total_warnings += warnings.len();
 
         let payload_val = serde_json::to_value(&op).map_err(|e| AppError::Internal(e.to_string()))?;
-        let canonical_str = serde_json::to_string(&payload_val).unwrap_or_default();
-        let uncertain_str = serde_json::to_string(&uncertain).unwrap_or_default();
-        let row_sha256 = sha256_str(&format!(
-            "{}|{}|{}|{}",
-            db_instance_id, idx, canonical_str, uncertain_str
-        ));
+        let row_sha256 = compute_item_row_sha(db_instance_id, idx as i64, &payload_val, &uncertain)?;
 
         evaluated.push(EvaluatedItem {
             operation_type: op_type,
@@ -1583,6 +1588,15 @@ pub fn create_proposal_batch(
     }
 
     let db_instance_id = get_db_instance_id(conn)?;
+    if default_agent_source != "desktop-ui" {
+        if let Some(ref src) = input.agent_source {
+            if src.trim().eq_ignore_ascii_case("desktop-ui") {
+                return Err(AppError::Validation(
+                    "External AI agents cannot impersonate 'desktop-ui'.".into(),
+                ));
+            }
+        }
+    }
     let agent_source = input
         .agent_source
         .as_deref()
@@ -1593,30 +1607,37 @@ pub fn create_proposal_batch(
         .take(40)
         .collect::<String>();
 
-    if let Some(ref idem) = input.idempotency_key {
-        let trimmed = idem.trim();
-        if !trimmed.is_empty() {
-            if let Some(existing_id) = conn
-                .query_row(
-                    "SELECT id FROM proposal_batches WHERE idempotency_key = ?1",
-                    [trimmed],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                return get_proposal_batch(conn, &existing_id);
-            }
+    let idem_clean = input
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(ref trimmed) = idem_clean {
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM proposal_batches WHERE idempotency_key = ?1",
+                [trimmed],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            drop(tx);
+            return get_proposal_batch(conn, &existing_id);
         }
     }
 
     let (evaluated, preconditions, summary) = match evaluate_batch_items(
-        conn,
+        &tx,
         &db_instance_id,
         &input.items,
         None,
     ) {
         Ok(res) => res,
         Err(AppError::Prohibited(msg)) => {
+            drop(tx);
             let _ = record_audit_event(
                 conn,
                 None,
@@ -1662,14 +1683,7 @@ pub fn create_proposal_batch(
         .chars()
         .take(160)
         .collect::<String>();
-    let idem_clean = input
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO proposal_batches (
             id, db_instance_id, title, agent_source, status, content_sha256,
@@ -1883,7 +1897,7 @@ pub fn list_proposal_batches(
 ) -> AppResult<PaginatedResponse<ProposalBatchSummary>> {
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(20).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals): (String, Vec<rusqlite::types::Value>) =
         if let Some(st) = status_filter.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2140,16 +2154,58 @@ fn check_preconditions_live(conn: &Connection, pre: &BatchPreconditions) -> AppR
     Ok(())
 }
 
+fn compute_item_row_sha(
+    db_instance_id: &str,
+    item_index: i64,
+    payload_val: &serde_json::Value,
+    uncertain: &[UncertainFieldInput],
+) -> AppResult<String> {
+    let canonical_str =
+        serde_json::to_string(payload_val).map_err(|e| AppError::Internal(e.to_string()))?;
+    let uncertain_str =
+        serde_json::to_string(uncertain).map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(sha256_str(&format!(
+        "{}|{}|{}|{}",
+        db_instance_id, item_index, canonical_str, uncertain_str
+    )))
+}
+
 fn compute_bound_approval_sha(
     db_instance_id: &str,
     batch_id: &str,
     items: &[&ProposalItemRecord],
-) -> String {
-    let parts: Vec<String> = items
-        .iter()
-        .map(|it| format!("{}:{}", it.id, it.row_sha256))
-        .collect();
-    sha256_str(&format!("{}|{}|{}", db_instance_id, batch_id, parts.join("|")))
+) -> AppResult<String> {
+    let mut parts = Vec::with_capacity(items.len());
+    for it in items {
+        let parsed_op = parse_and_guard_operation(&it.payload_json)?;
+        let payload_val =
+            serde_json::to_value(&parsed_op).map_err(|e| AppError::Internal(e.to_string()))?;
+        let recomputed = compute_item_row_sha(
+            db_instance_id,
+            it.item_index,
+            &payload_val,
+            &it.uncertain_fields,
+        )?;
+        if recomputed != it.row_sha256 {
+            return Err(AppError::PreconditionFailed(format!(
+                "Proposal row #{} integrity checksum mismatch (payload or uncertain fields modified)",
+                it.item_index + 1
+            )));
+        }
+        let att_sha = it
+            .preview
+            .get("attachmentInspection")
+            .and_then(|v| v.get("sha256"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        parts.push(format!("{}:{}:{}", it.id, recomputed, att_sha));
+    }
+    Ok(sha256_str(&format!(
+        "{}|{}|{}",
+        db_instance_id,
+        batch_id,
+        parts.join("|")
+    )))
 }
 
 /// Owner-only approval of specific items or entire proposal batch.
@@ -2225,7 +2281,8 @@ pub fn approve_proposal_batch(
         }
     }
 
-    // Re-evaluate live preconditions from current DB state
+    // First verify original creation preconditions still hold, then re-evaluate fresh preconditions
+    check_preconditions_live(conn, &detail.preconditions)?;
     let inputs: Vec<ProposalItemInput> = detail
         .items
         .iter()
@@ -2239,7 +2296,7 @@ pub fn approve_proposal_batch(
         evaluate_batch_items(conn, &db_instance_id, &inputs, Some(&verified_flags))?;
     check_preconditions_live(conn, &fresh_preconditions)?;
 
-    let bound_sha = compute_bound_approval_sha(&db_instance_id, batch_id, &selected);
+    let bound_sha = compute_bound_approval_sha(&db_instance_id, batch_id, &selected)?;
     let approval_id = uuid::Uuid::new_v4().to_string();
     let app_exp_dt = (now + Duration::hours(1)).min(batch_exp);
     let app_expires_at = app_exp_dt.to_rfc3339();
@@ -2432,6 +2489,12 @@ fn ingest_approved_attachment(
             "Attachment path must be a regular non-symlink file.".into(),
         ));
     }
+    if meta.len() > storage::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(AppError::Validation(format!(
+            "Attachment exceeds maximum allowed size ({} bytes).",
+            storage::MAX_ATTACHMENT_BYTES
+        )));
+    }
     let bytes = fs::read(source_path)?;
     let actual_sha = format!("{:x}", Sha256::digest(&bytes));
     if let Some(exp) = expected_sha256 {
@@ -2570,14 +2633,16 @@ pub fn apply_approved_batch(
         }
     }
 
-    let current_bound_sha = compute_bound_approval_sha(&db_instance_id, batch_id, &items_to_apply);
+    let current_bound_sha = compute_bound_approval_sha(&db_instance_id, batch_id, &items_to_apply)?;
     if current_bound_sha != bound_sha {
         return Err(AppError::PreconditionFailed(
             "Proposal payload changed after approval (content SHA-256 mismatch)".into(),
         ));
     }
 
-    let bound_pre: BatchPreconditions = serde_json::from_str(&bound_pre_str).unwrap_or_default();
+    let bound_pre: BatchPreconditions = serde_json::from_str(&bound_pre_str).map_err(|e| {
+        AppError::Internal(format!("Corrupt bound proposal preconditions JSON: {e}"))
+    })?;
 
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -3112,14 +3177,18 @@ pub fn apply_approved_batch(
                 let before = inventory::get_inventory_item(&tx, &id)
                     .ok()
                     .and_then(|r| serde_json::to_value(r).ok());
-                let rec = inventory::update_inventory_item(
+                let rec = inventory::update_inventory_item_v2_in_tx(
                     &tx,
-                    UpdateStockItemInput {
+                    crate::models::UpdateStockItemV2Input {
                         id,
                         name,
                         category,
                         unit,
                         minimum_stock_milli,
+                        item_type: None,
+                        hsn_code: None,
+                        default_gst_bps: None,
+                        default_sell_price_paise: None,
                     },
                 )?;
                 (
@@ -3451,7 +3520,7 @@ pub fn list_ai_audit_events(
 ) -> AppResult<PaginatedResponse<AiAuditEventRecord>> {
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals): (String, Vec<rusqlite::types::Value>) =
         if let Some(bid) = batch_id.map(str::trim).filter(|s| !s.is_empty()) {

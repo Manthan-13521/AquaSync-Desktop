@@ -159,7 +159,7 @@ pub fn list_parties(
     let page = filter.page.unwrap_or(1).max(1);
     let max_limit = if selector { 1000 } else { 100 };
     let limit = filter.limit.unwrap_or(25).clamp(1, max_limit);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals) = build_party_where_clause(filter, role_filter)?;
 

@@ -478,7 +478,10 @@ pub fn dispatch_order_in_tx(tx: &Connection, input: DispatchOrderInput) -> AppRe
             params![req_it.dispatch_qty_milli, release_res, req_it.order_item_id],
         )?;
 
-        goods_total += calc_line_amount_paise(req_it.dispatch_qty_milli, price)?;
+        let line = calc_line_amount_paise(req_it.dispatch_qty_milli, price)?;
+        goods_total = goods_total
+            .checked_add(line)
+            .ok_or_else(|| AppError::Validation("Order dispatch goods total overflow".into()))?;
         dispatch_lines.push((req_it.order_item_id.clone(), opt_iid.clone(), req_it.dispatch_qty_milli));
         sale_items.push(SaleItemV2Input {
             item_id: opt_iid,
@@ -490,7 +493,9 @@ pub fn dispatch_order_in_tx(tx: &Connection, input: DispatchOrderInput) -> AppRe
         });
     }
 
-    let bill_total = goods_total + freight;
+    let bill_total = goods_total
+        .checked_add(freight)
+        .ok_or_else(|| AppError::Validation("Order dispatch bill total overflow".into()))?;
     if paid_now > bill_total {
         return Err(AppError::Validation(
             "Payment on dispatch cannot exceed dispatch bill total.".into(),

@@ -167,7 +167,7 @@ pub fn list_expenses(
 ) -> AppResult<ExpenseListResponse> {
     let page = page.max(1);
     let limit = limit.clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let mut clauses = vec!["is_reversed = 0".to_string()];
     let mut bind_vals: Vec<SqlValue> = Vec::new();
@@ -266,7 +266,7 @@ pub fn reverse_expense_in_tx(tx: &Connection, id: &str) -> AppResult<()> {
         "UPDATE expenses SET is_reversed = 1, updated_at = ?1 WHERE id = ?2",
         params![now, id],
     )?;
-    let _ = reverse_journal_by_source_in_tx(
+    reverse_journal_by_source_in_tx(
         tx,
         "EXPENSE",
         id,

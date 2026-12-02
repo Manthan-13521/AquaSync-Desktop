@@ -113,7 +113,7 @@ pub fn get_inventory_page(
 ) -> AppResult<InventoryPageResponse> {
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let mut clauses = vec!["is_archived = 0".to_string()];
     let mut bind_vals: Vec<SqlValue> = Vec::new();
@@ -358,7 +358,7 @@ pub fn create_inventory_item_v2(
 }
 
 pub fn update_inventory_item(
-    conn: &Connection,
+    conn: &mut Connection,
     input: UpdateStockItemInput,
 ) -> AppResult<InventoryItemRecord> {
     update_inventory_item_v2(
@@ -378,6 +378,16 @@ pub fn update_inventory_item(
 }
 
 pub fn update_inventory_item_v2(
+    conn: &mut Connection,
+    input: UpdateStockItemV2Input,
+) -> AppResult<InventoryItemRecord> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let rec = update_inventory_item_v2_in_tx(&tx, input)?;
+    tx.commit()?;
+    Ok(rec)
+}
+
+pub fn update_inventory_item_v2_in_tx(
     conn: &Connection,
     input: UpdateStockItemV2Input,
 ) -> AppResult<InventoryItemRecord> {
@@ -699,7 +709,7 @@ pub fn get_movement_history(
 ) -> AppResult<PaginatedResponse<InventoryMovementRecord>> {
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals): (String, Vec<SqlValue>) =
         if let Some(id) = item_id.map(str::trim).filter(|s| !s.is_empty()) {

@@ -181,6 +181,7 @@ impl AppState {
         })() {
             Ok(c) => c,
             Err(e) => {
+                let _ = backup::rollback_failed_restore(&self.paths, &pre_dir);
                 if let Ok(prev) = open_connection(&self.paths.db_path) {
                     *guard = Some(prev);
                 }

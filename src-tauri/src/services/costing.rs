@@ -19,6 +19,8 @@ pub struct CostingResult {
     pub avg_cost_paise: i64,
     pub stock_value_after_paise: i64,
     pub lot_allocations_json: String,
+    #[serde(default)]
+    pub deficit_settled_paise: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,12 +82,47 @@ pub fn compute_mwa_avg_cost(
     added_value_paise: i64,
     added_qty_milli: i64,
 ) -> i64 {
-    let new_total_qty = old_qty_milli + added_qty_milli;
+    let Some(new_total_qty) = old_qty_milli.checked_add(added_qty_milli) else {
+        return 0;
+    };
     if new_total_qty <= 0 {
         return 0;
     }
-    let new_total_value = (old_total_value_paise as i128) + (added_value_paise as i128);
+    let (_, _, rem_val, _) = compute_incoming_deficit_split(old_qty_milli, added_qty_milli, added_value_paise);
+    let new_total_value = (old_total_value_paise.max(0) as i128) + (rem_val as i128);
     floor_div(new_total_value * 1000, new_total_qty as i128).max(0)
+}
+
+/// Split an incoming stock quantity/value when recovering from a pre-existing negative stock deficit.
+/// Returns `(deficit_milli, remaining_qty_milli, remaining_value_paise, deficit_settled_paise)`.
+fn compute_incoming_deficit_split(
+    old_qty_milli: i64,
+    added_qty_milli: i64,
+    added_value_paise: i64,
+) -> (i64, i64, i64, i64) {
+    if old_qty_milli >= 0 || added_qty_milli <= 0 {
+        return (0, added_qty_milli.max(0), added_value_paise.max(0), 0);
+    }
+    let deficit_milli = old_qty_milli.saturating_neg().min(added_qty_milli);
+    let remaining_qty_milli = (added_qty_milli - deficit_milli).max(0);
+    let remaining_value_paise = if remaining_qty_milli == 0 || added_value_paise <= 0 {
+        0
+    } else if remaining_qty_milli >= added_qty_milli {
+        added_value_paise
+    } else {
+        half_up_div(
+            (added_value_paise as i128) * (remaining_qty_milli as i128),
+            added_qty_milli as i128,
+        )
+        .clamp(0, added_value_paise)
+    };
+    let deficit_settled_paise = (added_value_paise.max(0) - remaining_value_paise).max(0);
+    (
+        deficit_milli,
+        remaining_qty_milli,
+        remaining_value_paise,
+        deficit_settled_paise,
+    )
 }
 
 /// Compute COGS for a given qty_milli at current MWA state.
@@ -123,16 +160,16 @@ pub fn apply_stock_movement_in_tx(
         ));
     }
 
-    let row: Option<(i64, i64, i64, i64)> = tx
+    let row: Option<(i64, i64, i64, i64, i64)> = tx
         .query_row(
-            "SELECT current_stock_milli, avg_cost_paise, total_stock_value_paise, version
+            "SELECT current_stock_milli, COALESCE(reserved_stock_milli, 0), avg_cost_paise, total_stock_value_paise, version
              FROM inventory_items WHERE id = ?1 AND is_archived = 0",
             params![input.item_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
 
-    let Some((current_stock_milli, _avg_cost_paise, total_stock_value_paise, cur_version)) = row
+    let Some((current_stock_milli, reserved_stock_milli, _avg_cost_paise, total_stock_value_paise, cur_version)) = row
     else {
         return Err(AppError::NotFound(
             "Inventory item not found or is archived".into(),
@@ -156,33 +193,53 @@ pub fn apply_stock_movement_in_tx(
         .unwrap_or(0);
 
     let is_incoming = input.qty_milli_delta > 0;
-    let abs_qty = input.qty_milli_delta.abs();
+    let abs_qty = input
+        .qty_milli_delta
+        .checked_abs()
+        .ok_or_else(|| AppError::Validation("Quantity delta out of range".into()))?;
 
-    if !is_incoming && allow_negative_stock == 0 && current_stock_milli < abs_qty {
-        return Err(AppError::InsufficientStock(format!(
-            "Insufficient stock for item. Available: {:.3}, Requested: {:.3}",
-            current_stock_milli as f64 / 1000.0,
-            abs_qty as f64 / 1000.0
-        )));
+    if !is_incoming && allow_negative_stock == 0 {
+        if current_stock_milli < abs_qty {
+            return Err(AppError::InsufficientStock(format!(
+                "Insufficient stock for item. Physical: {:.3}, Requested: {:.3}",
+                current_stock_milli as f64 / 1000.0,
+                abs_qty as f64 / 1000.0
+            )));
+        }
+        let is_physical_verify_count = input.notes.starts_with("Physical stock count ");
+        let available = current_stock_milli - reserved_stock_milli;
+        if !is_physical_verify_count && reserved_stock_milli > 0 && available < abs_qty {
+            return Err(AppError::InsufficientStock(format!(
+                "Insufficient unreserved stock for item. Available: {:.3} (Physical: {:.3}, Reserved: {:.3}), Requested: {:.3}",
+                available.max(0) as f64 / 1000.0,
+                current_stock_milli as f64 / 1000.0,
+                reserved_stock_milli as f64 / 1000.0,
+                abs_qty as f64 / 1000.0
+            )));
+        }
     }
 
     let now_dt = chrono::Utc::now();
     let now = now_dt.to_rfc3339();
     let now_ms = now_dt.timestamp_millis();
 
-    let (new_avg_cost, new_stock_value, cogs, effective_unit_cost, lot_allocations_json) =
+    let (new_avg_cost, new_stock_value, cogs, effective_unit_cost, lot_allocations_json, deficit_settled) =
         if is_incoming {
             let added_value = match input.exact_value_paise {
                 Some(v) if v >= 0 => v,
                 _ => calc_line_amount_paise(abs_qty, input.unit_cost_paise.max(0))?,
             };
+            let (_def_milli, lot_rem_qty, lot_rem_val, def_settled) =
+                compute_incoming_deficit_split(current_stock_milli, abs_qty, added_value);
             let new_avg = compute_mwa_avg_cost(
                 total_stock_value_paise,
                 current_stock_milli,
                 added_value,
                 abs_qty,
             );
-            let new_value = total_stock_value_paise + added_value;
+            let new_value = total_stock_value_paise
+                .checked_add(lot_rem_val)
+                .ok_or_else(|| AppError::Validation("Inventory stock value overflow".into()))?;
 
             let source_type = match input.reason.as_str() {
                 "OPENING_STOCK" => "OPENING_STOCK",
@@ -199,7 +256,7 @@ pub fn apply_stock_movement_in_tx(
                     initial_qty_milli, remaining_qty_milli,
                     unit_cost_paise, total_lot_value_paise, remaining_value_paise,
                     reason, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?9,?10,?11,?11)",
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
                 params![
                     lot_id,
                     input.item_id,
@@ -208,8 +265,10 @@ pub fn apply_stock_movement_in_tx(
                     input.linked_tx_id,
                     source_type,
                     abs_qty,
+                    lot_rem_qty,
                     input.unit_cost_paise.max(0),
                     added_value,
+                    lot_rem_val,
                     input.reason,
                     now,
                 ],
@@ -219,7 +278,8 @@ pub fn apply_stock_movement_in_tx(
                 "lotId": lot_id,
                 "qtyMilli": abs_qty,
                 "unitCostPaise": input.unit_cost_paise.max(0),
-                "valuePaise": added_value
+                "valuePaise": added_value,
+                "deficitSettledPaise": def_settled
             }]);
             (
                 new_avg,
@@ -227,6 +287,7 @@ pub fn apply_stock_movement_in_tx(
                 0i64,
                 input.unit_cost_paise.max(0),
                 alloc.to_string(),
+                def_settled,
             )
         } else if valuation_method == "FIFO" {
             // ── Outgoing FIFO lot consumption ────────────────
@@ -301,6 +362,7 @@ pub fn apply_stock_movement_in_tx(
                 cogs_acc,
                 eff_unit,
                 serde_json::Value::Array(allocs).to_string(),
+                0i64,
             )
         } else {
             // ── Outgoing MWA (Default) ────────────────────────
@@ -332,10 +394,12 @@ pub fn apply_stock_movement_in_tx(
                 "unitCostPaise": eff_unit,
                 "valuePaise": cogs
             }]);
-            (new_avg, new_value, cogs, eff_unit, alloc.to_string())
+            (new_avg, new_value, cogs, eff_unit, alloc.to_string(), 0i64)
         };
 
-    let new_stock_milli = current_stock_milli + input.qty_milli_delta;
+    let new_stock_milli = current_stock_milli
+        .checked_add(input.qty_milli_delta)
+        .ok_or_else(|| AppError::Validation("Inventory quantity overflow".into()))?;
 
     let updated = tx.execute(
         "UPDATE inventory_items
@@ -410,6 +474,7 @@ pub fn apply_stock_movement_in_tx(
         avg_cost_paise: new_avg_cost,
         stock_value_after_paise: new_stock_value,
         lot_allocations_json,
+        deficit_settled_paise: deficit_settled,
     })
 }
 
@@ -664,9 +729,15 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
             } else {
                 unit_cost.max(0)
             };
+            let (_def_milli, lot_rem_qty, lot_rem_val, _) =
+                compute_incoming_deficit_split(prev_qty, qty, added_val);
             running_avg = compute_mwa_avg_cost(running_val, running_qty, added_val, qty);
-            running_qty += qty;
-            running_val += added_val;
+            running_qty = running_qty
+                .checked_add(qty)
+                .ok_or_else(|| AppError::Validation("Replay inventory quantity overflow".into()))?;
+            running_val = running_val
+                .checked_add(lot_rem_val)
+                .ok_or_else(|| AppError::Validation("Replay inventory value overflow".into()))?;
 
             let lot_id = Uuid::new_v4().to_string();
             let source_type = match reason.as_str() {
@@ -681,10 +752,10 @@ pub fn replay_item_chronology_in_tx(tx: &Connection, item_id: &str) -> AppResult
                     id, item_id, lot_date, lot_date_epoch_ms, source_tx_id, source_type,
                     initial_qty_milli, remaining_qty_milli, unit_cost_paise,
                     total_lot_value_paise, remaining_value_paise, reason, created_at, updated_at
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?9,?9,?10,?11,?11)",
-                params![lot_id, item_id, mv_date, mv_epoch, linked_tx, source_type, qty, eff_in_unit, added_val, reason, now],
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
+                params![lot_id, item_id, mv_date, mv_epoch, linked_tx, source_type, qty, lot_rem_qty, eff_in_unit, added_val, lot_rem_val, reason, now],
             )?;
-            fifo_lots.push((lot_id.clone(), qty, eff_in_unit, added_val));
+            fifo_lots.push((lot_id.clone(), lot_rem_qty, eff_in_unit, lot_rem_val));
 
             tx.execute(
                 "UPDATE inventory_transactions

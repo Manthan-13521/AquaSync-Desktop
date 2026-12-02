@@ -57,6 +57,41 @@ fn generate_session_token() -> String {
     token
 }
 
+fn record_failed_password_attempt(
+    conn: &Connection,
+    account_id: &str,
+    failed_attempts: i64,
+    now: DateTime<Utc>,
+    audit_action: &str,
+) -> AppResult<Option<String>> {
+    let new_attempts = failed_attempts + 1;
+    let lock_until = if new_attempts >= MAX_FAILED_ATTEMPTS {
+        let secs = match new_attempts {
+            5..=9 => 60,
+            10..=14 => 300,
+            _ => 900,
+        };
+        Some((now + Duration::seconds(secs)).to_rfc3339())
+    } else {
+        None
+    };
+    conn.execute(
+        "UPDATE auth_account SET failed_attempts = ?1, locked_until = ?2, updated_at = ?3 WHERE id = ?4",
+        params![new_attempts, lock_until, now.to_rfc3339(), account_id],
+    )?;
+    conn.execute(
+        "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
+         VALUES (?1, 'auth_account', ?2, ?3, ?4)",
+        params![
+            audit_action,
+            account_id,
+            format!("{{\"attempts\":{}}}", new_attempts),
+            now.to_rfc3339()
+        ],
+    )?;
+    Ok(lock_until)
+}
+
 pub fn login(
     conn: &Connection,
     username: &str,
@@ -113,31 +148,8 @@ pub fn login(
     password.zeroize();
 
     if !ok {
-        let new_attempts = failed_attempts + 1;
-        let lock_until = if new_attempts >= MAX_FAILED_ATTEMPTS {
-            // Escalating lockout: 60s at 5 attempts, 300s at 10+, 900s at 15+
-            let secs = match new_attempts {
-                5..=9 => 60,
-                10..=14 => 300,
-                _ => 900,
-            };
-            Some((now + Duration::seconds(secs)).to_rfc3339())
-        } else {
-            None
-        };
-        conn.execute(
-            "UPDATE auth_account SET failed_attempts = ?1, locked_until = ?2, updated_at = ?3 WHERE id = ?4",
-            params![new_attempts, lock_until, now.to_rfc3339(), account_id],
-        )?;
-        conn.execute(
-            "INSERT INTO audit_log (action, entity_type, entity_id, details_json, created_at)
-             VALUES ('LOGIN_FAILED', 'auth_account', ?1, ?2, ?3)",
-            params![
-                account_id,
-                format!("{{\"attempts\":{}}}", new_attempts),
-                now.to_rfc3339()
-            ],
-        )?;
+        let lock_until =
+            record_failed_password_attempt(conn, &account_id, failed_attempts, now, "LOGIN_FAILED")?;
         if let Some(until) = lock_until {
             return Err(AppError::AccountLocked { until });
         }
@@ -280,26 +292,52 @@ pub fn change_password(
         ));
     }
 
-    let existing_hash: String = conn.query_row(
-        "SELECT password_hash FROM auth_account WHERE id = ?1",
-        [&account_id],
-        |r| r.get(0),
-    )?;
+    let (existing_hash, failed_attempts, locked_until): (String, i64, Option<String>) = conn
+        .query_row(
+            "SELECT password_hash, failed_attempts, locked_until FROM auth_account WHERE id = ?1",
+            [&account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+    let now = Utc::now();
+    if let Some(ref locked_str) = locked_until {
+        if let Ok(lock_dt) = DateTime::parse_from_rfc3339(locked_str) {
+            if lock_dt.with_timezone(&Utc) > now {
+                current_password.zeroize();
+                new_password.zeroize();
+                return Err(AppError::AccountLocked {
+                    until: locked_str.clone(),
+                });
+            }
+        }
+    }
 
     let valid = verify_password(&current_password, &existing_hash)?;
     current_password.zeroize();
     if !valid {
         new_password.zeroize();
+        let lock_until = record_failed_password_attempt(
+            conn,
+            &account_id,
+            failed_attempts,
+            now,
+            "PASSWORD_CHANGE_FAILED",
+        )?;
+        if let Some(until) = lock_until {
+            return Err(AppError::AccountLocked { until });
+        }
         return Err(AppError::Validation("Current password is incorrect".into()));
     }
 
     let new_hash = hash_password(&new_password)?;
     new_password.zeroize();
-    let now_str = Utc::now().to_rfc3339();
+    let now_str = now.to_rfc3339();
 
-    let hash = hash_session_token(token);
+    let hash = hash_session_token(token.trim());
     conn.execute(
-        "UPDATE auth_account SET password_hash = ?1, must_change_password = 0, updated_at = ?2 WHERE id = ?3",
+        "UPDATE auth_account
+         SET password_hash = ?1, must_change_password = 0, failed_attempts = 0, locked_until = NULL, updated_at = ?2
+         WHERE id = ?3",
         params![new_hash, now_str, account_id],
     )?;
     // Revoke any older UI sessions AND all CLI agent sessions on password change

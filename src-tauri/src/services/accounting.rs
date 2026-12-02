@@ -1045,7 +1045,7 @@ pub fn post_manual_journal(conn: &mut Connection, input: ManualJournalInput) -> 
 pub fn get_day_book(conn: &Connection, filter: &DayBookFilter) -> AppResult<DayBookResponse> {
     let page = filter.page.unwrap_or(1).max(1);
     let limit = filter.limit.unwrap_or(25).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let mut clauses = Vec::new();
     let mut dyn_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();

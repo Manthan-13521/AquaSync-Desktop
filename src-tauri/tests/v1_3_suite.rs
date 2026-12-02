@@ -826,7 +826,7 @@ fn test_v1_3_1_audit_remediation_expenses_negative_stock_labour_health_and_cli()
     )
     .unwrap();
     let bad_utf8_month = aquasync_business_desktop_lib::services::labour::update_advance(
-        &conn,
+        &mut conn,
         UpdateAdvanceInput {
             labour_id: staff_id.clone(),
             month: "2026-é".into(),
@@ -847,7 +847,7 @@ fn test_v1_3_1_audit_remediation_expenses_negative_stock_labour_health_and_cli()
     )
     .unwrap();
     aquasync_business_desktop_lib::services::labour::update_advance(
-        &conn,
+        &mut conn,
         UpdateAdvanceInput {
             labour_id: staff_id,
             month: "2026-11".into(),

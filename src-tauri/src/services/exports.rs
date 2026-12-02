@@ -167,7 +167,9 @@ pub fn export_customers_pdf(
         let purch: i64 = r.get(2)?;
         let paid: i64 = r.get(3)?;
         let due: i64 = r.get(4)?;
-        total_due_sum += due;
+        total_due_sum = total_due_sum
+            .checked_add(due)
+            .ok_or_else(|| AppError::Validation("Total due overflow".into()))?;
         count += 1;
 
         let short_name: String = name.chars().take(28).collect();
@@ -418,7 +420,10 @@ pub fn generate_invoice_pdf(
     conn: &mut Connection,
     input: GenerateInvoiceInput,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
-    generate_invoice_pdf_internal(conn, input, None, false)
+    let biz = get_business_profile(conn)?;
+    let expected_auto = format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq);
+    let auto_seq = input.invoice_number.trim() == expected_auto;
+    generate_invoice_pdf_internal(conn, input, None, false, auto_seq)
 }
 
 pub fn generate_linked_invoice_pdf(
@@ -455,37 +460,38 @@ pub fn generate_linked_invoice_pdf(
     let biz = get_business_profile(conn)?;
     let cust = crate::services::customers::get_customer_detail(conn, &sale.customer_id)?.customer;
 
-    let inv_num = match input
+    let (inv_num, auto_seq) = match input
         .invoice_number
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(n) => n.to_string(),
-        None => format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq),
+        Some(n) => (n.to_string(), false),
+        None => (
+            format!("{}{:04}", biz.invoice_prefix, biz.invoice_next_seq),
+            true,
+        ),
     };
 
-    let mut products: Vec<InvoiceProductLine> = sale
-        .item_links
-        .iter()
-        .map(|it| {
-            let gross = calc_line_amount_paise(it.qty_milli, it.price_paise).unwrap_or(0);
-            let net_line = (gross - it.discount_paise).max(0);
-            let eff_rate = if it.qty_milli > 0 && it.discount_paise > 0 {
-                let denom = it.qty_milli as i128;
-                (((net_line as i128 * 1000) + (denom / 2)) / denom).max(0) as i64
-            } else {
-                it.price_paise
-            };
-            InvoiceProductLine {
-                desc: it.name.clone(),
-                hsn: it.hsn_code.clone(),
-                qty_milli: it.qty_milli,
-                rate_paise: eff_rate,
-                line_net_paise: if it.discount_paise > 0 { Some(net_line) } else { None },
-            }
-        })
-        .collect();
+    let mut products: Vec<InvoiceProductLine> = Vec::with_capacity(sale.item_links.len() + 1);
+    for it in &sale.item_links {
+        let gross = calc_line_amount_paise(it.qty_milli, it.price_paise)?;
+        let net_line = gross
+            .checked_sub(it.discount_paise)
+            .ok_or_else(|| AppError::Validation("Invoice line discount exceeds gross amount".into()))?;
+        let eff_rate = if it.qty_milli > 0 && it.discount_paise > 0 {
+            crate::services::i128_to_unit_cost_paise(net_line, it.qty_milli)?
+        } else {
+            it.price_paise
+        };
+        products.push(InvoiceProductLine {
+            desc: it.name.clone(),
+            hsn: it.hsn_code.clone(),
+            qty_milli: it.qty_milli,
+            rate_paise: eff_rate,
+            line_net_paise: if it.discount_paise > 0 { Some(net_line) } else { None },
+        });
+    }
 
     if sale.outward_freight_paise > 0 {
         products.push(InvoiceProductLine {
@@ -521,7 +527,7 @@ pub fn generate_linked_invoice_pdf(
         products,
     };
 
-    generate_invoice_pdf_internal(conn, gen_input, Some(sale.id), true)
+    generate_invoice_pdf_internal(conn, gen_input, Some(sale.id), true, auto_seq)
 }
 
 fn generate_invoice_pdf_internal(
@@ -529,6 +535,7 @@ fn generate_invoice_pdf_internal(
     input: GenerateInvoiceInput,
     sale_transaction_id: Option<String>,
     stock_handled_by_sale: bool,
+    increment_seq: bool,
 ) -> AppResult<(ExportResult, InvoiceRecord)> {
     if input.invoice_number.trim().is_empty() {
         return Err(AppError::Validation("Invoice number is required".into()));
@@ -536,9 +543,21 @@ fn generate_invoice_pdf_internal(
     if input.customer_name.trim().is_empty() {
         return Err(AppError::Validation("Customer name is required".into()));
     }
-    if input.products.is_empty() {
+    if input.products.is_empty() || input.products.len() > 500 {
         return Err(AppError::Validation(
-            "At least one product line is required".into(),
+            "Invoice must contain between 1 and 500 product lines".into(),
+        ));
+    }
+    if input.cgst_bps < 0
+        || input.sgst_bps < 0
+        || input.igst_bps < 0
+        || input.cgst_bps > 10_000
+        || input.sgst_bps > 10_000
+        || input.igst_bps > 10_000
+        || (input.cgst_bps + input.sgst_bps + input.igst_bps) > 10_000
+    {
+        return Err(AppError::Validation(
+            "GST basis points must be between 0 and 10000 (100%)".into(),
         ));
     }
     // Mutual exclusion: intra-state (CGST+SGST) OR inter-state (IGST), never both!
@@ -549,8 +568,10 @@ fn generate_invoice_pdf_internal(
     }
 
     let biz = get_business_profile(conn)?;
-    if matches!(biz.gst_registration_type.as_str(), "UNREGISTERED" | "COMPOSITION")
-        && (input.cgst_bps > 0 || input.sgst_bps > 0 || input.igst_bps > 0)
+    if matches!(
+        biz.gst_registration_type.as_str(),
+        "UNREGISTERED" | "COMPOSITION"
+    ) && (input.cgst_bps > 0 || input.sgst_bps > 0 || input.igst_bps > 0)
     {
         return Err(AppError::Validation(format!(
             "GST registration type '{}' cannot charge CGST/SGST/IGST on invoices.",
@@ -575,7 +596,11 @@ fn generate_invoice_pdf_internal(
     let cgst_paise = calc_tax_paise(subtotal_paise, input.cgst_bps)?;
     let sgst_paise = calc_tax_paise(subtotal_paise, input.sgst_bps)?;
     let igst_paise = calc_tax_paise(subtotal_paise, input.igst_bps)?;
-    let grand_total_paise = subtotal_paise + cgst_paise + sgst_paise + igst_paise;
+    let grand_total_paise = subtotal_paise
+        .checked_add(cgst_paise)
+        .and_then(|v| v.checked_add(sgst_paise))
+        .and_then(|v| v.checked_add(igst_paise))
+        .ok_or_else(|| AppError::Validation("Invoice grand total overflow".into()))?;
 
     let (doc, page1, layer1) = PdfDocument::new(
         format!("Tax Invoice {}", input.invoice_number),
@@ -843,6 +868,32 @@ fn generate_invoice_pdf_internal(
 
     // Persist invoice record + increment sequence atomically under BEGIN IMMEDIATE
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(ref stx) = sale_transaction_id {
+        if let Some(existing_inv) = tx
+            .query_row(
+                "SELECT invoice_number FROM invoices WHERE sale_transaction_id = ?1",
+                params![stx],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Err(AppError::Conflict(format!(
+                "An invoice ({}) is already linked to this sale transaction.",
+                existing_inv
+            )));
+        }
+    }
+    let inv_dup: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM invoices WHERE invoice_number = ?1",
+        params![input.invoice_number],
+        |r| r.get(0),
+    )?;
+    if inv_dup {
+        return Err(AppError::Conflict(format!(
+            "Invoice number '{}' already exists.",
+            input.invoice_number
+        )));
+    }
     tx.execute(
         "INSERT INTO invoices (
             id, invoice_number, invoice_date, customer_id, customer_name, payload_json,
@@ -867,10 +918,12 @@ fn generate_invoice_pdf_internal(
         ],
     )?;
 
-    tx.execute(
-        "UPDATE business_profile SET invoice_next_seq = invoice_next_seq + 1 WHERE id = 1",
-        [],
-    )?;
+    if increment_seq {
+        tx.execute(
+            "UPDATE business_profile SET invoice_next_seq = invoice_next_seq + 1 WHERE id = 1",
+            [],
+        )?;
+    }
     tx.commit()?;
 
     let safe_num: String = input

@@ -660,7 +660,7 @@ pub fn list_transactions(
 ) -> AppResult<PaginatedResponse<TransactionRecord>> {
     let page = filter.page.unwrap_or(1).max(1);
     let limit = filter.limit.unwrap_or(25).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let (where_sql, bind_vals) = build_transaction_where_clause(filter)?;
     let count_sql = format!("SELECT COUNT(*) FROM transactions t {where_sql}");

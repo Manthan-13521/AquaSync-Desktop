@@ -804,7 +804,7 @@ fn test_v1_2_labour_rate_snapshot_and_append_only_advances() {
     // Archived staff cannot receive payments
     labour::archive_labour_staff(&conn, &staff_id).unwrap();
     let arch_err = labour::pay_labour(
-        &conn,
+        &mut conn,
         PayLabourInput {
             labour_id: staff_id,
             amount_paise: 10_000,

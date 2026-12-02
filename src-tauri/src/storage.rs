@@ -228,8 +228,13 @@ pub fn store_attachment_from_path(
     paths: &DbPaths,
     source_path: &Path,
 ) -> AppResult<AttachmentInfo> {
-    let meta = fs::metadata(source_path)?;
-    if meta.len() as usize > MAX_ATTACHMENT_BYTES {
+    let meta = fs::symlink_metadata(source_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(AppError::Validation(
+            "Attachment path must be a regular non-symlink file.".into(),
+        ));
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
         return Err(AppError::Validation(
             "File too large. Maximum allowed size is 10 MB.".into(),
         ));
@@ -253,8 +258,14 @@ pub fn store_attachment_from_base64(
     } else {
         data_or_data_url
     };
+    let trimmed = raw_b64.trim();
+    if trimmed.len() > ((MAX_ATTACHMENT_BYTES / 3 + 2) * 4 + 4096) {
+        return Err(AppError::Validation(
+            "File too large. Maximum allowed size is 10 MB.".into(),
+        ));
+    }
     let bytes = BASE64
-        .decode(raw_b64.trim())
+        .decode(trimmed)
         .map_err(|_| AppError::Validation("Invalid base64 attachment data".into()))?;
     store_attachment_bytes(conn, paths, filename, &bytes)
 }
@@ -362,11 +373,26 @@ pub fn resolve_attachment_path(
 }
 
 pub fn safe_resolve_within(base_dir: &Path, relative: &str) -> AppResult<PathBuf> {
-    let rel = Path::new(relative);
+    let trimmed = relative.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || (trimmed.len() >= 2
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':')
+    {
+        return Err(AppError::Validation("Invalid attachment path".into()));
+    }
+    let rel = Path::new(trimmed);
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        })
     {
         return Err(AppError::Validation("Invalid attachment path".into()));
     }

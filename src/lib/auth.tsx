@@ -9,6 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ipc,
   setAuthToken,
@@ -92,6 +93,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     resolveDomTheme(p.theme);
   }, []);
 
+  const queryClient = useQueryClient();
   const logout = useCallback(async () => {
     if (session?.token) {
       try {
@@ -103,9 +105,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setAuthToken(null);
     setSession(null);
     setProfile(null);
+    queryClient.clear();
     const s = await ipc.authStatus();
     setStatus(s);
-  }, [session]);
+  }, [session, queryClient]);
 
   const applyTheme = useCallback(
     async (next: "light" | "dark" | "system", persist = true) => {

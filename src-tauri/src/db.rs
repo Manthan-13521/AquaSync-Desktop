@@ -268,7 +268,10 @@ pub fn run_migrations(conn: &mut Connection, db_path: &Path, backups_dir: &Path)
              ON transaction_items(item_id, transaction_id, qty_milli, price_paise, discount_paise, cogs_paise)
              WHERE item_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS idx_tx_v14_cost_cov
-             ON transactions(id, is_reversed, category, transaction_type, doc_kind, tx_date_epoch_ms);",
+             ON transactions(id, is_reversed, category, transaction_type, doc_kind, tx_date_epoch_ms);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_sale_tx_unique
+             ON invoices(sale_transaction_id)
+             WHERE sale_transaction_id IS NOT NULL;",
     );
 
     // Defensive check in case v4 table exists without instance id

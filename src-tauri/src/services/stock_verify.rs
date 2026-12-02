@@ -375,11 +375,13 @@ pub fn apply_stock_verification_in_tx(
         touched.insert((item_id.clone(), prior_max));
 
         let actual_var_paise = if diff_qty > 0 {
-            calc_line_amount_paise_safe(diff_qty, ucost.max(0))
+            crate::services::calc_line_amount_paise(diff_qty, ucost.max(0))?
         } else {
             -cost_res.cogs_paise
         };
-        total_variance += actual_var_paise;
+        total_variance = total_variance
+            .checked_add(actual_var_paise)
+            .ok_or_else(|| AppError::Validation("Stock verification variance overflow".into()))?;
         tx.execute(
             "UPDATE stock_verification_items SET variance_value_paise = ?1 WHERE id = ?2",
             params![actual_var_paise, line_id],

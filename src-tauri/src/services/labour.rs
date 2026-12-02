@@ -43,12 +43,12 @@ fn validate_month_key(month: &str) -> AppResult<(i32, u32, String)> {
     Ok((y, m, format!("{:04}-{:02}", y, m)))
 }
 
-/// Half-up rounding for half-day rate: (rate + 1) / 2.
+/// Half-up rounding for half-day rate without overflow: rate/2 + (rate & 1).
 #[inline]
 fn calc_row_earned_paise(status: &str, rate_paise: i64) -> i64 {
     match status {
         "present" => rate_paise,
-        "half_day" => (rate_paise + 1) / 2,
+        "half_day" => (rate_paise / 2) + (rate_paise & 1),
         _ => 0,
     }
 }
@@ -76,7 +76,7 @@ pub fn get_labour_list(
 
     let page = page.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(50).clamp(1, 200);
-    let offset = (page - 1) * limit;
+    let offset = crate::services::calc_page_offset(page, limit)?;
 
     let mut clauses = vec!["is_active = 1".to_string()];
     let mut bind_vals: Vec<SqlValue> = Vec::new();
@@ -167,7 +167,7 @@ pub fn get_labour_list(
 
     let mut paid_map: HashMap<String, i64> = HashMap::new();
     {
-        let mut s = conn.prepare("SELECT labour_id, COALESCE(SUM(amount_paise), 0) FROM labour_payments GROUP BY labour_id")?;
+        let mut s = conn.prepare("SELECT labour_id, COALESCE(SUM(amount_paise), 0) FROM labour_payments WHERE is_reversed = 0 GROUP BY labour_id")?;
         for r in s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (lid, amt) = r?;
             paid_map.insert(lid, amt);
@@ -202,11 +202,20 @@ pub fn get_labour_list(
         let earned = life_earned_map.get(id).copied().unwrap_or(0);
         let paid = paid_map.get(id).copied().unwrap_or(0);
         let adv = total_adv_map.get(id).copied().unwrap_or(0);
-        let due = earned - paid - adv;
-        sum_total_paid += paid;
-        sum_total_advance += adv;
+        let due = earned
+            .checked_sub(paid)
+            .and_then(|v| v.checked_sub(adv))
+            .ok_or_else(|| AppError::Validation("Labour balance calculation overflow".into()))?;
+        sum_total_paid = sum_total_paid
+            .checked_add(paid)
+            .ok_or_else(|| AppError::Validation("Total paid overflow".into()))?;
+        sum_total_advance = sum_total_advance
+            .checked_add(adv)
+            .ok_or_else(|| AppError::Validation("Total advance overflow".into()))?;
         if due > 0 {
-            sum_total_due += due;
+            sum_total_due = sum_total_due
+                .checked_add(due)
+                .ok_or_else(|| AppError::Validation("Total due overflow".into()))?;
         }
     }
 
@@ -343,7 +352,7 @@ pub fn get_labour_three_month_summary(
         )?;
         let paid_paise: i64 = conn.query_row(
             "SELECT COALESCE(SUM(amount_paise), 0) FROM labour_payments
-             WHERE labour_id = ?1 AND paid_at LIKE ?2",
+             WHERE labour_id = ?1 AND paid_at LIKE ?2 AND is_reversed = 0",
             params![labour_id, m_like],
             |r| r.get(0),
         )?;
@@ -542,8 +551,8 @@ pub fn archive_labour_staff(conn: &Connection, labour_id: &str) -> AppResult<()>
     Ok(())
 }
 
-pub fn pay_labour(conn: &Connection, input: PayLabourInput) -> AppResult<()> {
-    let tx = conn.unchecked_transaction()?;
+pub fn pay_labour(conn: &mut Connection, input: PayLabourInput) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     pay_labour_in_tx(&tx, input)?;
     tx.commit()?;
     Ok(())
@@ -786,8 +795,8 @@ pub fn list_labour_advance_entries(
 }
 
 /// Legacy monthly advance setter preserved for V1/V1.1 compatibility, synced cleanly with `labour_advance_entries`.
-pub fn update_advance(conn: &Connection, input: UpdateAdvanceInput) -> AppResult<()> {
-    let tx = conn.unchecked_transaction()?;
+pub fn update_advance(conn: &mut Connection, input: UpdateAdvanceInput) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     update_advance_in_tx(&tx, input)?;
     tx.commit()?;
     Ok(())

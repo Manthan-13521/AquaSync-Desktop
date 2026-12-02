@@ -168,7 +168,7 @@ fn resolve_default_data_dir() -> AppResult<PathBuf> {
 }
 
 fn session_file_path(paths: &DbPaths) -> PathBuf {
-    paths.logs_dir.join(".aquasync_agent_session")
+    paths.data_dir.join(".aquasync_agent_session")
 }
 
 fn read_token_from_args_or_env(flag_token: Option<String>, paths: &DbPaths) -> AppResult<String> {
@@ -183,12 +183,14 @@ fn read_token_from_args_or_env(flag_token: Option<String>, paths: &DbPaths) -> A
         }
     }
     let sf = session_file_path(paths);
-    if sf.exists() {
-        let content = fs::read_to_string(&sf)?;
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(tok) = val.get("token").and_then(|v| v.as_str()) {
-                if !tok.trim().is_empty() {
-                    return Ok(tok.trim().to_string());
+    if let Ok(meta) = fs::symlink_metadata(&sf) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let content = fs::read_to_string(&sf)?;
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(tok) = val.get("token").and_then(|v| v.as_str()) {
+                    if !tok.trim().is_empty() {
+                        return Ok(tok.trim().to_string());
+                    }
                 }
             }
         }
@@ -197,19 +199,29 @@ fn read_token_from_args_or_env(flag_token: Option<String>, paths: &DbPaths) -> A
 }
 
 fn save_session_token(paths: &DbPaths, info: &auth::AgentSessionInfo) -> AppResult<()> {
+    use std::io::Write;
     let sf = session_file_path(paths);
+    if let Ok(meta) = fs::symlink_metadata(&sf) {
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&sf)?;
+        }
+    }
     let payload = serde_json::json!({
         "token": info.token,
         "scope": info.scope,
         "agentSource": info.agent_source,
         "expiresAt": info.expires_at,
     });
-    fs::write(&sf, payload.to_string())?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sf, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut f = opts.open(&sf)?;
+    f.write_all(payload.to_string().as_bytes())?;
+    f.flush()?;
     Ok(())
 }
 
@@ -969,8 +981,19 @@ fn dispatch_db_command(
             }
             let raw = fs::read_to_string(file_path)?;
             let clean_raw = raw.trim_start_matches('\u{feff}');
-            let input: CreateProposalBatchInput = serde_json::from_str(clean_raw)
+            let mut input: CreateProposalBatchInput = serde_json::from_str(clean_raw)
                 .map_err(|e| AppError::Validation(format!("Invalid proposal batch JSON: {}", e)))?;
+            if input
+                .agent_source
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case("desktop-ui"))
+                .unwrap_or(false)
+            {
+                return Err(AppError::Validation(
+                    "External CLI cannot impersonate 'desktop-ui'.".into(),
+                ));
+            }
+            input.agent_source = Some(src.clone());
             let detail = proposals::create_proposal_batch(conn, input, &src)?;
             emit_ok(cmd_joined, Some(schema_ver), Some(db_id.to_string()), Some(&paths.data_dir), detail);
         }

@@ -327,3 +327,25 @@ pub fn calc_tax_paise_safe(subtotal_paise: i64, rate_bps: i64) -> i64 {
     let prod = (subtotal_paise as i128) * (rate_bps as i128);
     i64::try_from((prod + 5000) / 10_000).unwrap_or(0)
 }
+
+/// Checked unit cost calculation: `((total_paise * 1000) + denom/2) / denom`, failing on `i64` overflow.
+pub fn i128_to_unit_cost_paise(total_paise: i64, qty_milli: i64) -> AppResult<i64> {
+    if qty_milli <= 0 || total_paise <= 0 {
+        return Ok(0);
+    }
+    let denom = qty_milli as i128;
+    let num = (total_paise as i128)
+        .checked_mul(1000)
+        .and_then(|v| v.checked_add(denom / 2))
+        .ok_or_else(|| AppError::Validation("Unit cost calculation overflow".into()))?;
+    i64::try_from(num / denom).map_err(|_| AppError::Validation("Unit cost exceeds maximum range".into()))
+}
+
+/// Checked SQL pagination offset `(page - 1) * limit`.
+pub fn calc_page_offset(page: i64, limit: i64) -> AppResult<i64> {
+    let p = page.max(1);
+    let l = limit.max(1);
+    (p - 1)
+        .checked_mul(l)
+        .ok_or_else(|| AppError::Validation("Pagination page number out of range".into()))
+}

@@ -1869,4 +1869,50 @@ describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
     });
     expect(rateInputs[0].value).toBe("1350");
   });
+
+  it("AuthProvider clears React Query cache on logout so cached data cannot leak across sessions", async () => {
+    const actualAuth = await vi.importActual<typeof import("../src/lib/auth")>("../src/lib/auth");
+    const RealAuthProvider = actualAuth.AuthProvider;
+    const realUseAuth = actualAuth.useAuth;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_auth_status") {
+        return { authenticated: false, username: "business", mustChangePassword: false, dbIntegrityOk: true, startupWarnings: [] };
+      }
+      if (cmd === "cmd_login") {
+        return { token: "sec_tok_1", username: "business", mustChangePassword: false, expiresAt: "2099-01-01" };
+      }
+      if (cmd === "cmd_get_business_profile") return mockTestProfile;
+      return null;
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["sensitive-secret"], { balancePaise: 999999 });
+    expect(qc.getQueryData(["sensitive-secret"])).toBeDefined();
+
+    function LogoutProbe() {
+      const { session, login, logout } = realUseAuth();
+      return (
+        <div>
+          <span>{session ? "IN" : "OUT"}</span>
+          <button onClick={() => void login("business", "6250")}>DoLogin</button>
+          <button onClick={() => void logout()}>DoLogout</button>
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={qc}>
+        <RealAuthProvider>
+          <LogoutProbe />
+        </RealAuthProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(await screen.findByText("DoLogin"));
+    await screen.findByText("IN");
+    fireEvent.click(screen.getByText("DoLogout"));
+    await screen.findByText("OUT");
+    expect(qc.getQueryData(["sensitive-secret"])).toBeUndefined();
+  });
 });
