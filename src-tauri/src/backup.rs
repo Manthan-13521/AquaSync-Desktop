@@ -355,11 +355,16 @@ fn flushed_rename(from: &Path, to: &Path) -> AppResult<()> {
             let name = path.file_name().ok_or_else(|| AppError::Storage("Restore path has no filename".into()))?;
             Ok(base.join(name).as_os_str().encode_wide().chain(Some(0)).collect())
         };
-        let from = wide(from)?;
-        let to = wide(to)?;
+        let from_wide = wide(from)?;
+        let to_wide = wide(to)?;
         // The buffers are NUL-terminated. Omitting COPY_ALLOWED requires a same-volume rename.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
+        if unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(AppError::Storage(format!(
+                "Could not move restore path {} to {}: {}",
+                from.display(),
+                to.display(),
+                std::io::Error::last_os_error()
+            )));
         }
     }
     #[cfg(not(windows))]
@@ -509,6 +514,8 @@ pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<
             return Err(AppError::Storage("Restore manifest exceeds the supported size".into()));
         }
         file.sync_all()?;
+        // Close the manifest handle before renaming its parent directory on Windows.
+        drop(file);
         sync_directory(&preparing)?;
         let pre = preserve_original(paths)?;
         restore_transition("before-publish");
