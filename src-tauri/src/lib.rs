@@ -3,6 +3,7 @@
 pub mod auth;
 pub mod backup;
 pub mod db;
+pub mod dataset_lock;
 pub mod error;
 pub mod models;
 pub mod proposals;
@@ -2382,3 +2383,6 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod restore_fault_tests;

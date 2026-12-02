@@ -1,6 +1,7 @@
 use crate::auth::DEFAULT_BOOTSTRAP_ARGON2_HASH;
 use crate::backup;
-use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, verify_db_integrity, DbPaths};
+use crate::dataset_lock::DatasetLock;
+use crate::db::{open_connection, open_existing_connection, run_migrations, seed_defaults, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::storage::reconcile_attachments;
 use chrono::{DateTime, Duration, Utc};
@@ -45,10 +46,21 @@ pub struct AppState {
     pub db_integrity_ok: Mutex<bool>,
     pub db_integrity_error: Mutex<Option<String>>,
     pub startup_warnings: Mutex<Vec<String>>,
+    dataset_lock: Mutex<Option<DatasetLock>>,
 }
 
 impl AppState {
     pub fn initialize(data_dir: PathBuf) -> AppResult<Self> {
+        let mut dataset_lock = DatasetLock::shared(&data_dir)?;
+        if backup::restore_pending(&data_dir)? {
+            dataset_lock.release()?;
+            let recovery_lock = DatasetLock::exclusive(&data_dir)?;
+            let paths = DbPaths::from_data_dir(data_dir.clone())?;
+            backup::recover_pending_restore(&paths)?;
+            recovery_lock.release()?;
+            dataset_lock = DatasetLock::shared(&data_dir)?;
+        }
+        backup::require_no_pending_restore(&data_dir)?;
         let paths = DbPaths::from_data_dir(data_dir)?;
         let mut db_integrity_ok = true;
         let mut db_integrity_error = None;
@@ -78,6 +90,9 @@ impl AppState {
                     Err(e) => startup_warnings.push(format!("Attachment reconciliation warning: {e}")),
                 }
 
+                if let Err(err) = backup::cleanup_finished_restores(&paths.data_dir) {
+                    startup_warnings.push(format!("Restore staging cleanup could not finish: {err}"));
+                }
                 active_conn = Some(conn);
             }
             Err(AppError::DatabaseCorrupted(msg)) => {
@@ -99,6 +114,7 @@ impl AppState {
             db_integrity_ok: Mutex::new(db_integrity_ok),
             db_integrity_error: Mutex::new(db_integrity_error),
             startup_warnings: Mutex::new(startup_warnings),
+            dataset_lock: Mutex::new(Some(dataset_lock)),
         })
     }
 
@@ -202,37 +218,34 @@ impl AppState {
             .conn
             .lock()
             .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
-        // Close active SQLite handle FIRST so WAL/SHM files are released (critical on Windows)
-        *guard = None;
+        let mut lease = self.dataset_lock.lock()
+            .map_err(|_| AppError::Internal("Dataset lock poisoned".into()))?;
+        if let Some(conn) = guard.take() {
+            conn.close().map_err(|(conn, err)| {
+                *guard = Some(conn);
+                AppError::from(err)
+            })?;
+        }
+        if let Some(shared) = lease.take() {
+            shared.release()?;
+        }
 
-        let pre_dir = match backup::validate_and_restore_backup(&self.paths, backup_folder) {
-            Ok(p) => p,
-            Err(e) => {
-                // Best-effort reopen previous DB if validation failed before swap
-                if let Ok(conn) = open_existing_connection(&self.paths.db_path) {
-                    *guard = Some(conn);
+        let restored = backup::validate_and_restore_backup(&self.paths, backup_folder);
+        // A published snapshot must be replayed before any connection can see the dataset.
+        match DatasetLock::for_cli(&self.paths.data_dir) {
+            Ok(shared) => {
+                let reopened = open_existing_connection(&self.paths.db_path);
+                *lease = Some(shared);
+                match reopened {
+                    Ok(conn) => *guard = Some(conn),
+                    Err(error) if restored.is_ok() => return Err(error),
+                    Err(_) => (),
                 }
-                return Err(e);
             }
-        };
-
-        let conn = match (|| -> AppResult<Connection> {
-            let mut c = open_existing_connection(&self.paths.db_path)?;
-            verify_db_integrity(&c)?;
-            run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
-            Ok(c)
-        })() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = backup::rollback_failed_restore(&self.paths, &pre_dir);
-                if let Ok(prev) = open_existing_connection(&self.paths.db_path) {
-                    *guard = Some(prev);
-                }
-                return Err(e);
-            }
-        };
-        *guard = Some(conn);
-
+            Err(error) if restored.is_ok() => return Err(error),
+            Err(_) => (),
+        }
+        let pre_dir = restored?;
         if let Ok(mut ok) = self.db_integrity_ok.lock() {
             *ok = true;
         }
@@ -240,38 +253,6 @@ impl AppState {
             *err = None;
         }
         Ok(pre_dir)
-    }
-
-    pub fn reload_after_restore(&self) -> AppResult<()> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::Internal("Database lock poisoned".into()))?;
-        *guard = None; // Drop old connection handle before opening restored DB
-
-        let conn = match (|| -> AppResult<Connection> {
-            let mut c = open_existing_connection(&self.paths.db_path)?;
-            verify_db_integrity(&c)?;
-            run_migrations(&mut c, &self.paths.db_path, &self.paths.backups_dir)?;
-            Ok(c)
-        })() {
-            Ok(c) => c,
-            Err(e) => {
-                if let Ok(prev) = open_existing_connection(&self.paths.db_path) {
-                    *guard = Some(prev);
-                }
-                return Err(e);
-            }
-        };
-        *guard = Some(conn);
-
-        if let Ok(mut ok) = self.db_integrity_ok.lock() {
-            *ok = true;
-        }
-        if let Ok(mut err) = self.db_integrity_error.lock() {
-            *err = None;
-        }
-        Ok(())
     }
 
     /// Checkpoints and truncates the SQLite WAL file cleanly when idle or shutting down.

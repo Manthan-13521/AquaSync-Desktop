@@ -445,6 +445,11 @@ fn main() {
                 },
             };
 
+            let _dataset_lock = match aquasync_business_desktop_lib::dataset_lock::DatasetLock::for_cli(&data_dir) {
+                Ok(lock) => lock,
+                Err(e) => emit_err_and_exit(&cmd_joined, e),
+            };
+
             let (paths, mut conn, schema_ver, db_id) = match open_verified_db(&data_dir) {
                 Ok(v) => v,
                 Err(e) => emit_err_and_exit(&cmd_joined, e),

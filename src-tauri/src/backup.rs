@@ -1,4 +1,4 @@
-use crate::db::{apply_pragmas, verify_db_integrity, verify_foreign_keys, DbPaths};
+use crate::db::{verify_db_integrity, verify_foreign_keys, DbPaths};
 use crate::error::{AppError, AppResult};
 use crate::models::BackupEntry;
 use crate::storage::sha256_file;
@@ -74,10 +74,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
         if entry_meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
-            fs::copy(&src_path, &dst_path)?;
+            copy_flushed(&src_path, &dst_path)?;
         }
     }
-    Ok(())
+    sync_directory(dst)
 }
 
 fn committed_backup_attachments(conn: &Connection) -> AppResult<Vec<BackupAttachmentEntry>> {
@@ -269,265 +269,334 @@ pub fn apply_retention(backup_dir: &Path, retention_days: i64) -> AppResult<usiz
     Ok(removed)
 }
 
-pub fn validate_and_restore_backup(paths: &DbPaths, backup_folder: &Path) -> AppResult<PathBuf> {
-    let folder_meta = fs::symlink_metadata(backup_folder)
+const PENDING: &str = ".aquasync-restore-pending";
+const INSTALL: &str = ".aquasync-restore-install";
+const MANIFEST_LIMIT: u64 = 5 * 1024 * 1024;
+
+pub(crate) fn restore_pending(root: &Path) -> AppResult<bool> {
+    match fs::symlink_metadata(root.join(PENDING)) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn require_no_pending_restore(root: &Path) -> AppResult<()> {
+    if restore_pending(root)? {
+        return Err(AppError::PreconditionFailed(
+            "AquaSync restore recovery is pending. Start the matching desktop to recover the dataset.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup_finished_restores(root: &Path) -> AppResult<()> {
+    require_no_pending_restore(root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let scratch = [".aquasync-restore-preparing-", ".aquasync-restore-complete-"]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        if (name == INSTALL || scratch) && entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn regular_file(path: &Path) -> AppResult<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(AppError::Validation(format!("Expected a regular file: {}", path.display())));
+    }
+    Ok(meta)
+}
+
+fn regular_directory(path: &Path) -> AppResult<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(AppError::Storage(format!("Expected a regular directory: {}", path.display())));
+    }
+    Ok(())
+}
+
+fn read_manifest(root: &Path) -> AppResult<BackupManifest> {
+    regular_directory(root)?;
+    let manifest = root.join("manifest.json");
+    if regular_file(&manifest)?.len() > MANIFEST_LIMIT {
+        return Err(AppError::Validation("Backup manifest.json exceeds maximum allowed size (5 MB)".into()));
+    }
+    let mut data: BackupManifest = serde_json::from_reader(File::open(&manifest)?)
+        .map_err(|err| AppError::Validation(format!("Invalid backup manifest.json: {err}")))?;
+    if data.format_version != 1 {
+        return Err(AppError::Validation("Unsupported backup manifest format".into()));
+    }
+    data.attachments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    Ok(data)
+}
+
+fn sync_directory(dir: &Path) -> AppResult<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn flushed_rename(from: &Path, to: &Path) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+        let wide = |path: &Path| -> AppResult<Vec<u16>> {
+            let base = fs::canonicalize(path.parent().ok_or_else(|| AppError::Storage("Restore path has no parent".into()))?)?;
+            let name = path.file_name().ok_or_else(|| AppError::Storage("Restore path has no filename".into()))?;
+            Ok(base.join(name).as_os_str().encode_wide().chain(Some(0)).collect())
+        };
+        let from = wide(from)?;
+        let to = wide(to)?;
+        // The buffers are NUL-terminated. Omitting COPY_ALLOWED requires a same-volume rename.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)?;
+        sync_directory(to.parent().expect("restore path has parent"))?;
+        if from.parent() != to.parent() {
+            sync_directory(from.parent().expect("restore path has parent"))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_flushed(src: &Path, dest: &Path) -> AppResult<()> {
+    regular_file(src)?;
+    let mut source = File::open(src)?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(dest)?;
+    std::io::copy(&mut source, &mut output)?;
+    output.sync_all()?;
+    sync_directory(dest.parent().expect("restore path has parent"))
+}
+
+fn receipt_path(root: &Path, relative: &str, create_parents: bool) -> AppResult<PathBuf> {
+    let rel = validate_safe_rel_path(relative)?;
+    if !rel.starts_with("objects") || rel.components().count() < 2 {
+        return Err(AppError::Validation("Backup receipt is outside the object store".into()));
+    }
+    regular_directory(root)?;
+    let mut dir = root.to_path_buf();
+    for comp in rel.parent().expect("receipt path has parent").components() {
+        dir.push(comp);
+        if create_parents {
+            match fs::create_dir(&dir) {
+                Ok(()) => sync_directory(dir.parent().expect("receipt path has parent"))?,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(err) => return Err(err.into()),
+            }
+        }
+        regular_directory(&dir)?;
+    }
+    Ok(root.join(rel))
+}
+
+fn check_receipt(path: &Path, attachment: &BackupAttachmentEntry) -> AppResult<()> {
+    if regular_file(path)?.len() != u64::try_from(attachment.size_bytes).unwrap_or(u64::MAX)
+        || sha256_file(path)? != attachment.sha256
+    {
+        return Err(AppError::Validation(format!("Backup attachment checksum or size mismatch: {}", attachment.relative_path)));
+    }
+    Ok(())
+}
+
+fn verify_snapshot(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
+    if regular_file(db)?.len() != manifest.db_size_bytes || sha256_file(db)? != manifest.db_sha256 {
+        return Err(AppError::Validation("Backup database checksum verification failed".into()));
+    }
+    // The published snapshot has no SQLite sidecars. Refuse an unexpected sidecar instead
+    // of allowing SQLite to apply it to the verified main file.
+    for sidecar in ["aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+        if db.with_file_name(sidecar).try_exists()? {
+            return Err(AppError::Validation("Unexpected sidecar in the restore snapshot".into()));
+        }
+    }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    verify_snapshot_rows(&conn, manifest)
+}
+
+fn verify_snapshot_rows(conn: &Connection, manifest: &BackupManifest) -> AppResult<()> {
+    verify_db_integrity(conn)?;
+    if !verify_foreign_keys(conn)? {
+        return Err(AppError::Validation("Backup failed foreign-key integrity check".into()));
+    }
+    if committed_backup_attachments(conn)? != manifest.attachments {
+        return Err(AppError::Validation("Backup manifest does not match the database attachment records".into()));
+    }
+    Ok(())
+}
+
+fn preserve_original(paths: &DbPaths) -> AppResult<PathBuf> {
+    match fs::symlink_metadata(&paths.objects_dir) {
+        Ok(meta) if !meta.is_dir() => return Err(AppError::Storage("Active attachment storage is not a regular directory".into())),
+        Ok(_) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    let pre = paths.backups_dir.join(format!("pre_restore_{}_{}", Utc::now().format("%Y%m%dT%H%M%SZ"), uuid::Uuid::new_v4()));
+    fs::create_dir(&pre)?;
+    for name in ["aquasync.db", "aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+        let file = paths.db_dir.join(name);
+        if file.try_exists()? {
+            copy_flushed(&file, &pre.join(name))?;
+        }
+    }
+    if paths.objects_dir.try_exists()? {
+        copy_dir_recursive(&paths.objects_dir, &pre.join("objects"))?;
+    }
+    sync_directory(&pre)?;
+    sync_directory(&paths.backups_dir)?;
+    Ok(pre)
+}
+
+pub fn validate_and_restore_backup(paths: &DbPaths, folder: &Path) -> AppResult<PathBuf> {
+    let _exclusive = crate::dataset_lock::DatasetLock::exclusive(&paths.data_dir)?;
+    require_no_pending_restore(&paths.data_dir)?;
+    let folder_meta = fs::symlink_metadata(folder)
         .map_err(|_| AppError::Validation("Selected backup folder does not exist".into()))?;
-    if folder_meta.file_type().is_symlink() || !folder_meta.is_dir() {
+    if !folder_meta.is_dir() {
         return Err(AppError::Validation(
             "Selected backup folder must be a regular directory (symlinks rejected)".into(),
         ));
     }
-
-    let manifest_path = backup_folder.join("manifest.json");
-    let man_meta = fs::symlink_metadata(&manifest_path)
-        .map_err(|_| AppError::Validation("Backup manifest.json is missing or unreadable".into()))?;
-    if man_meta.file_type().is_symlink() || !man_meta.is_file() {
-        return Err(AppError::Validation(
-            "Backup manifest.json must be a regular non-symlink file".into(),
-        ));
-    }
-    if man_meta.len() > 5 * 1024 * 1024 {
-        return Err(AppError::Validation(
-            "Backup manifest.json exceeds maximum allowed size (5 MB)".into(),
-        ));
-    }
-    let manifest_raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| AppError::Validation("Backup manifest.json is missing or unreadable".into()))?;
-    let mut manifest: BackupManifest = serde_json::from_str(&manifest_raw)
-        .map_err(|e| AppError::Validation(format!("Invalid backup manifest.json: {e}")))?;
-
-    let backup_db = backup_folder.join("aquasync.db");
-    let db_meta = fs::symlink_metadata(&backup_db)
-        .map_err(|_| AppError::Validation("Backup aquasync.db is missing".into()))?;
-    if db_meta.file_type().is_symlink() || !db_meta.is_file() {
-        return Err(AppError::Validation(
-            "Backup aquasync.db must be a regular non-symlink file".into(),
-        ));
-    }
-    let actual_db_sha = sha256_file(&backup_db)?;
-    if actual_db_sha != manifest.db_sha256 {
-        return Err(AppError::Validation(
-            "Backup database checksum verification failed (file modified or corrupted)".into(),
-        ));
-    }
-
-    // Stage into temporary verification directory before touching live data
-    let verify_dir = paths
-        .data_dir
-        .join(format!(".restore_verify_{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&verify_dir)?;
-    let cleanup = |d: &Path| {
-        let _ = fs::remove_dir_all(d);
-    };
-
-    let staged_res = (|| -> AppResult<PathBuf> {
-        let staged_db = verify_dir.join("aquasync.db");
-        fs::copy(&backup_db, &staged_db)?;
-
+    let mut manifest = read_manifest(folder)?;
+    let preparing = paths.data_dir.join(format!(".aquasync-restore-preparing-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&preparing)?;
+    let result = (|| {
+        let db = preparing.join("aquasync.db");
+        copy_flushed(&folder.join("aquasync.db"), &db)?;
+        if regular_file(&db)?.len() != manifest.db_size_bytes || sha256_file(&db)? != manifest.db_sha256 {
+            return Err(AppError::Validation("Backup database checksum verification failed".into()));
+        }
         {
-            let conn = Connection::open_with_flags(
-                &staged_db,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            apply_pragmas(&conn)?;
-            verify_db_integrity(&conn)?;
-            if !verify_foreign_keys(&conn)? {
-                return Err(AppError::Validation(
-                    "Backup failed foreign-key integrity check".into(),
-                ));
-            }
-            manifest.attachments.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-            if committed_backup_attachments(&conn)? != manifest.attachments {
-                return Err(AppError::Validation(
-                    "Backup manifest does not match the database attachment records".into(),
-                ));
+            let mut conn = Connection::open(&db)?;
+            conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+            verify_snapshot_rows(&conn, &manifest)?;
+            let version = crate::db::run_migrations(&mut conn, &db, &paths.backups_dir)?;
+            if version != crate::db::SCHEMA_VERSION {
+                return Err(AppError::Validation("Backup schema is newer than this AquaSync release".into()));
             }
         }
-
-        let staged_att = verify_dir.join("attachments");
-        fs::create_dir_all(staged_att.join("objects"))?;
-        fs::create_dir_all(staged_att.join("thumbs"))?;
-        fs::create_dir_all(staged_att.join("staging"))?;
-        fs::create_dir_all(staged_att.join("quarantine"))?;
-
+        File::options().write(true).open(&db)?.sync_all()?;
+        manifest.db_size_bytes = regular_file(&db)?.len();
+        manifest.db_sha256 = sha256_file(&db)?;
+        verify_snapshot(&db, &manifest)?;
+        let attachments = preparing.join("attachments");
+        fs::create_dir(&attachments)?;
         for att in &manifest.attachments {
-            let safe_rel = validate_safe_rel_path(&att.relative_path)?;
-            let src = backup_folder.join("attachments").join(safe_rel);
-            let meta = fs::symlink_metadata(&src).map_err(|_| {
-                AppError::Validation(format!(
-                    "Backup missing attachment file: {}",
-                    att.relative_path
-                ))
-            })?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(AppError::Validation(format!(
-                    "Backup attachment must be a regular non-symlink file: {}",
-                    att.relative_path
-                )));
+            let src = receipt_path(&folder.join("attachments"), &att.relative_path, false)?;
+            let dest = receipt_path(&attachments, &att.relative_path, true)?;
+            if !dest.try_exists()? {
+                copy_flushed(&src, &dest)?;
             }
-            let actual = sha256_file(&src)?;
-            if actual != att.sha256 {
-                return Err(AppError::Validation(format!(
-                    "Backup attachment checksum mismatch: {}",
-                    att.relative_path
-                )));
-            }
-            let dst = staged_att.join(safe_rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&src, &dst)?;
+            check_receipt(&dest, att)?;
         }
-
-        let had_objects = match fs::symlink_metadata(&paths.objects_dir) {
-            Ok(meta) if meta.file_type().is_dir() => true,
-            Ok(_) => {
-                return Err(AppError::Storage(
-                    "Active attachment storage is not a regular directory".into(),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-            Err(err) => return Err(err.into()),
-        };
-
-        // Preserve previous active dataset safely before swapping
-        let pre_restore_dir = paths.backups_dir.join(format!(
-            "pre_restore_{}",
-            Utc::now().format("%Y%m%dT%H%M%SZ")
-        ));
-        fs::create_dir_all(&pre_restore_dir)?;
-        if paths.db_path.exists() {
-            fs::copy(&paths.db_path, pre_restore_dir.join("aquasync.db"))?;
+        let file = File::create_new(preparing.join("manifest.json"))?;
+        serde_json::to_writer(&file, &manifest).map_err(|err| AppError::Storage(err.to_string()))?;
+        if file.metadata()?.len() > MANIFEST_LIMIT {
+            return Err(AppError::Storage("Restore manifest exceeds the supported size".into()));
         }
-        let wal = paths.db_dir.join("aquasync.db-wal");
-        let shm = paths.db_dir.join("aquasync.db-shm");
-        if wal.try_exists()? {
-            fs::copy(&wal, pre_restore_dir.join("aquasync.db-wal"))?;
-        }
-        if shm.try_exists()? {
-            fs::copy(&shm, pre_restore_dir.join("aquasync.db-shm"))?;
-        }
-        if had_objects {
-            copy_dir_recursive(&paths.objects_dir, &pre_restore_dir.join("objects"))?;
-        }
-
-        // Stage DB onto target filesystem with write handle so FlushFileBuffers (sync_all) works on Windows too
-        let restoring_tmp = paths.db_dir.join(".aquasync.db.restoring");
-        if let Err(e) = (|| -> AppResult<()> {
-            let mut src = File::open(&staged_db)?;
-            let mut dst = File::create(&restoring_tmp)?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.sync_all()?;
-            Ok(())
-        })() {
-            let _ = fs::remove_file(&restoring_tmp);
-            return Err(e);
-        }
-
-        // Finish attachment I/O before replacing the live database. The displaced
-        // objects can be renamed back if either replacement fails.
-        let staged_objects = staged_att.join("objects");
-        let previous_objects = verify_dir.join("previous_objects");
-        let rollback_objects = |replacement_installed| -> AppResult<()> {
-            if replacement_installed {
-                fs::rename(&paths.objects_dir, &staged_objects)?;
-            }
-            if had_objects {
-                fs::rename(&previous_objects, &paths.objects_dir)?;
-            }
-            Ok(())
-        };
-        let rollback_error = |original: std::io::Error, rollback: AppResult<()>| {
-            let _ = fs::remove_file(&restoring_tmp);
-            match rollback {
-                Ok(()) => original.into(),
-                Err(err) => AppError::Storage(format!(
-                    "Restore failed: {original}. Rollback failed: {err}. Previous data remains in {}",
-                    pre_restore_dir.display(),
-                )),
-            }
-        };
-        if had_objects {
-            if let Err(err) = fs::rename(&paths.objects_dir, &previous_objects) {
-                let _ = fs::remove_file(&restoring_tmp);
-                return Err(err.into());
-            }
-        }
-        if let Err(err) = fs::rename(&staged_objects, &paths.objects_dir) {
-            return Err(rollback_error(err, rollback_objects(false)));
-        }
-
-        let sidecars = [
-            (wal, verify_dir.join("previous_wal")),
-            (shm, verify_dir.join("previous_shm")),
-        ];
-        let mut moved_sidecars = [false; 2];
-        let replace_db = (|| -> std::io::Result<()> {
-            for (index, (live, previous)) in sidecars.iter().enumerate() {
-                match fs::rename(live, previous) {
-                    Ok(()) => moved_sidecars[index] = true,
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(err) => return Err(err),
-                }
-            }
-            fs::rename(&restoring_tmp, &paths.db_path)
-        })();
-        if let Err(err) = replace_db {
-            let mut sidecar_rollback = Ok(());
-            for ((live, previous), moved) in sidecars.iter().zip(moved_sidecars) {
-                if moved {
-                    sidecar_rollback = sidecar_rollback.and(fs::rename(previous, live).map_err(AppError::from));
-                }
-            }
-            return Err(rollback_error(err, sidecar_rollback.and(rollback_objects(true))));
-        }
-        if paths.thumbs_dir.exists() {
-            let _ = fs::remove_dir_all(&paths.thumbs_dir);
-        }
-        let _ = fs::create_dir_all(&paths.thumbs_dir);
-
-        Ok(pre_restore_dir)
+        file.sync_all()?;
+        sync_directory(&preparing)?;
+        let pre = preserve_original(paths)?;
+        restore_transition("before-publish");
+        flushed_rename(&preparing, &paths.data_dir.join(PENDING))?;
+        restore_transition("after-publish");
+        recover_pending_restore(paths)?;
+        Ok(pre)
     })();
-
-    cleanup(&verify_dir);
-    staged_res
+    // This name is never the published recovery copy.
+    let _ = fs::remove_dir_all(&preparing);
+    result
 }
 
-/// Rolls back the active database and attachment store from a `pre_restore_*` directory
-/// when post-swap integrity verification or schema migration fails.
-pub fn rollback_failed_restore(paths: &DbPaths, pre_restore_dir: &Path) -> AppResult<()> {
-    let wal = paths.db_dir.join("aquasync.db-wal");
-    let shm = paths.db_dir.join("aquasync.db-shm");
-    if wal.exists() {
-        let _ = fs::remove_file(&wal);
+/// Replay never consumes the published snapshot. The desktop holds the exclusive dataset lock.
+pub(crate) fn recover_pending_restore(paths: &DbPaths) -> AppResult<()> {
+    if !restore_pending(&paths.data_dir)? {
+        return Ok(());
     }
-    if shm.exists() {
-        let _ = fs::remove_file(&shm);
-    }
-    let pre_db = pre_restore_dir.join("aquasync.db");
-    if pre_db.exists() {
-        fs::copy(&pre_db, &paths.db_path)?;
-        let pre_wal = pre_restore_dir.join("aquasync.db-wal");
-        let pre_shm = pre_restore_dir.join("aquasync.db-shm");
-        if pre_wal.exists() {
-            let _ = fs::copy(&pre_wal, &wal);
+    let pending = paths.data_dir.join(PENDING);
+    let recovery = (|| {
+        let manifest = read_manifest(&pending)?;
+        let db = pending.join("aquasync.db");
+        verify_snapshot(&db, &manifest)?;
+        let attachments = pending.join("attachments");
+        for att in &manifest.attachments {
+            check_receipt(&receipt_path(&attachments, &att.relative_path, false)?, att)?;
         }
-        if pre_shm.exists() {
-            let _ = fs::copy(&pre_shm, &shm);
+        restore_transition("after-recovery-validation");
+
+        let install = paths.data_dir.join(INSTALL);
+        if install.try_exists()? {
+            regular_directory(&install)?;
+            fs::remove_dir_all(&install)?;
         }
-    }
-    if paths.objects_dir.exists() {
-        let _ = fs::remove_dir_all(&paths.objects_dir);
-    }
-    let pre_objects = pre_restore_dir.join("objects");
-    if pre_objects.exists() {
-        copy_dir_recursive(&pre_objects, &paths.objects_dir)?;
-    } else {
-        let _ = fs::create_dir_all(&paths.objects_dir);
-    }
-    if paths.thumbs_dir.exists() {
-        let _ = fs::remove_dir_all(&paths.thumbs_dir);
-    }
-    let _ = fs::create_dir_all(&paths.thumbs_dir);
-    Ok(())
+        fs::create_dir(&install)?;
+        let new_db = install.join("aquasync.db");
+        copy_flushed(&db, &new_db)?;
+        restore_transition("after-staging-database");
+        for (index, att) in manifest.attachments.iter().enumerate() {
+            let destination = receipt_path(&paths.attachments_dir, &att.relative_path, true)?;
+            if destination.try_exists()? && check_receipt(&destination, att).is_ok() {
+                continue;
+            }
+            if destination.try_exists()? {
+                regular_file(&destination)?;
+            }
+            let scratch = install.join(format!("receipt-{index}"));
+            copy_flushed(&receipt_path(&attachments, &att.relative_path, false)?, &scratch)?;
+            restore_transition("before-receipt-replacement");
+            flushed_rename(&scratch, &destination)?;
+            restore_transition("after-receipt-replacement");
+        }
+        for sidecar in ["aquasync.db-wal", "aquasync.db-shm", "aquasync.db-journal"] {
+            let active = paths.db_dir.join(sidecar);
+            if active.try_exists()? {
+                restore_transition("before-sidecar-parking");
+                flushed_rename(&active, &install.join(sidecar))?;
+                restore_transition("after-sidecar-parking");
+            }
+        }
+        restore_transition("before-database-replacement");
+        flushed_rename(&new_db, &paths.db_path)?;
+        restore_transition("after-database-replacement");
+        verify_snapshot(&paths.db_path, &manifest)?;
+        for att in &manifest.attachments {
+            check_receipt(&receipt_path(&paths.attachments_dir, &att.relative_path, false)?, att)?;
+        }
+        restore_transition("before-commit");
+        let completed = paths.data_dir.join(format!(".aquasync-restore-complete-{}", uuid::Uuid::new_v4()));
+        flushed_rename(&pending, &completed)?;
+        restore_transition("after-commit");
+        let _ = fs::remove_dir_all(&install);
+        restore_transition("during-cleanup");
+        let _ = fs::remove_dir_all(&completed);
+        Ok(())
+    })();
+    recovery.map_err(|err: AppError| AppError::Storage(format!(
+        "Restore recovery could not finish. No workspace access was enabled. Recovery files are preserved at {}: {err}", pending.display()
+    )))
 }
+
+#[cfg(test)]
+fn restore_transition(named: &str) {
+    if std::env::var("AQUASYNC_TEST_RESTORE_STOP").as_deref() == Ok(named) {
+        std::process::exit(95);
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn restore_transition(_: &str) {}
