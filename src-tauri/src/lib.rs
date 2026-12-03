@@ -14,9 +14,9 @@ pub mod storage;
 
 use crate::models::*;
 use crate::services::{
-    accounting, analytics, business, cost_analysis, customers, engine, expenses, exports, health,
-    inventory, labour, ledger, manufacturing, orders, parse_tx_date, planning, pricing,
-    stock_verify,
+    accounting, analytics, business, cost_analysis, customer_export, customers, engine, expenses,
+    exports, health, inventory, labour, ledger, manufacturing, orders, parse_tx_date, planning,
+    pricing, stock_verify,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -855,6 +855,34 @@ fn cmd_export_transactions_pdf(
         .with_conn(|conn| {
             auth::require_session(conn, &token)?;
             exports::export_transactions_pdf(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_customer_history_xlsx(
+    token: String,
+    filter: CustomerHistoryExportFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customer_export::export_customer_history_xlsx(conn, &filter)
+        })
+        .map_err(|e| e.to_ipc_string())
+}
+
+#[tauri::command]
+fn cmd_export_customer_history_pdf(
+    token: String,
+    filter: CustomerHistoryExportFilter,
+    state: tauri::State<AppState>,
+) -> Result<ExportResult, String> {
+    state
+        .with_conn(|conn| {
+            auth::require_session(conn, &token)?;
+            customer_export::export_customer_history_pdf(conn, &filter)
         })
         .map_err(|e| e.to_ipc_string())
 }
@@ -2281,6 +2309,8 @@ pub fn run() {
             cmd_export_customers_pdf,
             cmd_export_transactions_xlsx,
             cmd_export_transactions_pdf,
+            cmd_export_customer_history_xlsx,
+            cmd_export_customer_history_pdf,
             cmd_export_full_json,
             // V1.1 Proposals, Approvals, Audit & Shortcuts
             cmd_list_proposal_batches,

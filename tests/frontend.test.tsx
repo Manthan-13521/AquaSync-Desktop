@@ -1915,4 +1915,90 @@ describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
     await screen.findByText("OUT");
     expect(qc.getQueryData(["sensitive-secret"])).toBeUndefined();
   });
+
+  it("CustomerDetailPage exports complete customer history in PDF and Excel without UI pagination truncation", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_get_customer_detail") {
+        return Promise.resolve({
+          customer: {
+            id: "cust_hist_1",
+            name: "Metro Fan Outlet",
+            phone: "9988776655",
+            businessName: "Metro Electricals",
+            gstNumber: "29ABCDE1234F1Z5",
+            address: "MG Road",
+            totalPurchasePaise: 250000,
+            totalPaidPaise: 100000,
+            currentDuePaise: 150000,
+            createdAt: "2026-10-01",
+            updatedAt: "2026-12-01",
+          },
+          financials: {
+            productSentPaise: 250000,
+            productReceivedPaise: 0,
+            paymentReceivedPaise: 100000,
+            paymentGivenPaise: 0,
+            currentBalancePaise: 150000,
+          },
+        });
+      }
+      if (cmd === "cmd_list_transactions") {
+        return Promise.resolve({
+          data: [],
+          total: 42,
+          page: 1,
+          limit: 25,
+          totalPages: 2,
+        });
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({ items: [], kpis: {}, total: 0, page: 1, limit: 200, totalPages: 1 });
+      }
+      if (cmd === "cmd_export_customer_history_xlsx" || cmd === "cmd_export_customer_history_pdf") {
+        return Promise.resolve({
+          filename: cmd.includes("pdf")
+            ? "aquasync_customer_history_metro.pdf"
+            : "aquasync_customer_history_metro.xlsx",
+          mimeType: cmd.includes("pdf")
+            ? "application/pdf"
+            : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          sizeBytes: 128,
+          dataB64: btoa("%PDF-1.4"),
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    URL.createObjectURL = vi.fn(() => "blob:mock-cust-hist");
+    URL.revokeObjectURL = vi.fn();
+
+    wrap(
+      <Routes>
+        <Route path="/customers/:customerId" element={<CustomerDetailPage />} />
+      </Routes>,
+      "/customers/cust_hist_1",
+    );
+
+    expect(await screen.findByText("Metro Fan Outlet")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Excel" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_export_customer_history_xlsx",
+        expect.objectContaining({
+          filter: { customerId: "cust_hist_1", startDate: undefined, endDate: undefined },
+        }),
+      );
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "PDF" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_export_customer_history_pdf",
+        expect.objectContaining({
+          filter: { customerId: "cust_hist_1", startDate: undefined, endDate: undefined },
+        }),
+      );
+    });
+  });
 });

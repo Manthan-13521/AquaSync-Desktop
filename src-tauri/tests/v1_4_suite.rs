@@ -9,8 +9,8 @@ use aquasync_business_desktop_lib::auth::{
 use aquasync_business_desktop_lib::db::{open_connection, run_migrations, seed_defaults, DbPaths};
 use aquasync_business_desktop_lib::models::*;
 use aquasync_business_desktop_lib::services::{
-    accounting, analytics, cost_analysis, customers, engine, exports, inventory, manufacturing,
-    orders, planning,
+    accounting, analytics, cost_analysis, customer_export, customers, engine, exports, inventory,
+    manufacturing, orders, planning,
 };
 use rusqlite::Connection;
 use std::process::{Command, Stdio};
@@ -124,9 +124,15 @@ fn test_v1_4_cost_analysis_variance_bom_revisions_and_profit_simulator() {
     let blade = make_item(&mut conn, "Blade Set", "BLD-1", "RAW_MATERIAL", 0, 0);
     let fan = make_item(&mut conn, "Ceiling Fan", "FAN-1", "FINISHED_GOOD", 0, 100_000);
 
+    let ist_today = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Kolkata).date_naive();
+    let d1 = (ist_today - chrono::Duration::days(4)).format("%Y-%m-%d").to_string();
+    let d2 = (ist_today - chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+    let d3 = (ist_today - chrono::Duration::days(2)).format("%Y-%m-%d").to_string();
+    let d4 = (ist_today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+
     // Purchase initial batch of raw materials: Motor @ Rs. 400, Blade @ Rs. 150
-    buy_stock(&mut conn, &sup.id, &motor.id, 10_000, 40_000, "2026-11-01", "pur-m-1");
-    buy_stock(&mut conn, &sup.id, &blade.id, 10_000, 15_000, "2026-11-01", "pur-b-1");
+    buy_stock(&mut conn, &sup.id, &motor.id, 10_000, 40_000, &d1, "pur-m-1");
+    buy_stock(&mut conn, &sup.id, &blade.id, 10_000, 15_000, &d1, "pur-b-1");
 
     // Create BOM v1: 1 Motor + 1 Blade + Rs. 50 labour + Rs. 20 overhead = Rs. 620/unit
     let bom = manufacturing::create_bom(
@@ -162,7 +168,7 @@ fn test_v1_4_cost_analysis_variance_bom_revisions_and_profit_simulator() {
         manufacturing::CreateProductionBatchInput {
             bom_id: Some(bom.id.clone()),
             finished_item_id: fan.id.clone(),
-            batch_date: Some("2026-11-02".into()),
+            batch_date: Some(d2),
             planned_qty_milli: 4_000,
             good_qty_milli: Some(4_000),
             wastage_qty_milli: Some(0),
@@ -218,7 +224,7 @@ fn test_v1_4_cost_analysis_variance_bom_revisions_and_profit_simulator() {
             outward_freight_paise: 0,
             paid_amount_paise: 200_000,
             payment_method: Some("cash".into()),
-            date: Some("2026-11-03".into()),
+            date: Some(d3),
             receipt_attachment_id: None,
             idempotency_key: "sale-fan-1".into(),
             notes: "".into(),
@@ -229,8 +235,8 @@ fn test_v1_4_cost_analysis_variance_bom_revisions_and_profit_simulator() {
 
     // Now buy more Motor at higher price (6 pcs @ Rs. 500 => MWA becomes (6*400 + 6*500)/12 = Rs. 450)
     // and Blade at lower price (6 pcs @ Rs. 100 => MWA becomes (6*150 + 6*100)/12 = Rs. 125)
-    buy_stock(&mut conn, &sup.id, &motor.id, 6_000, 50_000, "2026-11-05", "pur-m-2");
-    buy_stock(&mut conn, &sup.id, &blade.id, 6_000, 10_000, "2026-11-05", "pur-b-2");
+    buy_stock(&mut conn, &sup.id, &motor.id, 6_000, 50_000, &d4, "pur-m-2");
+    buy_stock(&mut conn, &sup.id, &blade.id, 6_000, 10_000, &d4, "pur-b-2");
 
     // Edit BOM v2: add 10% scrap on Blade and increase standard labour to Rs. 60
     manufacturing::update_bom(
@@ -1200,4 +1206,472 @@ fn v14_wal_truncate_reclaims_wal_and_txn_code_uses_full_uuid() {
 
     drop(st);
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn test_v1_4_pdf_generation_pagination_gst_and_exports() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+
+    let (_dir, _paths, mut conn, _owner) = setup_v1_4_env();
+    conn.execute(
+        "UPDATE business_profile SET name = 'AquaSync Fan Co', address = 'Plot 12, Industrial Estate', phone = '9876543210', gst_number = '29ABCDE1234F1Z5', gst_registration_type = 'REGULAR_ITC' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+
+    // Seed 50 customers so customer directory PDF paginates across 2 pages
+    let mut cust_id = String::new();
+    for i in 0..50 {
+        let c = customers::create_customer(
+            &mut conn,
+            CreateCustomerInput {
+                name: format!("Customer {:02} (Fan Dealer)", i + 1),
+                phone: Some(format!("90000000{:02}", i)),
+                business_name: None,
+                gst_number: None,
+                address: Some("Bengaluru".into()),
+            },
+        )
+        .unwrap();
+        if i == 0 {
+            cust_id = c.id;
+        }
+    }
+
+    let cust_pdf = exports::export_customers_pdf(
+        &conn,
+        &aquasync_business_desktop_lib::models::CustomerListFilter {
+            has_due: None,
+            search: None,
+            start_date: None,
+            end_date: None,
+            selector: None,
+            page: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    let cust_bytes = BASE64.decode(&cust_pdf.data_b64).unwrap();
+    let cust_text = String::from_utf8_lossy(&cust_bytes);
+    assert!(cust_bytes.starts_with(b"%PDF-1."));
+    assert!(cust_text.trim_end().ends_with("%%EOF"));
+    assert!(cust_text.contains("/Count 2"), "Expected 2-page customer report: {cust_text}");
+    assert!(cust_text.contains("Total Profiles: 50"));
+
+    // Seed 59 invoice line items so Tax Invoice paginates items AND overflows Summary onto Page 3 (y < 78.0)
+    let products: Vec<aquasync_business_desktop_lib::models::InvoiceProductLine> = (0..59)
+        .map(|i| aquasync_business_desktop_lib::models::InvoiceProductLine {
+            desc: format!("Ceiling Fan Model {:02}", i + 1),
+            hsn: "8414".into(),
+            qty_milli: 2_000,
+            rate_paise: 100_000,
+            line_net_paise: None,
+        })
+        .collect();
+
+    let (inv_pdf, inv_rec) = exports::generate_invoice_pdf(
+        &mut conn,
+        aquasync_business_desktop_lib::models::GenerateInvoiceInput {
+            invoice_number: "INV-0001".into(),
+            invoice_date: "2026-12-02".into(),
+            dc_number: "DC-101".into(),
+            order_number: "ORD-202".into(),
+            vehicle_number: "KA01XY9999".into(),
+            waybill_number: "WB-77".into(),
+            customer_id: Some(cust_id.clone()),
+            customer_name: "Customer 01 (Fan Dealer)".into(),
+            customer_business_name: "Alpha Cooling".into(),
+            customer_addr1: "MG Road".into(),
+            customer_addr2: "Bengaluru".into(),
+            customer_gst: "29ZZZZZ9999Z1Z9".into(),
+            bdesc: "Fans & Appliances".into(),
+            cgst_bps: 900,
+            sgst_bps: 900,
+            igst_bps: 0,
+            bank_name: "SBI".into(),
+            bank_branch: "Indiranagar".into(),
+            bank_account: "123456789".into(),
+            bank_ifsc: "SBIN0001234".into(),
+            products,
+        },
+    )
+    .unwrap();
+    assert_eq!(inv_rec.subtotal_paise, 11_800_000);
+    assert_eq!(inv_rec.cgst_paise, 1_062_000);
+    assert_eq!(inv_rec.sgst_paise, 1_062_000);
+    assert_eq!(inv_rec.grand_total_paise, 13_924_000);
+
+    let inv_bytes = BASE64.decode(&inv_pdf.data_b64).unwrap();
+    let inv_text = String::from_utf8_lossy(&inv_bytes);
+    assert!(inv_bytes.starts_with(b"%PDF-1."));
+    assert!(inv_text.trim_end().ends_with("%%EOF"));
+    assert!(inv_text.contains("/Count 3"), "Expected 3-page invoice PDF: {inv_text}");
+    assert!(inv_text.contains("TAX INVOICE"));
+    assert!(inv_text.contains("INV-0001"));
+    assert!(inv_text.contains("CGST (9.00%):"));
+    assert!(inv_text.contains("SGST (9.00%):"));
+    assert!(inv_text.contains("Rs. 1,39,240.00"));
+    assert!(inv_text.contains("Amount in Words:"));
+
+    // Post 50 ledger transactions so statement PDF paginates cleanly
+    let raw = make_item(&mut conn, "Motor Winding", "MOT-PDF", "RAW_MATERIAL", 1_000, 0);
+    let sup = make_party(&mut conn, "Copper Supplier", "SUPPLIER");
+    buy_stock(&mut conn, &sup.id, &raw.id, 100_000, 10_000, "2026-12-01", "pdf-buy-1");
+    conn.execute("UPDATE inventory_items SET current_stock_milli = 200000 WHERE id = ?1", [&raw.id]).unwrap();
+    for i in 0..50 {
+        aquasync_business_desktop_lib::services::ledger::create_sale(
+            &mut conn,
+            aquasync_business_desktop_lib::models::CreateSaleInput {
+                customer_id: cust_id.clone(),
+                sale_type: "sent".into(),
+                items: vec![aquasync_business_desktop_lib::models::TransactionItemDto {
+                    name: "Fan Unit".into(),
+                    qty_milli: 1_000,
+                    price_paise: 100_000,
+                }],
+                transportation_cost_paise: 0,
+                paid_amount_paise: 100_000,
+                date: Some("2026-12-02".into()),
+                receipt_attachment_id: None,
+                idempotency_key: format!("pdf_tx_{i}"),
+            },
+        )
+        .unwrap();
+    }
+    let stmt_pdf = exports::export_transactions_pdf(
+        &conn,
+        &aquasync_business_desktop_lib::models::TransactionFilter {
+            customer_id: None,
+            start_date: None,
+            end_date: None,
+            only_payments: None,
+            category: None,
+            page: None,
+            limit: None,
+        },
+    )
+    .unwrap();
+    let stmt_bytes = BASE64.decode(&stmt_pdf.data_b64).unwrap();
+    let stmt_text = String::from_utf8_lossy(&stmt_bytes);
+    assert!(stmt_bytes.starts_with(b"%PDF-1."));
+    assert!(stmt_text.trim_end().ends_with("%%EOF"));
+    assert!(stmt_text.contains("/Count 2"), "Expected 2-page statement PDF: {stmt_text}");
+
+    // Also verify PDF document streams declare valid A4 page geometry and Type1 fonts
+    assert!(stmt_text.contains("/MediaBox [0 0 595.2756"));
+    assert!(stmt_text.contains(" 841.8898]"));
+    assert!(stmt_text.contains("/BaseFont /Helvetica"));
+    assert!(stmt_text.contains("/BaseFont /Helvetica-Bold"));
+}
+
+#[test]
+fn test_v1_4_customer_complete_history_pdf_and_xlsx() {
+    let (_dir, _paths, mut conn, _owner_id) = setup_v1_4_env();
+
+    let supplier = make_party(&mut conn, "Vendor Raw", "SUPPLIER");
+    let alpha = customers::create_party(
+        &mut conn,
+        CreatePartyInput {
+            name: "Alpha Fan Distributors".into(),
+            phone: Some("9888811111".into()),
+            business_name: Some("Alpha Electricals".into()),
+            gst_number: Some("29ABCDE1234F1Z5".into()),
+            address: Some("42 Market Road, Bengaluru".into()),
+            party_role: Some("CUSTOMER".into()),
+        },
+    )
+    .unwrap();
+    let beta = make_party(&mut conn, "SECRET BETA CUSTOMER DO NOT LEAK", "CUSTOMER");
+
+    let fan = make_item(&mut conn, "High Speed Ceiling Fan", "FAN-HS-1", "FINISHED_GOOD", 5_000, 150_000);
+    buy_stock(&mut conn, &supplier.id, &fan.id, 200_000, 90_000, "2026-09-25", "hist_pur_1");
+
+    // Period 1 (October 2026):
+    // 1) 2026-10-05 Sale: 10 x 1500.00 = Rs 15,000.00, inline paid Rs 2,000.00 (cash) -> due +13,000.00
+    let oct_sale = engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: alpha.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: "High Speed Ceiling Fan".into(),
+                qty_milli: 10_000,
+                price_paise: 150_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 200_000,
+            payment_method: Some("cash".into()),
+            date: Some("2026-10-05".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "hist_oct_sale".into(),
+            notes: "October dispatch".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+
+    // 2) 2026-10-12 Standalone Payment: Rs 3,000.00 (upi) -> due = 10,000.00
+    aquasync_business_desktop_lib::services::ledger::create_payment(
+        &mut conn,
+        CreatePaymentInput {
+            customer_id: alpha.id.clone(),
+            payment_type: "received".into(),
+            payment_method: "upi".into(),
+            amount_paise: 300_000,
+            date: Some("2026-10-12".into()),
+            notes: Some("October UPI settlement".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "hist_oct_pay".into(),
+        },
+    )
+    .unwrap();
+
+    // 3) 2026-10-20 Partial Sales Return: 1 x 1500.00 = Rs 1,500.00 -> end-of-Oct balance = 8,500.00 (850_000 paise)
+    engine::post_sales_return(
+        &mut conn,
+        CreateSalesReturnInput {
+            original_tx_id: oct_sale.tx_id.clone(),
+            return_items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: "High Speed Ceiling Fan".into(),
+                qty_milli: 1_000,
+                price_paise: 150_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }.into()],
+            is_damaged: false,
+            date: Some("2026-10-20".into()),
+            notes: "Returned 1 fan box".into(),
+            idempotency_key: "hist_oct_ret".into(),
+        },
+    )
+    .unwrap();
+
+    // Period 2 (November - December 2026):
+    // 4) Customer Order ORD-1 with Rs 1,000.00 advance, partially dispatched (4 x 1500 = 6000) -> advance applied 1000 -> due += 5000 (13,500.00)
+    let ord1 = orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: alpha.id.clone(),
+            order_date: Some("2026-11-05".into()),
+            expected_delivery_date: Some("2026-11-20".into()),
+            reserve_stock: true,
+            advance_paid_paise: Some(100_000),
+            advance_payment_method: Some("bank".into()),
+            items: vec![orders::OrderItemInput {
+                item_id: Some(fan.id.clone()),
+                name: "High Speed Ceiling Fan".into(),
+                ordered_qty_milli: 8_000,
+                agreed_price_paise: 150_000,
+                hsn_code: Some("84145120".into()),
+            }],
+            notes: Some("Festival order 1".into()),
+            idempotency_key: "hist_ord_1".into(),
+        },
+    )
+    .unwrap();
+    orders::dispatch_order(
+        &mut conn,
+        orders::DispatchOrderInput {
+            order_id: ord1.id.clone(),
+            dispatch_date: Some("2026-11-10".into()),
+            outward_freight_paise: Some(0),
+            paid_on_dispatch_paise: Some(0),
+            payment_method: None,
+            items: vec![orders::DispatchOrderItemInput {
+                order_item_id: ord1.items[0].id.clone(),
+                dispatch_qty_milli: 4_000,
+            }],
+            notes: Some("Partial dispatch 1".into()),
+            idempotency_key: "hist_ord1_disp".into(),
+        },
+    )
+    .unwrap();
+
+    // 5) Separate PENDING order (NOT yet dispatched — must stay separated from posted financials)
+    orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: alpha.id.clone(),
+            order_date: Some("2026-11-25".into()),
+            expected_delivery_date: Some("2026-12-10".into()),
+            reserve_stock: true,
+            advance_paid_paise: None,
+            advance_payment_method: None,
+            items: vec![orders::OrderItemInput {
+                item_id: Some(fan.id.clone()),
+                name: "Pending Export Order Item".into(),
+                ordered_qty_milli: 5_000,
+                agreed_price_paise: 150_000,
+                hsn_code: Some("84145120".into()),
+            }],
+            notes: Some("Future pending commitment".into()),
+            idempotency_key: "hist_ord_pending".into(),
+        },
+    )
+    .unwrap();
+
+    // 6) FREE_SAMPLE non-billable dispatch in Period 2 (0 due impact)
+    engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: alpha.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: "High Speed Ceiling Fan".into(),
+                qty_milli: 1_000,
+                price_paise: 150_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 0,
+            payment_method: None,
+            date: Some("2026-11-18".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "hist_sample".into(),
+            notes: "Showroom sample unit".into(),
+            doc_kind: Some("FREE_SAMPLE".into()),
+        },
+    )
+    .unwrap();
+
+    // 7) Add 30 more small November payments (> 25 UI page limit!) + one Beta transaction (must NOT leak!)
+    for idx in 0..30 {
+        aquasync_business_desktop_lib::services::ledger::create_payment(
+            &mut conn,
+            CreatePaymentInput {
+                customer_id: alpha.id.clone(),
+                payment_type: "received".into(),
+                payment_method: if idx % 2 == 0 { "cash" } else { "bank" }.into(),
+                amount_paise: 10_000, // Rs 100.00 x 30 = Rs 3,000.00 -> final due = 10,500.00 (1,050,000 paise)
+                date: Some("2026-11-28".into()),
+                notes: Some(format!("Installment #{:02}", idx + 1)),
+                receipt_attachment_id: None,
+                idempotency_key: format!("hist_bulk_pay_{idx}"),
+            },
+        )
+        .unwrap();
+    }
+    engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: beta.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fan.id.clone()),
+                name: "BETA_ONLY_PRODUCT_XYZ".into(),
+                qty_milli: 2_000,
+                price_paise: 150_000,
+                discount_paise: 0,
+                hsn_code: "".into(),
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 0,
+            payment_method: None,
+            date: Some("2026-11-15".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "beta_sale_1".into(),
+            notes: "BETA SECRET SALE".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+
+    assert_gl_balanced(&conn);
+    let detail_before = customers::get_customer_detail(&conn, &alpha.id).unwrap();
+    assert_eq!(detail_before.financials.current_balance_paise, 1_050_000);
+    conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+    // Lifetime PDF & XLSX (all >35 entries, not truncated at 25!)
+    let life_pdf = customer_export::export_customer_history_pdf(
+        &conn,
+        &CustomerHistoryExportFilter {
+            customer_id: alpha.id.clone(),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+    let life_xlsx = customer_export::export_customer_history_xlsx(
+        &conn,
+        &CustomerHistoryExportFilter {
+            customer_id: alpha.id.clone(),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+
+    use base64::Engine as _;
+    let life_pdf_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&life_pdf.data_b64)
+        .unwrap();
+    let life_pdf_text = String::from_utf8_lossy(&life_pdf_bytes);
+    assert!(life_pdf_bytes.starts_with(b"%PDF-1."));
+    assert!(life_pdf_text.trim_end().ends_with("%%EOF"));
+    assert!(life_pdf_text.contains("Alpha Fan Distributors"));
+    assert!(life_pdf_text.contains("29ABCDE1234F1Z5"));
+    assert!(life_pdf_text.contains("36 posted entries"));
+    assert!(life_pdf_text.contains("Installment #30"));
+    assert!(life_pdf_text.contains("High Speed Ceiling Fan"));
+    assert!(life_pdf_text.contains("Pending Export Order Item"));
+    assert!(life_pdf_text.contains("Non-Posted Commitments"));
+    assert!(life_pdf_text.contains("FREE SAMPLE"));
+    assert!(life_pdf_text.contains("Opening Balance: Rs. 0.00"));
+    assert!(life_pdf_text.contains("Closing Balance: Rs. 10,500.00 (Receivable)"));
+    assert!(!life_pdf_text.contains("/Count 1\n"));
+    assert!(!life_pdf_text.contains("SECRET BETA CUSTOMER"));
+    assert!(!life_pdf_text.contains("BETA_ONLY_PRODUCT_XYZ"));
+
+    let life_xlsx_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&life_xlsx.data_b64)
+        .unwrap();
+    assert!(life_xlsx_bytes.starts_with(b"PK\x03\x04"));
+
+    // Custom Date Range PDF (2026-11-01 to 2026-12-02) must show exact Oct closing as Nov Opening Balance (Rs. 8,500.00)
+    let nov_pdf = customer_export::export_customer_history_pdf(
+        &conn,
+        &CustomerHistoryExportFilter {
+            customer_id: alpha.id.clone(),
+            start_date: Some("2026-11-01".into()),
+            end_date: Some("2026-12-02".into()),
+        },
+    )
+    .unwrap();
+    let nov_pdf_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&nov_pdf.data_b64)
+        .unwrap();
+    let nov_pdf_text = String::from_utf8_lossy(&nov_pdf_bytes);
+    assert!(nov_pdf_text.contains("Opening Balance: Rs. 8,500.00"));
+    assert!(nov_pdf_text.contains("Closing Balance: Rs. 10,500.00 (Receivable)"));
+    let nov_xlsx = customer_export::export_customer_history_xlsx(
+        &conn,
+        &CustomerHistoryExportFilter {
+            customer_id: alpha.id.clone(),
+            start_date: Some("2026-11-01".into()),
+            end_date: Some("2026-12-02".into()),
+        },
+    )
+    .unwrap();
+    let nov_xlsx_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&nov_xlsx.data_b64)
+        .unwrap();
+    assert!(nov_xlsx_bytes.starts_with(b"PK\x03\x04"));
+    assert!(!nov_pdf_text.contains("October dispatch"));
+    assert!(nov_pdf_text.contains("Pending Export Order Item"));
+    assert!(!nov_pdf_text.contains("SECRET BETA CUSTOMER"));
+
+    // Verify exporting succeeded under SQLite read-only mode without modifying business data
+    conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
+    let detail_after = customers::get_customer_detail(&conn, &alpha.id).unwrap();
+    assert_eq!(
+        detail_after.financials.current_balance_paise,
+        detail_before.financials.current_balance_paise
+    );
+    assert_gl_balanced(&conn);
 }

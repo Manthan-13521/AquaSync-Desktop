@@ -308,6 +308,12 @@ export interface TransactionFilter {
   limit?: number;
 }
 
+export interface CustomerHistoryExportFilter {
+  customerId: string;
+  startDate?: string;
+  endDate?: string;
+}
+
 export interface PaymentSummaryStats {
   totalReceiptsPaise: number;
   totalDisbursementsPaise: number;
@@ -953,6 +959,10 @@ export const ipc = {
     authedInvoke<ExportResult>("cmd_export_transactions_xlsx", { filter }),
   exportTransactionsPdf: (filter: TransactionFilter) =>
     authedInvoke<ExportResult>("cmd_export_transactions_pdf", { filter }),
+  exportCustomerHistoryXlsx: (filter: CustomerHistoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_customer_history_xlsx", { filter }),
+  exportCustomerHistoryPdf: (filter: CustomerHistoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_customer_history_pdf", { filter }),
   exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),
 
   // V1.1 / V1.2 Proposals, Owner Approvals, Audit, Agent Sessions & Shortcuts

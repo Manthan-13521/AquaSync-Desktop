@@ -3601,7 +3601,7 @@ pub fn generated_cli_schema_json() -> serde_json::Value {
     serde_json::json!({
         "schemaVersion": "1.4.0",
         "appVersion": "1.4.0",
-        "databaseTargetSchemaVersion": 8,
+        "databaseTargetSchemaVersion": crate::db::SCHEMA_VERSION,
         "permittedOperations": PERMITTED_OPERATION_TYPES,
         "prohibitedOperationPrefixes": PROHIBITED_OP_PREFIXES,
         "securityModel": {

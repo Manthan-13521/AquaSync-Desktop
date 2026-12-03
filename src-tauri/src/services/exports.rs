@@ -1,7 +1,7 @@
 //! Exports & Invoices service — Streaming XLSX, PDF statements, GST Tax Invoice PDF & persistence.
 //!
 //! Avoids loading arbitrary 10k-row tables via intermediate structs where streaming applies,
-//! uses `printpdf` with `Mm(f32)` and plain ASCII INR formatting (`Rs. `), and `rust_xlsxwriter`.
+//! uses pure write-only `pdf-writer` with `Mm(f32)` coordinates and plain ASCII INR formatting (`Rs. `), and `rust_xlsxwriter`.
 
 use crate::error::{AppError, AppResult};
 use crate::models::{
@@ -15,9 +15,9 @@ use crate::services::{
     calc_line_amount_paise, calc_tax_paise, format_indian_integer, format_inr_plain,
     number_to_words_indian,
 };
+use crate::services::pdf::{PdfDoc, PdfFont, PdfLayer};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::Utc;
-use printpdf::{Color, IndirectFontRef, Line, Mm, PdfDocument, PdfLayerReference, Point, Rgb};
 use rusqlite::{params, Connection, OptionalExtension};
 use rust_xlsxwriter::{Format, Workbook, XlsxError};
 
@@ -107,42 +107,32 @@ pub fn export_customers_pdf(
     let biz = get_business_profile(conn)?;
     let (where_sql, bind_vals) = build_customer_where_clause(filter)?;
 
-    let (doc, p1, l1) = PdfDocument::new(
-        "Customers Report",
-        Mm(210.0),
-        Mm(297.0),
-        "Customers",
-    );
-    let font_reg = doc
-        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-    let font_bold = doc
-        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-
-    let mut cur_layer = doc.get_page(p1).get_layer(l1);
-    write_text(&cur_layer, &font_bold, 15.0, 14.0, 280.0, &biz.name);
+    let mut doc = PdfDoc::new("Customers Report");
+    let mut cur_layer = PdfLayer::new();
+    let font_reg = PdfFont::Regular;
+    let font_bold = PdfFont::Bold;
+    write_text(&mut cur_layer, font_bold, 15.0, 14.0, 280.0, &biz.name);
     write_text(
-        &cur_layer,
-        &font_bold,
+        &mut cur_layer,
+        font_bold,
         11.0,
         14.0,
         272.0,
         "Customers Directory & Balance Summary",
     );
-    draw_line(&cur_layer, 12.0, 267.0, 198.0, 267.0);
+    draw_line(&mut cur_layer, 12.0, 267.0, 198.0, 267.0);
 
-    let draw_hdr = |layer: &PdfLayerReference, y: f32| {
-        write_text(layer, &font_bold, 8.5, 14.0, y, "Customer");
-        write_text(layer, &font_bold, 8.5, 68.0, y, "Phone");
-        write_text(layer, &font_bold, 8.5, 100.0, y, "Purchase");
-        write_text(layer, &font_bold, 8.5, 134.0, y, "Paid");
-        write_text(layer, &font_bold, 8.5, 168.0, y, "Due Balance");
+    let draw_hdr = |layer: &mut PdfLayer, y: f32| {
+        write_text(layer, font_bold, 8.5, 14.0, y, "Customer");
+        write_text(layer, font_bold, 8.5, 68.0, y, "Phone");
+        write_text(layer, font_bold, 8.5, 100.0, y, "Purchase");
+        write_text(layer, font_bold, 8.5, 134.0, y, "Paid");
+        write_text(layer, font_bold, 8.5, 168.0, y, "Due Balance");
         draw_line(layer, 12.0, y - 2.0, 198.0, y - 2.0);
     };
 
     let mut y = 260.0f32;
-    draw_hdr(&cur_layer, y);
+    draw_hdr(&mut cur_layer, y);
     y -= 7.0;
 
     let sql = format!(
@@ -156,10 +146,9 @@ pub fn export_customers_pdf(
 
     while let Some(r) = rows.next()? {
         if y < 24.0 {
-            let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Cont");
-            cur_layer = doc.get_page(new_p).get_layer(new_l);
+            cur_layer = doc.finish_page_and_next(cur_layer);
             y = 280.0;
-            draw_hdr(&cur_layer, y);
+            draw_hdr(&mut cur_layer, y);
             y -= 7.0;
         }
         let name: String = r.get(0)?;
@@ -173,33 +162,30 @@ pub fn export_customers_pdf(
         count += 1;
 
         let short_name: String = name.chars().take(28).collect();
-        write_text(&cur_layer, &font_reg, 8.0, 14.0, y, &short_name);
-        write_text(&cur_layer, &font_reg, 8.0, 68.0, y, &phone);
-        write_text(&cur_layer, &font_reg, 8.0, 100.0, y, &format_inr_plain(purch));
-        write_text(&cur_layer, &font_reg, 8.0, 134.0, y, &format_inr_plain(paid));
-        write_text(&cur_layer, &font_bold, 8.0, 168.0, y, &format_inr_plain(due));
+        write_text(&mut cur_layer, font_reg, 8.0, 14.0, y, &short_name);
+        write_text(&mut cur_layer, font_reg, 8.0, 68.0, y, &phone);
+        write_text(&mut cur_layer, font_reg, 8.0, 100.0, y, &format_inr_plain(purch));
+        write_text(&mut cur_layer, font_reg, 8.0, 134.0, y, &format_inr_plain(paid));
+        write_text(&mut cur_layer, font_bold, 8.0, 168.0, y, &format_inr_plain(due));
         y -= 5.5;
     }
 
     if y < 24.0 {
-        let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Summary");
-        cur_layer = doc.get_page(new_p).get_layer(new_l);
+        cur_layer = doc.finish_page_and_next(cur_layer);
         y = 275.0;
     }
-    draw_line(&cur_layer, 12.0, y, 198.0, y);
+    draw_line(&mut cur_layer, 12.0, y, 198.0, y);
     y -= 6.0;
     write_text(
-        &cur_layer,
-        &font_bold,
+        &mut cur_layer,
+        font_bold,
         9.0,
         14.0,
         y,
         &format!("Total Profiles: {}  |  Net Due: {}", count, format_inr_plain(total_due_sum)),
     );
 
-    let bytes = doc
-        .save_to_bytes()
-        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    let bytes = doc.finish(cur_layer);
     Ok(to_export_result(
         "aquasync_customers.pdf".into(),
         "application/pdf",
@@ -317,24 +303,14 @@ pub fn export_transactions_pdf(
         _ => None,
     };
 
-    let (doc, p1, l1) = PdfDocument::new(
-        "Account Statement",
-        Mm(210.0),
-        Mm(297.0),
-        "Statement",
-    );
-    let font_reg = doc
-        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-    let font_bold = doc
-        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-
-    let mut cur_layer = doc.get_page(p1).get_layer(l1);
-    write_text(&cur_layer, &font_bold, 15.0, 15.0, 280.0, &biz.name);
+    let mut doc = PdfDoc::new("Account Statement");
+    let mut cur_layer = PdfLayer::new();
+    let font_reg = PdfFont::Regular;
+    let font_bold = PdfFont::Bold;
+    write_text(&mut cur_layer, font_bold, 15.0, 15.0, 280.0, &biz.name);
     write_text(
-        &cur_layer,
-        &font_bold,
+        &mut cur_layer,
+        font_bold,
         11.0,
         15.0,
         272.0,
@@ -346,19 +322,19 @@ pub fn export_transactions_pdf(
                 .unwrap_or_default()
         ),
     );
-    draw_line(&cur_layer, 12.0, 267.0, 198.0, 267.0);
+    draw_line(&mut cur_layer, 12.0, 267.0, 198.0, 267.0);
 
-    let draw_table_header = |layer: &PdfLayerReference, y: f32| {
-        write_text(layer, &font_bold, 8.5, 14.0, y, "Date");
-        write_text(layer, &font_bold, 8.5, 36.0, y, "Customer / Particulars");
-        write_text(layer, &font_bold, 8.5, 112.0, y, "Category");
-        write_text(layer, &font_bold, 8.5, 140.0, y, "Amount");
-        write_text(layer, &font_bold, 8.5, 172.0, y, "Paid");
+    let draw_table_header = |layer: &mut PdfLayer, y: f32| {
+        write_text(layer, font_bold, 8.5, 14.0, y, "Date");
+        write_text(layer, font_bold, 8.5, 36.0, y, "Customer / Particulars");
+        write_text(layer, font_bold, 8.5, 112.0, y, "Category");
+        write_text(layer, font_bold, 8.5, 140.0, y, "Amount");
+        write_text(layer, font_bold, 8.5, 172.0, y, "Paid");
         draw_line(layer, 12.0, y - 2.0, 198.0, y - 2.0);
     };
 
     let mut y = 260.0f32;
-    draw_table_header(&cur_layer, y);
+    draw_table_header(&mut cur_layer, y);
     y -= 7.0;
 
     let sql = format!(
@@ -372,10 +348,9 @@ pub fn export_transactions_pdf(
     let mut rows = stmt.query(rusqlite::params_from_iter(bind_vals.iter()))?;
     while let Some(r) = rows.next()? {
         if y < 22.0 {
-            let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Cont");
-            cur_layer = doc.get_page(new_p).get_layer(new_l);
+            cur_layer = doc.finish_page_and_next(cur_layer);
             y = 280.0;
-            draw_table_header(&cur_layer, y);
+            draw_table_header(&mut cur_layer, y);
             y -= 7.0;
         }
         let date: String = r.get(0)?;
@@ -386,24 +361,22 @@ pub fn export_transactions_pdf(
         let paid: i64 = r.get(5)?;
 
         let label: String = cname.chars().take(34).collect();
-        write_text(&cur_layer, &font_reg, 8.0, 14.0, y, &date);
-        write_text(&cur_layer, &font_reg, 8.0, 36.0, y, &label);
+        write_text(&mut cur_layer, font_reg, 8.0, 14.0, y, &date);
+        write_text(&mut cur_layer, font_reg, 8.0, 36.0, y, &label);
         write_text(
-            &cur_layer,
-            &font_reg,
+            &mut cur_layer,
+            font_reg,
             8.0,
             112.0,
             y,
             &format!("{} ({})", cat, ttype),
         );
-        write_text(&cur_layer, &font_reg, 8.0, 140.0, y, &format_inr_plain(amt));
-        write_text(&cur_layer, &font_reg, 8.0, 172.0, y, &format_inr_plain(paid));
+        write_text(&mut cur_layer, font_reg, 8.0, 140.0, y, &format_inr_plain(amt));
+        write_text(&mut cur_layer, font_reg, 8.0, 172.0, y, &format_inr_plain(paid));
         y -= 5.5;
     }
 
-    let bytes = doc
-        .save_to_bytes()
-        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    let bytes = doc.finish(cur_layer);
     Ok(to_export_result(
         "aquasync_statement.pdf".into(),
         "application/pdf",
@@ -612,65 +585,56 @@ fn generate_invoice_pdf_internal(
         .and_then(|v| v.checked_add(igst_paise))
         .ok_or_else(|| AppError::Validation("Invoice grand total overflow".into()))?;
 
-    let (doc, page1, layer1) = PdfDocument::new(
-        format!("Tax Invoice {}", input.invoice_number),
-        Mm(210.0),
-        Mm(297.0),
-        "Invoice",
-    );
-    let mut layer = doc.get_page(page1).get_layer(layer1);
-    let font_reg = doc
-        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-    let font_bold = doc
-        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+    let mut doc = PdfDoc::new(format!("Tax Invoice {}", input.invoice_number));
+    let mut layer = PdfLayer::new();
+    let font_reg = PdfFont::Regular;
+    let font_bold = PdfFont::Bold;
 
     // Header
-    write_text(&layer, &font_bold, 16.0, 14.0, 280.0, &biz.name);
+    write_text(&mut layer, font_bold, 16.0, 14.0, 280.0, &biz.name);
     if !input.bdesc.trim().is_empty() {
-        write_text(&layer, &font_reg, 9.0, 14.0, 274.0, &input.bdesc);
+        write_text(&mut layer, font_reg, 9.0, 14.0, 274.0, &input.bdesc);
     } else if !biz.invoice_description.is_empty() {
-        write_text(&layer, &font_reg, 9.0, 14.0, 274.0, &biz.invoice_description);
+        write_text(&mut layer, font_reg, 9.0, 14.0, 274.0, &biz.invoice_description);
     }
-    write_text(&layer, &font_reg, 8.5, 14.0, 269.0, &biz.address);
+    write_text(&mut layer, font_reg, 8.5, 14.0, 269.0, &biz.address);
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         8.5,
         14.0,
         264.0,
         &format!("Ph: {}  |  GSTIN: {}", biz.phone, biz.gst_number),
     );
 
-    write_text(&layer, &font_bold, 13.0, 150.0, 280.0, "TAX INVOICE");
+    write_text(&mut layer, font_bold, 13.0, 150.0, 280.0, "TAX INVOICE");
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         9.0,
         140.0,
         273.0,
         &format!("Invoice No: {}", input.invoice_number),
     );
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         9.0,
         140.0,
         268.0,
         &format!("Date: {}", input.invoice_date),
     );
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         8.5,
         140.0,
         263.0,
         &format!("DC: {}  |  Order: {}", input.dc_number, input.order_number),
     );
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         8.5,
         140.0,
         258.0,
@@ -680,22 +644,22 @@ fn generate_invoice_pdf_internal(
         ),
     );
 
-    draw_line(&layer, 12.0, 253.0, 198.0, 253.0);
+    draw_line(&mut layer, 12.0, 253.0, 198.0, 253.0);
 
     // Bill To
-    write_text(&layer, &font_bold, 9.5, 14.0, 247.0, "Bill To:");
+    write_text(&mut layer, font_bold, 9.5, 14.0, 247.0, "Bill To:");
     let bill_title = if input.customer_business_name.trim().is_empty() {
         input.customer_name.clone()
     } else {
         format!("{} ({})", input.customer_business_name, input.customer_name)
     };
-    write_text(&layer, &font_bold, 9.5, 14.0, 242.0, &bill_title);
-    write_text(&layer, &font_reg, 8.5, 14.0, 237.0, &input.customer_addr1);
-    write_text(&layer, &font_reg, 8.5, 14.0, 232.0, &input.customer_addr2);
+    write_text(&mut layer, font_bold, 9.5, 14.0, 242.0, &bill_title);
+    write_text(&mut layer, font_reg, 8.5, 14.0, 237.0, &input.customer_addr1);
+    write_text(&mut layer, font_reg, 8.5, 14.0, 232.0, &input.customer_addr2);
     if !input.customer_gst.trim().is_empty() {
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             14.0,
             227.0,
@@ -703,57 +667,56 @@ fn generate_invoice_pdf_internal(
         );
     }
 
-    let draw_table_hdr = |l: &PdfLayerReference, hdr_top: f32| {
+    let draw_table_hdr = |l: &mut PdfLayer, hdr_top: f32| {
         draw_line(l, 12.0, hdr_top, 198.0, hdr_top);
-        write_text(l, &font_bold, 8.5, 14.0, hdr_top - 5.0, "#");
-        write_text(l, &font_bold, 8.5, 22.0, hdr_top - 5.0, "Description");
-        write_text(l, &font_bold, 8.5, 98.0, hdr_top - 5.0, "HSN");
-        write_text(l, &font_bold, 8.5, 120.0, hdr_top - 5.0, "Qty");
-        write_text(l, &font_bold, 8.5, 142.0, hdr_top - 5.0, "Rate");
-        write_text(l, &font_bold, 8.5, 168.0, hdr_top - 5.0, "Amount");
+        write_text(l, font_bold, 8.5, 14.0, hdr_top - 5.0, "#");
+        write_text(l, font_bold, 8.5, 22.0, hdr_top - 5.0, "Description");
+        write_text(l, font_bold, 8.5, 98.0, hdr_top - 5.0, "HSN");
+        write_text(l, font_bold, 8.5, 120.0, hdr_top - 5.0, "Qty");
+        write_text(l, font_bold, 8.5, 142.0, hdr_top - 5.0, "Rate");
+        write_text(l, font_bold, 8.5, 168.0, hdr_top - 5.0, "Amount");
         draw_line(l, 12.0, hdr_top - 7.5, 198.0, hdr_top - 7.5);
     };
 
     let top = 219.0f32;
-    draw_table_hdr(&layer, top);
+    draw_table_hdr(&mut layer, top);
 
     let mut y = top - 13.0;
     for (idx, (line, amt)) in input.products.iter().zip(line_subtotals.iter()).enumerate() {
         if y < 52.0 {
-            let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Invoice Cont.");
-            layer = doc.get_page(new_p).get_layer(new_l);
-            draw_table_hdr(&layer, 280.0);
+            layer = doc.finish_page_and_next(layer);
+            draw_table_hdr(&mut layer, 280.0);
             y = 267.0;
         }
-        write_text(&layer, &font_reg, 8.5, 14.0, y, &format!("{}", idx + 1));
+        write_text(&mut layer, font_reg, 8.5, 14.0, y, &format!("{}", idx + 1));
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             22.0,
             y,
             &line.desc.chars().take(42).collect::<String>(),
         );
-        write_text(&layer, &font_reg, 8.5, 98.0, y, &line.hsn);
+        write_text(&mut layer, font_reg, 8.5, 98.0, y, &line.hsn);
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             120.0,
             y,
             &format!("{:.3}", line.qty_milli as f64 / 1000.0),
         );
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             142.0,
             y,
             &format!("{:.2}", line.rate_paise as f64 / 100.0),
         );
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             168.0,
             y,
@@ -767,61 +730,60 @@ fn generate_invoice_pdf_internal(
     }
 
     if y < 78.0 {
-        let (new_p, new_l) = doc.add_page(Mm(210.0), Mm(297.0), "Invoice Summary");
-        layer = doc.get_page(new_p).get_layer(new_l);
+        layer = doc.finish_page_and_next(layer);
         y = 270.0;
     }
 
-    draw_line(&layer, 12.0, y, 198.0, y);
+    draw_line(&mut layer, 12.0, y, 198.0, y);
     y -= 7.0;
 
     // Tax & Totals
-    write_text(&layer, &font_bold, 9.0, 132.0, y, "Subtotal:");
-    write_text(&layer, &font_reg, 9.0, 165.0, y, &format_inr_plain(subtotal_paise));
+    write_text(&mut layer, font_bold, 9.0, 132.0, y, "Subtotal:");
+    write_text(&mut layer, font_reg, 9.0, 165.0, y, &format_inr_plain(subtotal_paise));
     y -= 5.5;
     if cgst_paise > 0 {
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             132.0,
             y,
             &format!("CGST ({:.2}%):", input.cgst_bps as f64 / 100.0),
         );
-        write_text(&layer, &font_reg, 8.5, 165.0, y, &format_inr_plain(cgst_paise));
+        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(cgst_paise));
         y -= 5.0;
     }
     if sgst_paise > 0 {
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             132.0,
             y,
             &format!("SGST ({:.2}%):", input.sgst_bps as f64 / 100.0),
         );
-        write_text(&layer, &font_reg, 8.5, 165.0, y, &format_inr_plain(sgst_paise));
+        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(sgst_paise));
         y -= 5.0;
     }
     if igst_paise > 0 {
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.5,
             132.0,
             y,
             &format!("IGST ({:.2}%):", input.igst_bps as f64 / 100.0),
         );
-        write_text(&layer, &font_reg, 8.5, 165.0, y, &format_inr_plain(igst_paise));
+        write_text(&mut layer, font_reg, 8.5, 165.0, y, &format_inr_plain(igst_paise));
         y -= 5.0;
     }
 
-    draw_line(&layer, 130.0, y + 1.0, 198.0, y + 1.0);
+    draw_line(&mut layer, 130.0, y + 1.0, 198.0, y + 1.0);
     y -= 4.5;
-    write_text(&layer, &font_bold, 10.5, 132.0, y, "Grand Total:");
+    write_text(&mut layer, font_bold, 10.5, 132.0, y, "Grand Total:");
     write_text(
-        &layer,
-        &font_bold,
+        &mut layer,
+        font_bold,
         10.5,
         165.0,
         y,
@@ -831,8 +793,8 @@ fn generate_invoice_pdf_internal(
 
     let words = number_to_words_indian(grand_total_paise);
     write_text(
-        &layer,
-        &font_bold,
+        &mut layer,
+        font_bold,
         8.5,
         14.0,
         y,
@@ -840,29 +802,27 @@ fn generate_invoice_pdf_internal(
     );
 
     // Bank & Signatory footer
-    write_text(&layer, &font_bold, 8.5, 14.0, 38.0, "Bank Details:");
+    write_text(&mut layer, font_bold, 8.5, 14.0, 38.0, "Bank Details:");
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         8.0,
         14.0,
         33.0,
         &format!("Bank: {} ({})", input.bank_name, input.bank_branch),
     );
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         8.0,
         14.0,
         28.0,
         &format!("A/C: {}  |  IFSC: {}", input.bank_account, input.bank_ifsc),
     );
-    write_text(&layer, &font_bold, 9.0, 142.0, 33.0, &format!("For {}", biz.name));
-    write_text(&layer, &font_reg, 8.5, 142.0, 22.0, "Authorised Signatory");
+    write_text(&mut layer, font_bold, 9.0, 142.0, 33.0, &format!("For {}", biz.name));
+    write_text(&mut layer, font_reg, 8.5, 142.0, 22.0, "Authorised Signatory");
 
-    let pdf_bytes = doc
-        .save_to_bytes()
-        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    let pdf_bytes = doc.finish(layer);
 
     let id = uuid::Uuid::new_v4().to_string();
     let now_str = Utc::now().to_rfc3339();
@@ -1007,41 +967,12 @@ pub fn list_invoices(conn: &Connection, limit: i64) -> AppResult<Vec<InvoiceReco
     Ok(rows)
 }
 
-fn sanitize_pdf_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '₹' => out.push_str("Rs. "),
-            '–' | '—' | '−' => out.push('-'),
-            '‘' | '’' => out.push('\''),
-            '“' | '”' => out.push('"'),
-            '•' | '·' => out.push('*'),
-            '…' => out.push_str("..."),
-            '\r' | '\n' | '\t' => out.push(' '),
-            c if c.is_ascii() && !c.is_control() => out.push(c),
-            // Printable WinAnsi / Latin-1 supplement characters (0xA0..=0xFF)
-            c if ('\u{00A0}'..='\u{00FF}').contains(&c) => out.push(c),
-            _ => out.push('?'),
-        }
-    }
-    out
+fn write_text(layer: &mut PdfLayer, font: PdfFont, size: f32, x: f32, y: f32, text: &str) {
+    layer.write_text(font, size, x, y, text);
 }
 
-fn write_text(layer: &PdfLayerReference, font: &IndirectFontRef, size: f32, x: f32, y: f32, text: &str) {
-    let safe = sanitize_pdf_text(text);
-    layer.use_text(safe, size, Mm(x), Mm(y), font);
-}
-
-fn draw_line(layer: &PdfLayerReference, x1: f32, y1: f32, x2: f32, y2: f32) {
-    let line = Line {
-        points: vec![
-            (Point::new(Mm(x1), Mm(y1)), false),
-            (Point::new(Mm(x2), Mm(y2)), false),
-        ],
-        is_closed: false,
-    };
-    layer.set_outline_color(Color::Rgb(Rgb::new(0.2, 0.2, 0.2, None)));
-    layer.add_line(line);
+fn draw_line(layer: &mut PdfLayer, x1: f32, y1: f32, x2: f32, y2: f32) {
+    layer.draw_line(x1, y1, x2, y2);
 }
 
 pub fn export_full_json(conn: &Connection) -> AppResult<ExportResult> {
@@ -1197,24 +1128,15 @@ pub fn export_purchase_plan_xlsx(
 pub fn export_purchase_plan_pdf(
     plan: &crate::services::planning::PlanningResult,
 ) -> AppResult<ExportResult> {
-    let (doc, page1, layer1) = PdfDocument::new(
-        "AquaSync Purchase Plan",
-        Mm(210.0),
-        Mm(297.0),
-        "Purchase Plan",
-    );
-    let mut layer = doc.get_page(page1).get_layer(layer1);
-    let font_reg = doc
-        .add_builtin_font(printpdf::BuiltinFont::Helvetica)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
-    let font_bold = doc
-        .add_builtin_font(printpdf::BuiltinFont::HelveticaBold)
-        .map_err(|e| AppError::Internal(format!("PDF font error: {e}")))?;
+    let mut doc = PdfDoc::new("AquaSync Purchase Plan");
+    let mut layer = PdfLayer::new();
+    let font_reg = PdfFont::Regular;
+    let font_bold = PdfFont::Bold;
 
-    write_text(&layer, &font_bold, 14.0, 14.0, 282.0, "AquaSync Purchase & Material Plan");
+    write_text(&mut layer, font_bold, 14.0, 14.0, 282.0, "AquaSync Purchase & Material Plan");
     write_text(
-        &layer,
-        &font_reg,
+        &mut layer,
+        font_reg,
         9.0,
         14.0,
         275.0,
@@ -1225,11 +1147,11 @@ pub fn export_purchase_plan_pdf(
         ),
     );
     let mut y = 264.0f32;
-    write_text(&layer, &font_bold, 8.5, 14.0, y, "Material");
-    write_text(&layer, &font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
-    write_text(&layer, &font_bold, 8.5, 122.0, y, "Buy Qty");
-    write_text(&layer, &font_bold, 8.5, 148.0, y, "Est. Cost");
-    write_text(&layer, &font_bold, 8.5, 180.0, y, "Urgency");
+    write_text(&mut layer, font_bold, 8.5, 14.0, y, "Material");
+    write_text(&mut layer, font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
+    write_text(&mut layer, font_bold, 8.5, 122.0, y, "Buy Qty");
+    write_text(&mut layer, font_bold, 8.5, 148.0, y, "Est. Cost");
+    write_text(&mut layer, font_bold, 8.5, 180.0, y, "Urgency");
     y -= 6.0;
 
     for row in &plan.purchase_suggestions {
@@ -1237,20 +1159,19 @@ pub fn export_purchase_plan_pdf(
             continue;
         }
         if y < 20.0 {
-            let (p, l) = doc.add_page(Mm(210.0), Mm(297.0), "Purchase Plan");
-            layer = doc.get_page(p).get_layer(l);
+            layer = doc.finish_page_and_next(layer);
             y = 280.0;
-            write_text(&layer, &font_bold, 8.5, 14.0, y, "Material");
-            write_text(&layer, &font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
-            write_text(&layer, &font_bold, 8.5, 122.0, y, "Buy Qty");
-            write_text(&layer, &font_bold, 8.5, 148.0, y, "Est. Cost");
-            write_text(&layer, &font_bold, 8.5, 180.0, y, "Urgency");
+            write_text(&mut layer, font_bold, 8.5, 14.0, y, "Material");
+            write_text(&mut layer, font_bold, 8.5, 75.0, y, "Req / Avail / Inc");
+            write_text(&mut layer, font_bold, 8.5, 122.0, y, "Buy Qty");
+            write_text(&mut layer, font_bold, 8.5, 148.0, y, "Est. Cost");
+            write_text(&mut layer, font_bold, 8.5, 180.0, y, "Urgency");
             y -= 6.0;
         }
-        write_text(&layer, &font_reg, 8.0, 14.0, y, &row.item_name.chars().take(28).collect::<String>());
+        write_text(&mut layer, font_reg, 8.0, 14.0, y, &row.item_name.chars().take(28).collect::<String>());
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.0,
             75.0,
             y,
@@ -1262,21 +1183,19 @@ pub fn export_purchase_plan_pdf(
             ),
         );
         write_text(
-            &layer,
-            &font_reg,
+            &mut layer,
+            font_reg,
             8.0,
             122.0,
             y,
             &format!("{:.2} {}", row.suggested_purchase_qty_milli as f64 / 1000.0, row.unit),
         );
-        write_text(&layer, &font_reg, 8.0, 148.0, y, &format_inr_plain(row.estimated_purchase_cost_paise));
-        write_text(&layer, &font_reg, 8.0, 180.0, y, &row.urgency);
+        write_text(&mut layer, font_reg, 8.0, 148.0, y, &format_inr_plain(row.estimated_purchase_cost_paise));
+        write_text(&mut layer, font_reg, 8.0, 180.0, y, &row.urgency);
         y -= 5.5;
     }
 
-    let bytes = doc
-        .save_to_bytes()
-        .map_err(|e| AppError::Internal(format!("PDF save failed: {e}")))?;
+    let bytes = doc.finish(layer);
     Ok(to_export_result(
         format!("aquasync_purchase_plan_{}.pdf", Utc::now().format("%Y%m%d_%H%M%S")),
         "application/pdf",

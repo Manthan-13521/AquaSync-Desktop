@@ -973,6 +973,14 @@ pub struct InvoiceRecord {
     pub stock_handled_by_sale: bool,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerHistoryExportFilter {
+    pub customer_id: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {

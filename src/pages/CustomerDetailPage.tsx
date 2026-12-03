@@ -57,6 +57,7 @@ export function CustomerDetailPage() {
 
   const [viewAttachmentId, setViewAttachmentId] = useState<string | null>(null);
   const [uploadingTxId, setUploadingTxId] = useState<string | null>(null);
+  const [exporting, setExporting] = useState<"xlsx" | "pdf" | null>(null);
 
   // Edit profile modal
   const [showEdit, setShowEdit] = useState(false);
@@ -252,15 +253,28 @@ export function CustomerDetailPage() {
   };
 
   const handleExport = async (kind: "xlsx" | "pdf") => {
+    if (exporting || !customerId) return;
+    setExporting(kind);
     try {
+      const exportFilter = {
+        customerId,
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
+      };
       const res =
         kind === "xlsx"
-          ? await ipc.exportTransactionsXlsx(txFilter)
-          : await ipc.exportTransactionsPdf(txFilter);
+          ? await ipc.exportCustomerHistoryXlsx(exportFilter)
+          : await ipc.exportCustomerHistoryPdf(exportFilter);
       downloadExportResult(res);
-      toast.success(`Exported ${res.filename}`);
+      toast.success(
+        onlyPayments
+          ? `Exported complete customer history (${res.filename})`
+          : `Exported ${res.filename}`,
+      );
     } catch (err) {
       toast.error(parseIpcError(err));
+    } finally {
+      setExporting(null);
     }
   };
 
@@ -369,16 +383,18 @@ export function CustomerDetailPage() {
             onOnlyPaymentsChange={(v) => { setOnlyPayments(v); setPage(1); }}
           />
           <button
+            disabled={exporting !== null}
             onClick={() => void handleExport("xlsx")}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border hover:bg-surface-hover text-xs font-medium"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border hover:bg-surface-hover text-xs font-medium disabled:opacity-60"
           >
-            <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> Excel
+            <FileSpreadsheet className="w-4 h-4 text-emerald-400" /> {exporting === "xlsx" ? "Exporting..." : "Excel"}
           </button>
           <button
+            disabled={exporting !== null}
             onClick={() => void handleExport("pdf")}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border hover:bg-surface-hover text-xs font-medium"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-border hover:bg-surface-hover text-xs font-medium disabled:opacity-60"
           >
-            <FileText className="w-4 h-4 text-rose-400" /> PDF
+            <FileText className="w-4 h-4 text-rose-400" /> {exporting === "pdf" ? "Exporting..." : "PDF"}
           </button>
         </div>
       </div>
