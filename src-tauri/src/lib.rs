@@ -16,7 +16,7 @@ use crate::models::*;
 use crate::services::{
     accounting, analytics, business, cost_analysis, customer_export, customers, engine, expenses,
     exports, health, inventory, labour, ledger, manufacturing, orders, parse_tx_date, planning,
-    pricing, stock_verify,
+    pricing, report_exports, stock_verify,
 };
 use crate::state::AppState;
 use std::path::PathBuf;
@@ -886,6 +886,47 @@ fn cmd_export_customer_history_pdf(
         })
         .map_err(|e| e.to_ipc_string())
 }
+
+macro_rules! report_export_cmd {
+    ($fn_name:ident, $arg:ident : $arg_ty:ty, $handler:path) => {
+        #[tauri::command]
+        fn $fn_name(
+            token: String,
+            $arg: $arg_ty,
+            state: tauri::State<AppState>,
+        ) -> Result<ExportResult, String> {
+            state
+                .with_conn(|conn| {
+                    auth::require_session(conn, &token)?;
+                    $handler(conn, &$arg)
+                })
+                .map_err(|e| e.to_ipc_string())
+        }
+    };
+}
+
+report_export_cmd!(cmd_export_suppliers_xlsx, filter: CustomerListFilter, report_exports::export_suppliers_xlsx);
+report_export_cmd!(cmd_export_suppliers_pdf, filter: CustomerListFilter, report_exports::export_suppliers_pdf);
+report_export_cmd!(cmd_export_supplier_history_xlsx, filter: SupplierHistoryExportFilter, report_exports::export_supplier_history_xlsx);
+report_export_cmd!(cmd_export_supplier_history_pdf, filter: SupplierHistoryExportFilter, report_exports::export_supplier_history_pdf);
+report_export_cmd!(cmd_export_sales_register_xlsx, filter: TransactionFilter, report_exports::export_sales_register_xlsx);
+report_export_cmd!(cmd_export_sales_register_pdf, filter: TransactionFilter, report_exports::export_sales_register_pdf);
+report_export_cmd!(cmd_export_purchases_register_xlsx, filter: TransactionFilter, report_exports::export_purchases_register_xlsx);
+report_export_cmd!(cmd_export_purchases_register_pdf, filter: TransactionFilter, report_exports::export_purchases_register_pdf);
+report_export_cmd!(cmd_export_payments_register_xlsx, filter: TransactionFilter, report_exports::export_payments_register_xlsx);
+report_export_cmd!(cmd_export_payments_register_pdf, filter: TransactionFilter, report_exports::export_payments_register_pdf);
+report_export_cmd!(cmd_export_inventory_summary_xlsx, filter: InventoryExportFilter, report_exports::export_inventory_summary_xlsx);
+report_export_cmd!(cmd_export_inventory_summary_pdf, filter: InventoryExportFilter, report_exports::export_inventory_summary_pdf);
+report_export_cmd!(cmd_export_inventory_movements_xlsx, filter: InventoryMovementExportFilter, report_exports::export_inventory_movements_xlsx);
+report_export_cmd!(cmd_export_inventory_movements_pdf, filter: InventoryMovementExportFilter, report_exports::export_inventory_movements_pdf);
+report_export_cmd!(cmd_export_accounting_xlsx, input: AccountingExportInput, report_exports::export_accounting_xlsx);
+report_export_cmd!(cmd_export_accounting_pdf, input: AccountingExportInput, report_exports::export_accounting_pdf);
+report_export_cmd!(cmd_export_orders_xlsx, filter: OrdersExportFilter, report_exports::export_orders_xlsx);
+report_export_cmd!(cmd_export_orders_pdf, filter: OrdersExportFilter, report_exports::export_orders_pdf);
+report_export_cmd!(cmd_export_returns_xlsx, filter: ReturnsExportFilter, report_exports::export_returns_xlsx);
+report_export_cmd!(cmd_export_returns_pdf, filter: ReturnsExportFilter, report_exports::export_returns_pdf);
+report_export_cmd!(cmd_export_analytics_xlsx, timeframe: String, report_exports::export_analytics_xlsx);
+report_export_cmd!(cmd_export_analytics_pdf, timeframe: String, report_exports::export_analytics_pdf);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // V1.1 AI PROPOSALS, OWNER APPROVALS, AUDIT & KEYBOARD SHORTCUTS
@@ -2311,6 +2352,28 @@ pub fn run() {
             cmd_export_transactions_pdf,
             cmd_export_customer_history_xlsx,
             cmd_export_customer_history_pdf,
+            cmd_export_suppliers_xlsx,
+            cmd_export_suppliers_pdf,
+            cmd_export_supplier_history_xlsx,
+            cmd_export_supplier_history_pdf,
+            cmd_export_sales_register_xlsx,
+            cmd_export_sales_register_pdf,
+            cmd_export_purchases_register_xlsx,
+            cmd_export_purchases_register_pdf,
+            cmd_export_payments_register_xlsx,
+            cmd_export_payments_register_pdf,
+            cmd_export_inventory_summary_xlsx,
+            cmd_export_inventory_summary_pdf,
+            cmd_export_inventory_movements_xlsx,
+            cmd_export_inventory_movements_pdf,
+            cmd_export_accounting_xlsx,
+            cmd_export_accounting_pdf,
+            cmd_export_orders_xlsx,
+            cmd_export_orders_pdf,
+            cmd_export_returns_xlsx,
+            cmd_export_returns_pdf,
+            cmd_export_analytics_xlsx,
+            cmd_export_analytics_pdf,
             cmd_export_full_json,
             // V1.1 Proposals, Approvals, Audit & Shortcuts
             cmd_list_proposal_batches,

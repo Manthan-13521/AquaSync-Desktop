@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { BarChart3, Loader2, TrendingUp } from "lucide-react";
 import { ProductCostAnalysisModal } from "../components/ProductCostAnalysisModal";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import {
   Area,
   AreaChart,
@@ -81,18 +82,27 @@ export function AnalyticsPage() {
           <p className="text-sm text-muted">IST revenue trends, profitability, top products & cashflow health</p>
         </div>
 
-        <div className="flex gap-1.5 bg-surface p-1 rounded-xl border border-border">
-          {(["7d", "30d", "yearly", "fy"] as const).map((tf) => (
-            <button
-              key={tf}
-              onClick={() => setTimeframe(tf)}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-medium uppercase ${
-                timeframe === tf ? "bg-brand text-white" : "text-muted hover:text-foreground"
-              }`}
-            >
-              {tf === "yearly" ? "This Year" : tf === "fy" ? "This FY" : tf}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) =>
+              kind === "xlsx"
+                ? ipc.exportAnalyticsXlsx(timeframe)
+                : ipc.exportAnalyticsPdf(timeframe)
+            }
+          />
+          <div className="flex gap-1.5 bg-surface p-1 rounded-xl border border-border">
+            {(["7d", "30d", "yearly", "fy"] as const).map((tf) => (
+              <button
+                key={tf}
+                onClick={() => setTimeframe(tf)}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-medium uppercase ${
+                  timeframe === tf ? "bg-brand text-white" : "text-muted hover:text-foreground"
+                }`}
+              >
+                {tf === "yearly" ? "This Year" : tf === "fy" ? "This FY" : tf}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

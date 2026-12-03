@@ -18,6 +18,7 @@ import {
   todayIST,
 } from "../lib/ipc";
 import { Modal } from "../components/Modal";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 
 type AccTab = "pnl" | "bs" | "tb" | "daybook" | "gl" | "coa" | "cashflow";
 
@@ -152,7 +153,21 @@ export function AccountsPage() {
             Automatic double-entry Profit & Loss, Balance Sheet, Trial Balance, Day Book, and Cash Flow.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) => {
+              const input = {
+                reportKind: tab,
+                startDate: startDate || undefined,
+                endDate: endDate || undefined,
+                accountId: selectedAccountId || undefined,
+              };
+              return kind === "xlsx"
+                ? ipc.exportAccountingXlsx(input)
+                : ipc.exportAccountingPdf(input);
+            }}
+            onError={(msg) => setBanner({ kind: "err", msg })}
+          />
           <button
             type="button"
             onClick={() => setAccOpen(true)}

@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { RotateCcw, PackageCheck, AlertOctagon, Plus } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
+import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import {
   formatMilli,
   formatRupees,
@@ -18,6 +20,8 @@ import {
 export function ReturnsPage() {
   const qc = useQueryClient();
   const [tab, setTab] = useState<"sales_returns" | "purchase_returns">("sales_returns");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
   const [showSalesReturnModal, setShowSalesReturnModal] = useState(false);
 
   const [selectedSaleId, setSelectedSaleId] = useState("");
@@ -34,10 +38,12 @@ export function ReturnsPage() {
   const [prNotes, setPrNotes] = useState("");
 
   const returnsQuery = useQuery({
-    queryKey: ["returns-list", tab],
+    queryKey: ["returns-list", tab, startDate, endDate],
     queryFn: () =>
       ipc.listTransactions({
         category: tab === "sales_returns" ? "SALES_RETURN" : "PURCHASE_RETURN",
+        startDate: startDate || undefined,
+        endDate: endDate || undefined,
         page: 1,
         limit: 50,
       }),
@@ -167,7 +173,25 @@ export function ReturnsPage() {
             Record returned items against a sale (restores usable stock or logs damage) or return faulty items to a supplier
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <DateRangePickerPopover
+            startDate={startDate}
+            endDate={endDate}
+            onChange={(s, e) => {
+              setStartDate(s);
+              setEndDate(e);
+            }}
+          />
+          <ExportActionButtons
+            onExport={(kind) => {
+              const f = {
+                returnKind: tab === "sales_returns" ? ("SALES_RETURN" as const) : ("PURCHASE_RETURN" as const),
+                startDate: startDate || undefined,
+                endDate: endDate || undefined,
+              };
+              return kind === "xlsx" ? ipc.exportReturnsXlsx(f) : ipc.exportReturnsPdf(f);
+            }}
+          />
           <button
             onClick={() => setShowSalesReturnModal(true)}
             className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"

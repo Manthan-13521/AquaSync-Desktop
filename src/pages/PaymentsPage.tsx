@@ -15,6 +15,7 @@ import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { Modal } from "../components/Modal";
 import {
   fileToBase64,
@@ -158,6 +159,18 @@ export function PaymentsPage() {
               setStartDate(s);
               setEndDate(e);
               setPage(1);
+            }}
+          />
+          <ExportActionButtons
+            onExport={(kind) => {
+              const f = {
+                customerId: filterCustomerId || undefined,
+                startDate: startDate || undefined,
+                endDate: endDate || undefined,
+              };
+              return kind === "xlsx"
+                ? ipc.exportPaymentsRegisterXlsx(f)
+                : ipc.exportPaymentsRegisterPdf(f);
             }}
           />
           <button

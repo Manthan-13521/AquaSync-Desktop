@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
+import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { ProductCostAnalysisModal } from "../components/ProductCostAnalysisModal";
 import {
@@ -57,6 +59,9 @@ export function StockPage() {
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
   const [histPage, setHistPage] = useState(1);
+  const [histItemId, setHistItemId] = useState("");
+  const [histStartDate, setHistStartDate] = useState("");
+  const [histEndDate, setHistEndDate] = useState("");
   const [showAdd, setShowAdd] = useState(false);
 
   useEffect(() => {
@@ -124,8 +129,8 @@ export function StockPage() {
   });
 
   const histQuery = useQuery({
-    queryKey: ["inventory-history", histPage],
-    queryFn: () => ipc.getMovementHistory(undefined, histPage, 50),
+    queryKey: ["inventory-history", histItemId, histPage],
+    queryFn: () => ipc.getMovementHistory(histItemId || undefined, histPage, 50),
     enabled: tab === "history",
   });
 
@@ -303,12 +308,24 @@ export function StockPage() {
           </h1>
           <p className="text-sm text-muted">Stock IN/OUT with optimistic concurrency lock & movement trail</p>
         </div>
-        <button
-          onClick={() => setShowAdd(true)}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-        >
-          <Plus className="w-4 h-4" /> Add Product
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            xlsxLabel="Stock Excel"
+            pdfLabel="Stock PDF"
+            onExport={(kind) => {
+              const f = { search: search || undefined };
+              return kind === "xlsx"
+                ? ipc.exportInventorySummaryXlsx(f)
+                : ipc.exportInventorySummaryPdf(f);
+            }}
+          />
+          <button
+            onClick={() => setShowAdd(true)}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
+          >
+            <Plus className="w-4 h-4" /> Add Product
+          </button>
+        </div>
       </div>
 
       {/* 4 KPI Cards + Near Minimum + Today's Consumption */}
@@ -392,6 +409,42 @@ export function StockPage() {
               }}
               placeholder="Search name, SKU, category..."
               className="w-full pl-9 pr-3 py-1.5 rounded-xl bg-input border border-input-border text-sm"
+            />
+          </div>
+        )}
+        {tab === "history" && (
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="w-56">
+              <InventorySearchSelect
+                value={histItemId}
+                onSelect={(it) => {
+                  setHistItemId(it?.id || "");
+                  setHistPage(1);
+                }}
+                placeholder="Filter product (optional)..."
+              />
+            </div>
+            <DateRangePickerPopover
+              startDate={histStartDate}
+              endDate={histEndDate}
+              onChange={(s, e) => {
+                setHistStartDate(s);
+                setHistEndDate(e);
+              }}
+            />
+            <ExportActionButtons
+              xlsxLabel="Movements Excel"
+              pdfLabel="Movements PDF"
+              onExport={(kind) => {
+                const f = {
+                  itemId: histItemId || undefined,
+                  startDate: histStartDate || undefined,
+                  endDate: histEndDate || undefined,
+                };
+                return kind === "xlsx"
+                  ? ipc.exportInventoryMovementsXlsx(f)
+                  : ipc.exportInventoryMovementsPdf(f);
+              }}
             />
           </div>
         )}

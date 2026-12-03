@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
 import { SupplierSearchSelect } from "../components/SupplierSearchSelect";
@@ -214,15 +215,24 @@ export function PurchasesPage() {
             </button>
           </div>
           {viewTab === "ledger" && (
-            <DateRangePickerPopover
-              startDate={startDate}
-              endDate={endDate}
-              onChange={(s, e) => {
-                setStartDate(s);
-                setEndDate(e);
-                setPage(1);
-              }}
-            />
+            <>
+              <DateRangePickerPopover
+                startDate={startDate}
+                endDate={endDate}
+                onChange={(s, e) => {
+                  setStartDate(s);
+                  setEndDate(e);
+                  setPage(1);
+                }}
+              />
+              <ExportActionButtons
+                onExport={(kind) =>
+                  kind === "xlsx"
+                    ? ipc.exportPurchasesRegisterXlsx(filter)
+                    : ipc.exportPurchasesRegisterPdf(filter)
+                }
+              />
+            </>
           )}
           <button
             onClick={() => {

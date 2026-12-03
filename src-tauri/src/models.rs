@@ -187,7 +187,7 @@ pub struct UpdatePartyRoleInput {
     pub party_role: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomerListFilter {
     pub has_due: Option<bool>,
@@ -418,7 +418,7 @@ pub struct CreatePaymentInput {
     pub idempotency_key: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionFilter {
     pub customer_id: Option<String>,
@@ -977,6 +977,55 @@ pub struct InvoiceRecord {
 #[serde(rename_all = "camelCase")]
 pub struct CustomerHistoryExportFilter {
     pub customer_id: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierHistoryExportFilter {
+    pub supplier_id: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryExportFilter {
+    pub search: Option<String>,
+    pub item_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryMovementExportFilter {
+    pub item_id: Option<String>,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountingExportInput {
+    pub report_kind: String,
+    pub start_date: Option<String>,
+    pub end_date: Option<String>,
+    pub account_id: Option<String>,
+    pub source_type: Option<String>,
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrdersExportFilter {
+    pub status: Option<String>,
+    pub customer_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnsExportFilter {
+    pub return_kind: Option<String>,
     pub start_date: Option<String>,
     pub end_date: Option<String>,
 }

@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Building2, Plus, Search, Wallet, ChevronLeft, ChevronRight } from "lucide-react";
 import toast from "react-hot-toast";
 import { Modal } from "../components/Modal";
+import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import {
   formatRupees,
   generateIdempotencyKey,
@@ -17,6 +19,8 @@ export function SuppliersPage() {
   const qc = useQueryClient();
   const [search, setSearch] = useState("");
   const [hasDue, setHasDue] = useState(false);
+  const [stmtStartDate, setStmtStartDate] = useState("");
+  const [stmtEndDate, setStmtEndDate] = useState("");
   const [page, setPage] = useState(1);
 
   const [showAdd, setShowAdd] = useState(false);
@@ -116,12 +120,20 @@ export function SuppliersPage() {
             Manage material and product vendors, check money you owe them, and record supplier payments
           </p>
         </div>
-        <button
-          onClick={() => setShowAdd(true)}
-          className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
-        >
-          <Plus className="w-4 h-4" /> Add Supplier
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) => {
+              const f = { search: search || undefined, hasDue: hasDue || undefined };
+              return kind === "xlsx" ? ipc.exportSuppliersXlsx(f) : ipc.exportSuppliersPdf(f);
+            }}
+          />
+          <button
+            onClick={() => setShowAdd(true)}
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand text-white text-sm font-medium hover:opacity-90"
+          >
+            <Plus className="w-4 h-4" /> Add Supplier
+          </button>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-3">
@@ -148,6 +160,17 @@ export function SuppliersPage() {
           />
           Only With Balance To Pay
         </label>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted">Statement Period:</span>
+          <DateRangePickerPopover
+            startDate={stmtStartDate}
+            endDate={stmtEndDate}
+            onChange={(s, e) => {
+              setStmtStartDate(s);
+              setStmtEndDate(e);
+            }}
+          />
+        </div>
       </div>
 
       <div className="rounded-2xl bg-surface border border-border overflow-hidden">
@@ -193,19 +216,36 @@ export function SuppliersPage() {
                       {formatRupees(s.supplierPayablePaise ?? 0)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => {
-                          setPayModal(s);
-                          setPayAmt(
-                            (s.supplierPayablePaise ?? 0) > 0
-                              ? ((s.supplierPayablePaise ?? 0) / 100).toString()
-                              : "",
-                          );
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand/15 text-brand text-xs font-medium hover:bg-brand/25"
-                      >
-                        <Wallet className="w-3 h-3" /> Pay
-                      </button>
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <ExportActionButtons
+                          compact
+                          xlsxLabel="Excel"
+                          pdfLabel="PDF"
+                          onExport={(kind) => {
+                            const f = {
+                              supplierId: s.id,
+                              startDate: stmtStartDate || undefined,
+                              endDate: stmtEndDate || undefined,
+                            };
+                            return kind === "xlsx"
+                              ? ipc.exportSupplierHistoryXlsx(f)
+                              : ipc.exportSupplierHistoryPdf(f);
+                          }}
+                        />
+                        <button
+                          onClick={() => {
+                            setPayModal(s);
+                            setPayAmt(
+                              (s.supplierPayablePaise ?? 0) > 0
+                                ? ((s.supplierPayablePaise ?? 0) / 100).toString()
+                                : "",
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-brand/15 text-brand text-xs font-medium hover:bg-brand/25"
+                        >
+                          <Wallet className="w-3 h-3" /> Pay
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))

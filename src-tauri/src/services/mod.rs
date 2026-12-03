@@ -17,6 +17,7 @@ pub mod orders;
 pub mod pdf;
 pub mod planning;
 pub mod pricing;
+pub mod report_exports;
 pub mod stock_verify;
 
 use crate::error::{AppError, AppResult};

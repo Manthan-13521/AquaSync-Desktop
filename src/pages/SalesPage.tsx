@@ -16,6 +16,7 @@ import toast from "react-hot-toast";
 import { AttachmentViewer } from "../components/AttachmentViewer";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { DateRangePickerPopover } from "../components/DateRangePickerPopover";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
 import { Modal } from "../components/Modal";
 import {
@@ -269,6 +270,13 @@ export function SalesPage() {
               setEndDate(e);
               setPage(1);
             }}
+          />
+          <ExportActionButtons
+            onExport={(kind) =>
+              kind === "xlsx"
+                ? ipc.exportSalesRegisterXlsx(filter)
+                : ipc.exportSalesRegisterPdf(filter)
+            }
           />
           <button
             onClick={() => openNewSaleModal("sent")}

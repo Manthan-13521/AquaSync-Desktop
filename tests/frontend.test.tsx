@@ -6,6 +6,7 @@ import { useState, type ReactElement } from "react";
 import { CalculatorWidget } from "../src/components/CalculatorWidget";
 import { DateRangePickerPopover } from "../src/components/DateRangePickerPopover";
 import { CustomersPage } from "../src/pages/CustomersPage";
+import { SuppliersPage } from "../src/pages/SuppliersPage";
 import { CustomerDetailPage } from "../src/pages/CustomerDetailPage";
 import { InvoicePage } from "../src/pages/InvoicePage";
 import { LoginPage } from "../src/pages/LoginPage";
@@ -2000,5 +2001,215 @@ describe("V1.4 Cost Analysis & Automatic Purchase Planning UI", () => {
         }),
       );
     });
+  });
+
+  it("invokes un-paginated PDF and Excel exports across all remaining ERP modules", async () => {
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "cmd_list_parties") {
+        return Promise.resolve({
+          data: [
+            {
+              id: "sup_1",
+              name: "Copper Vendors",
+              phone: "9999900001",
+              businessName: "Copper Co",
+              gstNumber: "",
+              address: "",
+              totalPurchasePaise: 0,
+              totalPaidPaise: 0,
+              currentDuePaise: 0,
+              partyRole: "SUPPLIER",
+              supplierTotalPurchasePaise: 500000,
+              supplierTotalPaidPaise: 200000,
+              supplierPayablePaise: 300000,
+              createdAt: "2026-11-01",
+              updatedAt: "2026-11-01",
+            },
+          ],
+          total: 40,
+          page: 1,
+          limit: 25,
+          totalPages: 2,
+        });
+      }
+      if (cmd === "cmd_list_transactions") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 25, totalPages: 1 });
+      }
+      if (cmd === "cmd_list_payments") {
+        return Promise.resolve({
+          data: [],
+          summary: { totalReceiptsPaise: 0, totalDisbursementsPaise: 0, netCashflowPaise: 0 },
+          total: 0,
+          page: 1,
+          limit: 25,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_inventory") {
+        return Promise.resolve({
+          items: [],
+          kpis: {
+            totalProducts: 0,
+            healthy: 0,
+            nearMinimum: 0,
+            lowStock: 0,
+            outOfStock: 0,
+            totalStockValuePaise: 0,
+            todaysConsumptionMilli: 0,
+            uncostedItemsCount: 0,
+          },
+          total: 0,
+          page: 1,
+          limit: 48,
+          totalPages: 1,
+        });
+      }
+      if (cmd === "cmd_get_movement_history") {
+        return Promise.resolve({ data: [], total: 0, page: 1, limit: 50, totalPages: 1 });
+      }
+      if (cmd === "cmd_list_accounts") {
+        return Promise.resolve([
+          { id: "acc_cash", code: "1001", name: "Cash in Hand", accountType: "ASSET", subType: "CASH", isSystem: true },
+        ]);
+      }
+      if (cmd === "cmd_get_profit_and_loss") {
+        return Promise.resolve({
+          startDate: "2026-04-01",
+          endDate: "2026-12-03",
+          salesRevenuePaise: 0,
+          salesReturnsPaise: 0,
+          otherIncomePaise: 0,
+          netRevenuePaise: 0,
+          cogsPaise: 0,
+          grossProfitPaise: 0,
+          operatingExpenses: [],
+          totalOperatingExpensesPaise: 0,
+          netProfitPaise: 0,
+          uncostedEntriesCount: 0,
+          gstPolicyPending: false,
+          completenessWarning: null,
+        });
+      }
+      if (cmd === "cmd_list_orders") return Promise.resolve([]);
+      if (cmd === "cmd_get_advanced_analytics") {
+        return Promise.resolve({
+          totalRevenuePaise: 0,
+          totalExpensesPaise: 0,
+          netProfitPaise: 0,
+          totalReceivablesPaise: 0,
+          totalPayablesPaise: 0,
+          currentCashFlowPaise: 0,
+          cashInPaise: 0,
+          cashOutPaise: 0,
+          trendData: [],
+          yearlyReport: [],
+          topCustomers: [],
+          highestPending: [],
+          topProducts: [],
+          leastPerformingProducts: [],
+          totalPaymentsReceivedPaise: 0,
+          totalPaymentsGivenPaise: 0,
+          methodsBreakdown: [],
+          profitMarginPct: 0,
+          receivableRatioPct: 0,
+          cashFlowStatus: "BALANCED",
+          totalCogsPaise: 0,
+          grossProfitPaise: 0,
+          grossMarginPct: 0,
+          costedRevenuePaise: 0,
+          uncostedRevenuePaise: 0,
+          operatingExpensesPaise: 0,
+          labourAdvancesPaise: 0,
+          supplierPayablesPaise: 0,
+          productProfitability: [],
+        });
+      }
+      if (cmd.startsWith("cmd_export_")) {
+        return Promise.resolve({
+          filename: `${cmd}.${cmd.endsWith("pdf") ? "pdf" : "xlsx"}`,
+          mimeType: cmd.endsWith("pdf")
+            ? "application/pdf"
+            : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          sizeBytes: 64,
+          dataB64: btoa("%PDF-1.4"),
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    URL.createObjectURL = vi.fn(() => "blob:mock-universal-export");
+    URL.revokeObjectURL = vi.fn();
+
+    // 1. Suppliers summary + row statement
+    wrap(<SuppliersPage />);
+    expect(await screen.findByText("Copper Vendors")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Export Excel" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_export_suppliers_xlsx", expect.any(Object));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Export PDF" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_export_suppliers_pdf", expect.any(Object));
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Excel" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_export_supplier_history_xlsx",
+        expect.objectContaining({ filter: { supplierId: "sup_1", startDate: undefined, endDate: undefined } }),
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "PDF" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_export_supplier_history_pdf",
+        expect.objectContaining({ filter: { supplierId: "sup_1", startDate: undefined, endDate: undefined } }),
+      );
+    });
+    cleanup();
+
+    // 2. Sales, Payments, Purchases, Orders, Returns, Accounts, Analytics, Stock
+    const checks: Array<{ ui: ReactElement; xlsxCmd: string; pdfCmd: string; xlsxBtn?: string; pdfBtn?: string }> = [
+      { ui: <SalesPage />, xlsxCmd: "cmd_export_sales_register_xlsx", pdfCmd: "cmd_export_sales_register_pdf" },
+      { ui: <PaymentsPage />, xlsxCmd: "cmd_export_payments_register_xlsx", pdfCmd: "cmd_export_payments_register_pdf" },
+      { ui: <PurchasesPage />, xlsxCmd: "cmd_export_purchases_register_xlsx", pdfCmd: "cmd_export_purchases_register_pdf" },
+      { ui: <OrdersPage />, xlsxCmd: "cmd_export_orders_xlsx", pdfCmd: "cmd_export_orders_pdf" },
+      { ui: <ReturnsPage />, xlsxCmd: "cmd_export_returns_xlsx", pdfCmd: "cmd_export_returns_pdf" },
+      { ui: <AccountsPage />, xlsxCmd: "cmd_export_accounting_xlsx", pdfCmd: "cmd_export_accounting_pdf" },
+      { ui: <AnalyticsPage />, xlsxCmd: "cmd_export_analytics_xlsx", pdfCmd: "cmd_export_analytics_pdf" },
+      {
+        ui: <StockPage />,
+        xlsxCmd: "cmd_export_inventory_summary_xlsx",
+        pdfCmd: "cmd_export_inventory_summary_pdf",
+        xlsxBtn: "Stock Excel",
+        pdfBtn: "Stock PDF",
+      },
+    ];
+    for (const c of checks) {
+      wrap(c.ui);
+      const xb = await screen.findByRole("button", { name: c.xlsxBtn ?? "Export Excel" });
+      fireEvent.click(xb);
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith(c.xlsxCmd, expect.any(Object));
+      });
+      const pb = await screen.findByRole("button", { name: c.pdfBtn ?? "Export PDF" });
+      fireEvent.click(pb);
+      await waitFor(() => {
+        expect(invokeMock).toHaveBeenCalledWith(c.pdfCmd, expect.any(Object));
+      });
+      cleanup();
+    }
+
+    // 3. Stock Movement History tab export buttons
+    wrap(<StockPage />);
+    fireEvent.click(await screen.findByRole("button", { name: /Movement History/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Movements Excel" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_export_inventory_movements_xlsx", expect.any(Object));
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Movements PDF" }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith("cmd_export_inventory_movements_pdf", expect.any(Object));
+    });
+    cleanup();
   });
 });

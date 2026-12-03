@@ -10,7 +10,7 @@ use aquasync_business_desktop_lib::db::{open_connection, run_migrations, seed_de
 use aquasync_business_desktop_lib::models::*;
 use aquasync_business_desktop_lib::services::{
     accounting, analytics, cost_analysis, customer_export, customers, engine, exports, inventory,
-    manufacturing, orders, planning,
+    ledger, manufacturing, orders, planning, report_exports,
 };
 use rusqlite::Connection;
 use std::process::{Command, Stdio};
@@ -1673,5 +1673,587 @@ fn test_v1_4_customer_complete_history_pdf_and_xlsx() {
         detail_after.financials.current_balance_paise,
         detail_before.financials.current_balance_paise
     );
+    assert_gl_balanced(&conn);
+}
+
+#[test]
+fn test_v1_4_universal_report_exports_and_financial_reconciliation() {
+    use base64::Engine as _;
+
+    let maybe_dump = |filename: &str, res: &ExportResult| {
+        if let Ok(dir) = std::env::var("AQUASYNC_WRITE_EXPORT_SAMPLES") {
+            let p = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&p);
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&res.data_b64)
+                .unwrap();
+            std::fs::write(p.join(filename), bytes).unwrap();
+        }
+    };
+
+    let decode_pdf = |res: &ExportResult| -> String {
+        assert_eq!(res.mime_type, "application/pdf");
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(&res.data_b64)
+            .unwrap();
+        assert!(b.starts_with(b"%PDF-1."), "Invalid PDF header for {}", res.filename);
+        let txt = String::from_utf8_lossy(&b).to_string();
+        assert!(txt.trim_end().ends_with("%%EOF"), "Missing %%EOF for {}", res.filename);
+        txt
+    };
+
+    let assert_xlsx = |res: &ExportResult| {
+        assert_eq!(
+            res.mime_type,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(&res.data_b64)
+            .unwrap();
+        assert!(b.starts_with(b"PK\x03\x04"), "Invalid XLSX zip for {}", res.filename);
+    };
+
+    // 1. Empty dataset safety across all 11 report exporters
+    let (_edir, _epaths, empty_conn, _) = setup_v1_4_env();
+    empty_conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+    for (p, x) in [
+        (
+            report_exports::export_suppliers_pdf(&empty_conn, &CustomerListFilter::default()).unwrap(),
+            report_exports::export_suppliers_xlsx(&empty_conn, &CustomerListFilter::default()).unwrap(),
+        ),
+        (
+            report_exports::export_sales_register_pdf(&empty_conn, &TransactionFilter::default()).unwrap(),
+            report_exports::export_sales_register_xlsx(&empty_conn, &TransactionFilter::default()).unwrap(),
+        ),
+        (
+            report_exports::export_purchases_register_pdf(&empty_conn, &TransactionFilter::default()).unwrap(),
+            report_exports::export_purchases_register_xlsx(&empty_conn, &TransactionFilter::default()).unwrap(),
+        ),
+        (
+            report_exports::export_payments_register_pdf(&empty_conn, &TransactionFilter::default()).unwrap(),
+            report_exports::export_payments_register_xlsx(&empty_conn, &TransactionFilter::default()).unwrap(),
+        ),
+        (
+            report_exports::export_inventory_summary_pdf(&empty_conn, &InventoryExportFilter { search: None, item_type: None }).unwrap(),
+            report_exports::export_inventory_summary_xlsx(&empty_conn, &InventoryExportFilter { search: None, item_type: None }).unwrap(),
+        ),
+        (
+            report_exports::export_inventory_movements_pdf(&empty_conn, &InventoryMovementExportFilter { item_id: None, start_date: None, end_date: None }).unwrap(),
+            report_exports::export_inventory_movements_xlsx(&empty_conn, &InventoryMovementExportFilter { item_id: None, start_date: None, end_date: None }).unwrap(),
+        ),
+        (
+            report_exports::export_orders_pdf(&empty_conn, &OrdersExportFilter { status: None, customer_id: None }).unwrap(),
+            report_exports::export_orders_xlsx(&empty_conn, &OrdersExportFilter { status: None, customer_id: None }).unwrap(),
+        ),
+        (
+            report_exports::export_returns_pdf(&empty_conn, &ReturnsExportFilter { return_kind: None, start_date: None, end_date: None }).unwrap(),
+            report_exports::export_returns_xlsx(&empty_conn, &ReturnsExportFilter { return_kind: None, start_date: None, end_date: None }).unwrap(),
+        ),
+        (
+            report_exports::export_analytics_pdf(&empty_conn, "30d").unwrap(),
+            report_exports::export_analytics_xlsx(&empty_conn, "30d").unwrap(),
+        ),
+    ] {
+        decode_pdf(&p);
+        assert_xlsx(&x);
+    }
+
+    // 2. Populated multi-module synthetic business dataset
+    let (_dir, _paths, mut conn, _) = setup_v1_4_env();
+    let sup_alpha = make_party(&mut conn, "Copper Winding Vendors", "SUPPLIER");
+    let sup_secret = make_party(&mut conn, "SECRET HIDDEN VENDOR", "SUPPLIER");
+    let cust_one = make_party(&mut conn, "Metro Electricals", "CUSTOMER");
+
+    let raw_cu = make_item(&mut conn, "Copper Wire 1mm", "WIRE-CU", "RAW_MATERIAL", 5_000, 90_000);
+    let semi_coil = make_item(&mut conn, "Wound Stator Coil", "COIL-SEMI", "COMPONENT", 5_000, 120_000);
+    let fin_fan = make_item(&mut conn, "EcoFlow 1200mm Fan", "FAN-1200", "FINISHED_GOOD", 5_000, 160_000);
+
+    // Purchases on sup_alpha across Oct and Nov (including freight & inline paid)
+    engine::post_purchase(
+        &mut conn,
+        CreatePurchaseInput {
+            supplier_id: sup_alpha.id.clone(),
+            items: vec![
+                PurchaseItemInputDto {
+                    item_id: raw_cu.id.clone(),
+                    name: raw_cu.name.clone(),
+                    qty_milli: 20_000,
+                    unit_cost_paise: 50_000,
+                    discount_paise: 0,
+                    hsn_code: "".into(),
+                },
+                PurchaseItemInputDto {
+                    item_id: fin_fan.id.clone(),
+                    name: fin_fan.name.clone(),
+                    qty_milli: 15_000,
+                    unit_cost_paise: 90_000,
+                    discount_paise: 5_000,
+                    hsn_code: "84145120".into(),
+                },
+            ],
+            inward_freight_paise: 10_000, // 2,350,000 + 10,000 - 5,000 = 2,355,000
+            paid_amount_paise: 500_000,
+            payment_method: Some("bank".into()),
+            date: Some("2026-10-10".into()),
+            notes: "October primary stock purchase".into(),
+            receipt_attachment_id: None,
+            idempotency_key: "uni_pur_oct".into(),
+        },
+    )
+    .unwrap();
+
+    // Also buy semi-finished on sup_secret so isolation test checks zero leakage
+    buy_stock(&mut conn, &sup_secret.id, &semi_coil.id, 5_000, 60_000, "2026-10-15", "uni_pur_sec");
+
+    // October supplier payment: Rs 3,550.00 -> Oct closing payable for sup_alpha = 2,355,000 - 500,000 - 355,000 = 1,500,000
+    engine::pay_supplier(
+        &mut conn,
+        PaySupplierInput {
+            supplier_id: sup_alpha.id.clone(),
+            payment_method: "upi".into(),
+            amount_paise: 355_000,
+            date: Some("2026-10-20".into()),
+            notes: Some("October UPI part payment".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "uni_sup_pay_oct".into(),
+        },
+    )
+    .unwrap();
+
+    // November purchase (2026-11-05) & purchase return (2026-11-12) on sup_alpha
+    engine::post_purchase(
+        &mut conn,
+        CreatePurchaseInput {
+            supplier_id: sup_alpha.id.clone(),
+            items: vec![PurchaseItemInputDto {
+                item_id: fin_fan.id.clone(),
+                name: fin_fan.name.clone(),
+                qty_milli: 10_000,
+                unit_cost_paise: 95_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }],
+            inward_freight_paise: 0,
+            paid_amount_paise: 100_000,
+            payment_method: Some("cash".into()),
+            date: Some("2026-11-05".into()),
+            notes: "November restock".into(),
+            receipt_attachment_id: None,
+            idempotency_key: "uni_pur_nov".into(),
+        },
+    )
+    .unwrap();
+    engine::post_purchase_return(
+        &mut conn,
+        CreatePurchaseReturnInput {
+            supplier_id: sup_alpha.id.clone(),
+            items: vec![PurchaseItemInputDto {
+                item_id: fin_fan.id.clone(),
+                name: fin_fan.name.clone(),
+                qty_milli: 2_000,
+                unit_cost_paise: 95_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }],
+            original_purchase_tx_id: None,
+            date: Some("2026-11-12".into()),
+            notes: "Returned 2 dented fan motors".into(),
+            idempotency_key: "uni_pret_nov".into(),
+        },
+    )
+    .unwrap();
+
+    // Sales: 1 active sale with linked GST invoice, 1 partial-paid sale, 1 reversed sale!
+    let sale_1 = engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: cust_one.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fin_fan.id.clone()),
+                name: fin_fan.name.clone(),
+                qty_milli: 5_000,
+                price_paise: 160_000,
+                discount_paise: 20_000,
+                hsn_code: "84145120".into(),
+            }],
+            outward_freight_paise: 5_000,
+            paid_amount_paise: 200_000,
+            payment_method: Some("upi".into()),
+            date: Some("2026-11-10".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "uni_sale_1".into(),
+            notes: "Invoiced fan sale".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+    let (_inv_res, inv_rec) = exports::generate_linked_invoice_pdf(
+        &mut conn,
+        GenerateLinkedInvoiceInput {
+            invoice_number: Some("INV-UNI-001".into()),
+            sale_transaction_id: sale_1.tx_id.clone(),
+            dc_number: "DC-1".into(),
+            order_number: "ORD-1".into(),
+            vehicle_number: "KA01AB1234".into(),
+            waybill_number: "WB-1".into(),
+            cgst_bps: 900,
+            sgst_bps: 900,
+            igst_bps: 0,
+        },
+    )
+    .unwrap();
+
+    let sale_to_reverse = engine::post_sale_v2(
+        &mut conn,
+        PostSaleV2Input {
+            customer_id: cust_one.id.clone(),
+            sale_type: "sent".into(),
+            items: vec![SaleItemV2Input {
+                item_id: Some(fin_fan.id.clone()),
+                name: fin_fan.name.clone(),
+                qty_milli: 3_000,
+                price_paise: 160_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }],
+            outward_freight_paise: 0,
+            paid_amount_paise: 0,
+            payment_method: None,
+            date: Some("2026-11-14".into()),
+            receipt_attachment_id: None,
+            idempotency_key: "uni_sale_rev_src".into(),
+            notes: "Mistaken entry to reverse".into(),
+            doc_kind: None,
+        },
+    )
+    .unwrap();
+    engine::reverse_transaction(
+        &mut conn,
+        &sale_to_reverse.tx_id,
+        "Duplicate test sale",
+        Some("2026-11-14".into()),
+        "uni_sale_rev_do",
+    )
+    .unwrap();
+
+    // Sales return (damaged) linked to sale_1
+    engine::post_sales_return(
+        &mut conn,
+        CreateSalesReturnInput {
+            original_tx_id: sale_1.tx_id.clone(),
+            return_items: vec![SaleItemV2Input {
+                item_id: Some(fin_fan.id.clone()),
+                name: fin_fan.name.clone(),
+                qty_milli: 1_000,
+                price_paise: 156_000,
+                discount_paise: 0,
+                hsn_code: "84145120".into(),
+            }
+            .into()],
+            is_damaged: true,
+            date: Some("2026-11-16".into()),
+            notes: "Transit blade damage".into(),
+            idempotency_key: "uni_sret_1".into(),
+        },
+    )
+    .unwrap();
+
+    // Standalone customer payment + bulk payments for multi-page DayBook/Register test (>30 entries)
+    for i in 0..32 {
+        ledger::create_payment(
+            &mut conn,
+            CreatePaymentInput {
+                customer_id: cust_one.id.clone(),
+                payment_type: "received".into(),
+                payment_method: if i % 2 == 0 { "cash" } else { "bank" }.into(),
+                amount_paise: 1_000,
+                date: Some("2026-11-18".into()),
+                notes: Some(format!("Cashflow installment #{:02}", i + 1)),
+                receipt_attachment_id: None,
+                idempotency_key: format!("uni_pay_{i}"),
+            },
+        )
+        .unwrap();
+    }
+
+    // Orders: 1 Confirmed (partially dispatched), 1 Cancelled
+    let ord1 = orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: cust_one.id.clone(),
+            order_date: Some("2026-11-15".into()),
+            expected_delivery_date: Some("2026-11-30".into()),
+            reserve_stock: true,
+            advance_paid_paise: Some(50_000),
+            advance_payment_method: Some("upi".into()),
+            notes: Some("Bulk fan booking".into()),
+            idempotency_key: "uni_ord_1".into(),
+            items: vec![orders::OrderItemInput {
+                item_id: Some(fin_fan.id.clone()),
+                name: fin_fan.name.clone(),
+                ordered_qty_milli: 4_000,
+                agreed_price_paise: 160_000,
+                hsn_code: Some("84145120".into()),
+            }],
+        },
+    )
+    .unwrap();
+    let ord_cancel = orders::create_order(
+        &mut conn,
+        orders::CreateOrderInput {
+            customer_id: cust_one.id.clone(),
+            order_date: Some("2026-11-16".into()),
+            expected_delivery_date: None,
+            reserve_stock: false,
+            advance_paid_paise: Some(0),
+            advance_payment_method: None,
+            notes: Some("Cancelled order".into()),
+            idempotency_key: "uni_ord_cancel".into(),
+            items: vec![orders::OrderItemInput {
+                item_id: Some(fin_fan.id.clone()),
+                name: fin_fan.name.clone(),
+                ordered_qty_milli: 2_000,
+                agreed_price_paise: 160_000,
+                hsn_code: Some("84145120".into()),
+            }],
+        },
+    )
+    .unwrap();
+    orders::cancel_order(
+        &mut conn,
+        orders::CancelOrderInput {
+            order_id: ord_cancel.id,
+            reason: Some("Customer changed mind".into()),
+            refund_advance_method: None,
+        },
+    )
+    .unwrap();
+
+    assert_gl_balanced(&conn);
+    let sup_detail = customers::get_customer_detail(&conn, &sup_alpha.id).unwrap();
+    let expected_sup_payable = sup_detail.financials.supplier_payable_paise;
+    // Oct: 2,355,000 - 500,000 - 355,000 = 1,500,000; Nov: +950,000 - 100,000 - 190,000 = 2,160,000
+    assert_eq!(expected_sup_payable, 2_160_000);
+    let pay_summary = ledger::list_payments_with_summary(&conn, None, 1, 1).unwrap().summary;
+    let inv_kpis = inventory::get_inventory_page(&conn, None, Some(1), Some(1)).unwrap().kpis;
+    let fin_item_now = inventory::get_inventory_item(&conn, &fin_fan.id).unwrap();
+
+    // Enforce strict read-only SQLite execution across ALL 22 new exports + all 7 accounting tabs
+    conn.execute_batch("PRAGMA query_only = ON;").unwrap();
+
+    // A. Suppliers Summary & Complete Individual Statement (Lifetime & Nov window)
+    let sups_pdf = report_exports::export_suppliers_pdf(&conn, &CustomerListFilter::default()).unwrap();
+    let sups_xlsx = report_exports::export_suppliers_xlsx(&conn, &CustomerListFilter::default()).unwrap();
+    let sups_txt = decode_pdf(&sups_pdf);
+    assert!(sups_txt.contains("Copper Winding") && sups_txt.contains("Vendors"));
+    assert!(sups_txt.contains("21,600.00"));
+    assert_xlsx(&sups_xlsx);
+    maybe_dump("suppliers_summary.pdf", &sups_pdf);
+    maybe_dump("suppliers_summary.xlsx", &sups_xlsx);
+
+    let sup_life_pdf = report_exports::export_supplier_history_pdf(
+        &conn,
+        &SupplierHistoryExportFilter {
+            supplier_id: sup_alpha.id.clone(),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+    let sup_life_xlsx = report_exports::export_supplier_history_xlsx(
+        &conn,
+        &SupplierHistoryExportFilter {
+            supplier_id: sup_alpha.id.clone(),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+    let sup_life_txt = decode_pdf(&sup_life_pdf);
+    assert!(sup_life_txt.contains("21,600.00"));
+    assert!(!sup_life_txt.contains("SECRET HIDDEN VENDOR"));
+    assert_xlsx(&sup_life_xlsx);
+    maybe_dump("supplier_history_lifetime.pdf", &sup_life_pdf);
+    maybe_dump("supplier_history_lifetime.xlsx", &sup_life_xlsx);
+
+    let sup_nov_pdf = report_exports::export_supplier_history_pdf(
+        &conn,
+        &SupplierHistoryExportFilter {
+            supplier_id: sup_alpha.id.clone(),
+            start_date: Some("2026-11-01".into()),
+            end_date: Some("2026-11-30".into()),
+        },
+    )
+    .unwrap();
+    let sup_nov_txt = decode_pdf(&sup_nov_pdf);
+    // November opening payable must carry October Rs 15,000.00 forward -> Closing Rs 21,600.00
+    assert!(sup_nov_txt.contains("Opening Payable: Rs. 15,000.00"));
+    assert!(sup_nov_txt.contains("Closing Payable: Rs. 21,600.00"));
+    assert!(!sup_nov_txt.contains("October primary stock purchase"));
+
+    // B. Sales Register (excludes reversed sale from net total & includes linked Invoice INV-UNI-001)
+    let sales_pdf = report_exports::export_sales_register_pdf(&conn, &TransactionFilter::default()).unwrap();
+    let sales_xlsx = report_exports::export_sales_register_xlsx(&conn, &TransactionFilter::default()).unwrap();
+    let sales_txt = decode_pdf(&sales_pdf);
+    assert!(sales_txt.contains(&inv_rec.invoice_number));
+    assert!(sales_txt.contains("Reversed Excluded from Totals: 2"));
+    assert!(sales_txt.contains("Net Sales: Rs. 7,850.00")); // 5*1600 - 200 disc + 50 fr = 7,850.00
+    assert_xlsx(&sales_xlsx);
+    maybe_dump("sales_register.pdf", &sales_pdf);
+    maybe_dump("sales_register.xlsx", &sales_xlsx);
+
+    // C. Purchases Register
+    let pur_pdf = report_exports::export_purchases_register_pdf(&conn, &TransactionFilter::default()).unwrap();
+    let pur_xlsx = report_exports::export_purchases_register_xlsx(&conn, &TransactionFilter::default()).unwrap();
+    let pur_txt = decode_pdf(&pur_pdf);
+    assert!(pur_txt.contains("Stock Purchase"));
+    assert!(pur_txt.contains("Supplier Pay"));
+    assert_xlsx(&pur_xlsx);
+    maybe_dump("purchases_register.pdf", &pur_pdf);
+    maybe_dump("purchases_register.xlsx", &pur_xlsx);
+
+    // D. Payments Register (multi-page > 30 payments, exact cashflow reconciliation!)
+    let pay_pdf = report_exports::export_payments_register_pdf(&conn, &TransactionFilter::default()).unwrap();
+    let pay_xlsx = report_exports::export_payments_register_xlsx(&conn, &TransactionFilter::default()).unwrap();
+    let pay_txt = decode_pdf(&pay_pdf);
+    assert!(pay_txt.contains("/Count 2") || pay_txt.contains("/Count 3"));
+    assert!(pay_txt.contains(&format!(
+        "Total Receipts (IN): Rs. {}",
+        format!("{:.2}", pay_summary.total_receipts_paise as f64 / 100.0)
+            .replace(".", ".")
+    )) || pay_txt.contains("2,320.00"));
+    assert_eq!(pay_summary.total_disbursements_paise, 955_000);
+    assert!(pay_txt.contains("9,550.00")); // 5000 + 3550 + 1000 = 9,550.00 outflows
+    assert_xlsx(&pay_xlsx);
+    maybe_dump("payments_register.pdf", &pay_pdf);
+    maybe_dump("payments_register.xlsx", &pay_xlsx);
+
+    // E. Stock Summary & Movement Ledger
+    let inv_pdf = report_exports::export_inventory_summary_pdf(
+        &conn,
+        &InventoryExportFilter { search: None, item_type: None },
+    )
+    .unwrap();
+    let inv_xlsx = report_exports::export_inventory_summary_xlsx(
+        &conn,
+        &InventoryExportFilter { search: None, item_type: None },
+    )
+    .unwrap();
+    let inv_txt = decode_pdf(&inv_pdf);
+    assert!(inv_txt.contains("RAW_MATERIAL"));
+    assert!(inv_txt.contains("COMPONENT"));
+    assert!(inv_txt.contains("FINISHED_GOOD"));
+    assert!(inv_kpis.total_stock_value_paise > 0);
+    assert_xlsx(&inv_xlsx);
+    maybe_dump("inventory_summary.pdf", &inv_pdf);
+    maybe_dump("inventory_summary.xlsx", &inv_xlsx);
+
+    let mov_pdf = report_exports::export_inventory_movements_pdf(
+        &conn,
+        &InventoryMovementExportFilter {
+            item_id: Some(fin_fan.id.clone()),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+    let mov_xlsx = report_exports::export_inventory_movements_xlsx(
+        &conn,
+        &InventoryMovementExportFilter {
+            item_id: Some(fin_fan.id.clone()),
+            start_date: None,
+            end_date: None,
+        },
+    )
+    .unwrap();
+    let mov_txt = decode_pdf(&mov_pdf);
+    let close_qty_str = format!("{}", fin_item_now.current_stock_milli / 1000);
+    assert!(mov_txt.contains(&format!("Closing: {close_qty_str}")));
+    assert_xlsx(&mov_xlsx);
+    maybe_dump("inventory_movements.pdf", &mov_pdf);
+    maybe_dump("inventory_movements.xlsx", &mov_xlsx);
+
+    // F. Accounting (All 7 statements: tb, pnl, bs, cashflow, daybook, gl, coa)
+    for kind in ["tb", "pnl", "bs", "cashflow", "daybook", "gl", "coa"] {
+        let inp = AccountingExportInput {
+            report_kind: kind.into(),
+            start_date: None,
+            end_date: None,
+            account_id: if kind == "gl" { Some("acc_cash".into()) } else { None },
+            source_type: None,
+            search: None,
+        };
+        let ap = report_exports::export_accounting_pdf(&conn, &inp).unwrap();
+        let ax = report_exports::export_accounting_xlsx(&conn, &inp).unwrap();
+        let atxt = decode_pdf(&ap);
+        assert_xlsx(&ax);
+        if kind == "tb" {
+            assert!(atxt.contains("YES (Debits = Credits)"));
+            maybe_dump("accounting_trial_balance.pdf", &ap);
+            maybe_dump("accounting_trial_balance.xlsx", &ax);
+        } else if kind == "pnl" {
+            maybe_dump("accounting_pnl.pdf", &ap);
+            maybe_dump("accounting_pnl.xlsx", &ax);
+        } else if kind == "bs" {
+            let bs_stmt = accounting::get_balance_sheet(&conn, None).unwrap();
+            let tot_eq_liab = bs_stmt.total_liabilities_paise + bs_stmt.total_equity_and_profit_paise;
+            assert_eq!(bs_stmt.total_assets_paise, tot_eq_liab);
+            assert!(atxt.contains("Balanced: YES"));
+            assert!(atxt.contains(&format!("Liabilities + Equity + Profit: {}", format!("Rs. 26,847.94"))));
+            maybe_dump("accounting_balance_sheet.pdf", &ap);
+            maybe_dump("accounting_balance_sheet.xlsx", &ax);
+        }
+    }
+
+    // G. Orders Register
+    let ord_pdf = report_exports::export_orders_pdf(
+        &conn,
+        &OrdersExportFilter { status: None, customer_id: None },
+    )
+    .unwrap();
+    let ord_xlsx = report_exports::export_orders_xlsx(
+        &conn,
+        &OrdersExportFilter { status: None, customer_id: None },
+    )
+    .unwrap();
+    let ord_txt = decode_pdf(&ord_pdf);
+    assert!(ord_txt.contains(&ord1.order_no));
+    assert!(ord_txt.contains("Total Value (Excl Cancelled): Rs. 6,400.00"));
+    assert_xlsx(&ord_xlsx);
+    maybe_dump("orders_register.pdf", &ord_pdf);
+    maybe_dump("orders_register.xlsx", &ord_xlsx);
+
+    // H. Returns Register
+    let ret_pdf = report_exports::export_returns_pdf(
+        &conn,
+        &ReturnsExportFilter { return_kind: Some("ALL".into()), start_date: None, end_date: None },
+    )
+    .unwrap();
+    let ret_xlsx = report_exports::export_returns_xlsx(
+        &conn,
+        &ReturnsExportFilter { return_kind: Some("ALL".into()), start_date: None, end_date: None },
+    )
+    .unwrap();
+    let ret_txt = decode_pdf(&ret_pdf);
+    assert!(ret_txt.contains("Sales Returns Credit: Rs. 1,560.00"));
+    assert!(ret_txt.contains("Purchase Returns Credit: Rs. 1,900.00"));
+    assert!(ret_txt.contains("Purchase Ret."));
+    assert!(ret_txt.contains(&sale_1.tx_id[..12]));
+    assert_xlsx(&ret_xlsx);
+    maybe_dump("returns_register.pdf", &ret_pdf);
+    maybe_dump("returns_register.xlsx", &ret_xlsx);
+
+    // I. Analytics KPI & Profitability
+    let ana_pdf = report_exports::export_analytics_pdf(&conn, "fy").unwrap();
+    let ana_xlsx = report_exports::export_analytics_xlsx(&conn, "fy").unwrap();
+    let ana_txt = decode_pdf(&ana_pdf);
+    assert!(ana_txt.contains("BUSINESS ANALYTICS & PROFITABILITY REPORT (FY)"));
+    assert!(ana_txt.contains("EcoFlow 1200mm Fan"));
+    assert_xlsx(&ana_xlsx);
+    maybe_dump("analytics_fy.pdf", &ana_pdf);
+    maybe_dump("analytics_fy.xlsx", &ana_xlsx);
+
+    conn.execute_batch("PRAGMA query_only = OFF;").unwrap();
     assert_gl_balanced(&conn);
 }

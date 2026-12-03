@@ -314,6 +314,43 @@ export interface CustomerHistoryExportFilter {
   endDate?: string;
 }
 
+export interface SupplierHistoryExportFilter {
+  supplierId: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+export interface InventoryExportFilter {
+  search?: string;
+  itemType?: string;
+}
+
+export interface InventoryMovementExportFilter {
+  itemId?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+export interface AccountingExportInput {
+  reportKind: "pnl" | "bs" | "tb" | "daybook" | "gl" | "cashflow" | "coa";
+  startDate?: string;
+  endDate?: string;
+  accountId?: string;
+  sourceType?: string;
+  search?: string;
+}
+
+export interface OrdersExportFilter {
+  status?: string;
+  customerId?: string;
+}
+
+export interface ReturnsExportFilter {
+  returnKind?: "SALES_RETURN" | "PURCHASE_RETURN" | "ALL";
+  startDate?: string;
+  endDate?: string;
+}
+
 export interface PaymentSummaryStats {
   totalReceiptsPaise: number;
   totalDisbursementsPaise: number;
@@ -963,6 +1000,50 @@ export const ipc = {
     authedInvoke<ExportResult>("cmd_export_customer_history_xlsx", { filter }),
   exportCustomerHistoryPdf: (filter: CustomerHistoryExportFilter) =>
     authedInvoke<ExportResult>("cmd_export_customer_history_pdf", { filter }),
+  exportSuppliersXlsx: (filter: CustomerListFilter) =>
+    authedInvoke<ExportResult>("cmd_export_suppliers_xlsx", { filter }),
+  exportSuppliersPdf: (filter: CustomerListFilter) =>
+    authedInvoke<ExportResult>("cmd_export_suppliers_pdf", { filter }),
+  exportSupplierHistoryXlsx: (filter: SupplierHistoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_supplier_history_xlsx", { filter }),
+  exportSupplierHistoryPdf: (filter: SupplierHistoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_supplier_history_pdf", { filter }),
+  exportSalesRegisterXlsx: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_sales_register_xlsx", { filter }),
+  exportSalesRegisterPdf: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_sales_register_pdf", { filter }),
+  exportPurchasesRegisterXlsx: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_purchases_register_xlsx", { filter }),
+  exportPurchasesRegisterPdf: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_purchases_register_pdf", { filter }),
+  exportPaymentsRegisterXlsx: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_payments_register_xlsx", { filter }),
+  exportPaymentsRegisterPdf: (filter: TransactionFilter) =>
+    authedInvoke<ExportResult>("cmd_export_payments_register_pdf", { filter }),
+  exportInventorySummaryXlsx: (filter: InventoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_inventory_summary_xlsx", { filter }),
+  exportInventorySummaryPdf: (filter: InventoryExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_inventory_summary_pdf", { filter }),
+  exportInventoryMovementsXlsx: (filter: InventoryMovementExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_inventory_movements_xlsx", { filter }),
+  exportInventoryMovementsPdf: (filter: InventoryMovementExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_inventory_movements_pdf", { filter }),
+  exportAccountingXlsx: (input: AccountingExportInput) =>
+    authedInvoke<ExportResult>("cmd_export_accounting_xlsx", { input }),
+  exportAccountingPdf: (input: AccountingExportInput) =>
+    authedInvoke<ExportResult>("cmd_export_accounting_pdf", { input }),
+  exportOrdersXlsx: (filter: OrdersExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_orders_xlsx", { filter }),
+  exportOrdersPdf: (filter: OrdersExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_orders_pdf", { filter }),
+  exportReturnsXlsx: (filter: ReturnsExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_returns_xlsx", { filter }),
+  exportReturnsPdf: (filter: ReturnsExportFilter) =>
+    authedInvoke<ExportResult>("cmd_export_returns_pdf", { filter }),
+  exportAnalyticsXlsx: (timeframe: string) =>
+    authedInvoke<ExportResult>("cmd_export_analytics_xlsx", { timeframe }),
+  exportAnalyticsPdf: (timeframe: string) =>
+    authedInvoke<ExportResult>("cmd_export_analytics_pdf", { timeframe }),
   exportFullJson: () => authedInvoke<ExportResult>("cmd_export_full_json"),
 
   // V1.1 / V1.2 Proposals, Owner Approvals, Audit, Agent Sessions & Shortcuts

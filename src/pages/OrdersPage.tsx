@@ -27,6 +27,7 @@ import {
   type ProductPriceContext,
 } from "../lib/ipc";
 import { Modal } from "../components/Modal";
+import { ExportActionButtons } from "../components/ExportActionButtons";
 import { CustomerSearchSelect } from "../components/CustomerSearchSelect";
 import { InventorySearchSelect } from "../components/InventorySearchSelect";
 
@@ -309,25 +310,34 @@ export function OrdersPage() {
             Reserve stock for confirmed customer orders, track advance payments, and ship full or partial dispatches.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            setCustomerId("");
-            setOrderDate(todayIST());
-            setExpectedDate("");
-            setReserveStock(true);
-            setAdvanceRupees("0");
-            setAdvMethod("upi");
-            setOrderNotes("");
-            setLines([emptyOrderLine()]);
-            setIdemKey(generateIdempotencyKey());
-            setCreateOpen(true);
-          }}
-          className="flex items-center gap-2 px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:bg-brand-hover"
-        >
-          <Plus className="w-4 h-4" />
-          New Customer Order
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ExportActionButtons
+            onExport={(kind) => {
+              const f = { status: statusFilter || undefined };
+              return kind === "xlsx" ? ipc.exportOrdersXlsx(f) : ipc.exportOrdersPdf(f);
+            }}
+            onError={(msg) => setBanner({ kind: "err", msg })}
+          />
+          <button
+            type="button"
+            onClick={() => {
+              setCustomerId("");
+              setOrderDate(todayIST());
+              setExpectedDate("");
+              setReserveStock(true);
+              setAdvanceRupees("0");
+              setAdvMethod("upi");
+              setOrderNotes("");
+              setLines([emptyOrderLine()]);
+              setIdemKey(generateIdempotencyKey());
+              setCreateOpen(true);
+            }}
+            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-brand text-white text-sm font-semibold hover:bg-brand-hover"
+          >
+            <Plus className="w-4 h-4" />
+            New Customer Order
+          </button>
+        </div>
       </div>
 
       {banner && (
